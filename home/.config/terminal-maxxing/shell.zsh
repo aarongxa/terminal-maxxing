@@ -136,8 +136,15 @@ ssh() {
 # =============================================
 # Theme sync (tm-theme -> fzf, bat, delta, starship, lazygit)
 # =============================================
+zmodload -F zsh/stat b:zstat 2>/dev/null || true
 __tm_stat_mtime() {
-    stat -c %Y "$@" 2>/dev/null || stat -f %m "$@" 2>/dev/null
+    if (( $+builtins[zstat] )); then
+        local -a m
+        zstat -A m +mtime -- "$@" 2>/dev/null
+        printf '%s ' "${m[@]}"
+    else
+        stat -c %Y "$@" 2>/dev/null || stat -f %m "$@" 2>/dev/null
+    fi
 }
 
 __tm_theme_env() {

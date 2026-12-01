@@ -85,6 +85,7 @@ failing() {   # pods failing for K8S_GRACE or longer
 
 segment() {   # bash builtins only: this runs every status refresh. Counts the "due" times
               # that have passed; asks tmux about @tm_k8s only when a refresh is due.
+  [[ -r "$HOME/.claude.json" ]] || return 0
   local t=0 n=0 d
   [[ -r $CACHE/stamp ]] && read -r t <"$CACHE/stamp"
   [[ $t =~ ^[0-9]+$ ]] || t=0

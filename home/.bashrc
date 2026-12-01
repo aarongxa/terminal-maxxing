@@ -21,19 +21,24 @@ export PATH="$HOME/bin:$PATH"
 export PATH="$PATH:$HOME/langs/go/bin"
 export PATH="$HOME/aws-tools/bin:$PATH"        # aws-* lookups + aws-menu (Alt+a)
 
-# Always run the newest tmux that is installed, whatever the PATH order. Today that is
-# ~/.local/bin/tmux (3.5a) over Debian's /usr/bin/tmux (3.3a); if apt ever ships a newer one, it
-# wins. With one tmux installed nothing is compared. Scripts find tmux through PATH (~/.local/bin first).
-_tm_best="" _tm_bestv=""
-for _b in $(type -ap tmux 2>/dev/null | xargs -r readlink -f 2>/dev/null | awk '!s[$0]++'); do
-    [ -z "$_tm_best" ] && { _tm_best=$_b; continue; }
-    [ -n "$_tm_bestv" ] || { _tm_bestv=$("$_tm_best" -V 2>/dev/null); _tm_bestv=${_tm_bestv#tmux }; _tm_bestv=${_tm_bestv#next-}; }
-    _v=$("$_b" -V 2>/dev/null); _v=${_v#tmux }; _v=${_v#next-}
-    [ -n "$_v" ] && [ "$_v" != "$_tm_bestv" ] && [ "$(printf '%s\n%s\n' "$_tm_bestv" "$_v" | sort -V | tail -1)" = "$_v" ] &&
-        { _tm_best=$_b; _tm_bestv=$_v; }
-done
-if [ -n "$_tm_best" ]; then export TM_TMUX=$_tm_best; tmux() { command "$TM_TMUX" "$@"; }; fi
-unset _b _v _tm_best _tm_bestv
+# Always run the newest tmux when more than one tmux binary exists on PATH.
+# Fast path: 0 external forks when only one tmux binary is installed.
+_tm_tmux_bins=()
+while IFS= read -r _b; do
+    [ -n "$_b" ] && _tm_tmux_bins+=("$_b")
+done < <(type -ap tmux 2>/dev/null)
+if [ "${#_tm_tmux_bins[@]}" -gt 1 ]; then
+    _tm_best="" _tm_bestv=""
+    for _b in "${_tm_tmux_bins[@]}"; do
+        [ -z "$_tm_best" ] && { _tm_best=$_b; continue; }
+        [ -n "$_tm_bestv" ] || { _tm_bestv=$("$_tm_best" -V 2>/dev/null); _tm_bestv=${_tm_bestv#tmux }; _tm_bestv=${_tm_bestv#next-}; }
+        _v=$("$_b" -V 2>/dev/null); _v=${_v#tmux }; _v=${_v#next-}
+        [ -n "$_v" ] && [ "$_v" != "$_tm_bestv" ] && [ "$(printf '%s\n%s\n' "$_tm_bestv" "$_v" | sort -V | tail -1)" = "$_v" ] &&
+            { _tm_best=$_b; _tm_bestv=$_v; }
+    done
+    if [ -n "$_tm_best" ]; then export TM_TMUX=$_tm_best; tmux() { command "$TM_TMUX" "$@"; }; fi
+fi
+unset _b _v _tm_best _tm_bestv _tm_tmux_bins
 
 # Source global definitions (Debian/Ubuntu usually uses /etc/bash.bashrc)
 if [ -f /etc/bash.bashrc ]; then
@@ -63,14 +68,10 @@ __tm_init() {   # name program args… → source the saved output of "program a
     [ -s "$f" ] && . "$f"
 }
 
-# NVM: no Node versions installed through nvm (node/npm are the system ones), so nvm.sh is
-# loaded only when you first run nvm (~30 ms saved per shell). With a Node installed through
-# nvm it loads at startup again, so that node is on PATH.
+# NVM: default node bin is already added to PATH by path.sh (0 ms);
+# nvm.sh itself (~220-480 ms) is lazy-loaded only when you run `nvm`.
 export NVM_DIR="$HOME/.nvm"
-if [ -d "$NVM_DIR/versions/node" ]; then
-    [ -s "$NVM_DIR/nvm.sh" ] && \. "$NVM_DIR/nvm.sh"
-    [ -s "$NVM_DIR/bash_completion" ] && \. "$NVM_DIR/bash_completion"
-elif [ -s "$NVM_DIR/nvm.sh" ]; then
+if [ -s "$NVM_DIR/nvm.sh" ]; then
     nvm() {
         unset -f nvm
         \. "$NVM_DIR/nvm.sh"

@@ -24,9 +24,11 @@ if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUN
 else CACHE=$HOME/.cache/claude-usage; fi
 [[ -d $CACHE ]] || mkdir -p -m 700 "$CACHE" 2>/dev/null || exit 0
 
-. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
-H_DIM=${TM_COMMENT:-#6272a4} H_RED=${TM_RED:-#ff5555} H_YEL=${TM_YELLOW:-#f1fa8c}
-H_GRN=${TM_GREEN:-#50fa7b} H_ORG=${TM_ORANGE:-#ffb86c}
+load_palette() {
+  . "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+  H_DIM=${TM_COMMENT:-#6272a4} H_RED=${TM_RED:-#ff5555} H_YEL=${TM_YELLOW:-#f1fa8c}
+  H_GRN=${TM_GREEN:-#50fa7b} H_ORG=${TM_ORANGE:-#ffb86c}
+}
 
 refresh() {
   exec 9>"$CACHE/lock"
@@ -71,6 +73,7 @@ reset_in() {   # ISO time → "2h13m" / "3d4h"
 }
 
 build() {
+  load_palette
   local out="" label pct reset c stale=""
   [[ -f $CACHE/err ]] && stale=1
   if [[ ! -f $CACHE/usage.json ]]; then
@@ -89,7 +92,8 @@ build() {
   printf '#[fg=%s]✻ %s' "$H_ORG" "$out" > "$CACHE/segment.new" && mv "$CACHE/segment.new" "$CACHE/segment"
 }
 
-status() {   # bash builtins only (no date / stat / cat): this runs every status refresh
+status() {   # bash builtins only (no date / stat / cat / palette): this runs every status refresh
+  [[ -r "$CRED" ]] || return 0
   local t=0 seg
   [[ -r "$CACHE/stamp" ]] && read -r t <"$CACHE/stamp"
   [[ $t =~ ^[0-9]+$ ]] || t=0

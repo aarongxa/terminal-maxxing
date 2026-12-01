@@ -39,13 +39,18 @@ aws_prompt_info() {
     echo -n "$profile_display$region_display"
 }
 
-# Function to update tmux environment variables
+# Function to update tmux environment variables (memoized: 0 forks when unchanged)
 update_tmux_status() {
-    if [ -n "$TMUX" ]; then
-        tmux set-environment -g AWS_PROFILE_STATUS "${AWS_PROFILE:-}" 2>/dev/null
-        tmux set-environment -g AWS_REGION_STATUS "${AWS_REGION:-}" 2>/dev/null
-        tmux refresh-client -S 2>/dev/null || true
+    [ -n "${TMUX:-}" ] || return 0
+    local p="${AWS_PROFILE:-}" r="${AWS_REGION:-}"
+    if [ "$p" = "${_TM_LAST_AWS_PROFILE-__unset__}" ] && [ "$r" = "${_TM_LAST_AWS_REGION-__unset__}" ]; then
+        return 0
     fi
+    _TM_LAST_AWS_PROFILE="$p"
+    _TM_LAST_AWS_REGION="$r"
+    tmux set-environment -g AWS_PROFILE_STATUS "$p" \; \
+         set-environment -g AWS_REGION_STATUS "$r" \; \
+         refresh-client -S 2>/dev/null || true
 }
 
 # Hook tmux status updates before each prompt (Zsh and Bash)

@@ -29,7 +29,12 @@ __tm_palette() {
   export TM_THEME=$theme TM_NAME=$NAME TM_NVIM=$NVIM TM_BAT=$BAT TM_DELTA=$DELTA TM_MODE=$MODE
   for c in BG MANTLE CRUST CORE SURFACE COMMENT FG RED ORANGE YELLOW GREEN CYAN BLUE PURPLE PINK \
            ACCENT ACCENT_LIGHT ACCENT_STRONG ACCENT_ALT; do
-    v=${!c}; h=${v#\#}
+    if [ -n "${ZSH_VERSION:-}" ]; then
+      eval "v=\${$c}"
+    else
+      v=${!c}
+    fi
+    h=${v#\#}
     export "TM_$c=$v"
     printf -v "TM_${c}_RGB" '%d;%d;%d' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"
     export "TM_${c}_RGB"

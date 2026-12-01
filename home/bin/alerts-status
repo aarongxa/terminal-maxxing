@@ -56,19 +56,28 @@ notify() {   # message → every attached tmux client
 
 SEV_LETTER=(N I W A H D)
 SEV_NAME=(N/C Info Warning Average High Disaster)
-. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
-H_DIM=${TM_COMMENT:-#6272a4} H_FG=${TM_FG:-#f8f8f2} H_RED=${TM_RED:-#ff5555} H_ORG=${TM_ORANGE:-#ffb86c}
-H_GRN=${TM_GREEN:-#50fa7b}
-SEV_FG=("$H_DIM" "${TM_CYAN:-#8be9fd}" "${TM_YELLOW:-#f1fa8c}" "$H_ORG" "$H_RED" "$H_RED")
+load_palette() {
+  . "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+  H_DIM=${TM_COMMENT:-#6272a4} H_FG=${TM_FG:-#f8f8f2} H_RED=${TM_RED:-#ff5555} H_ORG=${TM_ORANGE:-#ffb86c}
+  H_GRN=${TM_GREEN:-#50fa7b}
+  SEV_FG=("$H_DIM" "${TM_CYAN:-#8be9fd}" "${TM_YELLOW:-#f1fa8c}" "$H_ORG" "$H_RED" "$H_RED")
+}
 
 build_segment() {
+  load_palette
   local out="" z="" i n c unack stale
   if zbx_on && [[ -f "$CACHE/zbx.tsv" ]]; then
     stale=""; [[ -f "$CACHE/zbx.err" ]] && stale=1
+    local c0=0 c1=0 c2=0 c3=0 c4=0 c5=0
+    read -r c0 c1 c2 c3 c4 c5 unack < <(awk -F'\t' '
+      { cnt[$2+0]++; if ($3 == "0") u++ }
+      END { printf "%d %d %d %d %d %d %d\n", cnt[0]+0, cnt[1]+0, cnt[2]+0, cnt[3]+0, cnt[4]+0, cnt[5]+0, u+0 }
+    ' "$CACHE/zbx.tsv")
+    local counts=("$c0" "$c1" "$c2" "$c3" "$c4" "$c5")
     z="󰀦"
     for i in 5 4 3 2 1 0; do
       (( i < ZABBIX_MIN_SEV )) && continue
-      n=$(awk -F'\t' -v s="$i" '$2 == s' "$CACHE/zbx.tsv" | wc -l)
+      n=${counts[$i]}
       (( n )) || continue
       c=${SEV_FG[$i]}; [[ -n $stale ]] && c=$H_DIM
       z+=" #[fg=$c]${SEV_LETTER[$i]}$n"
@@ -76,7 +85,6 @@ build_segment() {
     if [[ "$z" == "󰀦" ]]; then
       [[ -n $stale ]] && z="#[fg=$H_DIM]󰀦 ?" || z="#[fg=$H_GRN]󰄬"
     else
-      unack=$(awk -F'\t' '$3 == "0"' "$CACHE/zbx.tsv" | wc -l)
       (( unack )) && z+=" #[fg=$H_FG]●$unack"
       [[ -n $stale ]] && z+=" #[fg=$H_DIM]?"
     fi
@@ -85,9 +93,10 @@ build_segment() {
     out="#[fg=$H_DIM]󰀦 ?"
   fi
   if inc_on && [[ -f "$CACHE/inc.tsv" ]]; then
-    n=$(grep -c . "$CACHE/inc.tsv")
+    local live=0
+    read -r n live < <(awk -F'\t' 'NF { n++; if ($4 == "live") l=1 } END { printf "%d %d\n", n+0, l+0 }' "$CACHE/inc.tsv")
     if (( n )); then
-      c=$H_ORG; awk -F'\t' '$4 == "live"' "$CACHE/inc.tsv" | grep -q . && c=$H_RED
+      c=$H_ORG; (( live )) && c=$H_RED
       [[ -f "$CACHE/inc.err" ]] && c=$H_DIM
       out+="${out:+ #[fg=$H_DIM]│ }#[fg=$c]󰈸 $n"
     fi
@@ -132,7 +141,8 @@ refresh() {
   build_segment > "$CACHE/segment.new" && mv "$CACHE/segment.new" "$CACHE/segment"
 }
 
-status() {   # bash builtins only (no date / stat / cat): this runs every status refresh
+status() {   # bash builtins only (no date / stat / cat / palette): this runs every status refresh
+  zbx_on || inc_on || return 0
   local t=0 seg
   [[ -r "$CACHE/stamp" ]] && read -r t <"$CACHE/stamp"
   [[ $t =~ ^[0-9]+$ ]] || t=0
