@@ -73,7 +73,10 @@ login_step() {   # tool title file "fields…" — fields: KEY:prompt:default:se
       IFS=: read -r k p d s <<<"$spec"
       d=${d//§/:}    # URLs in defaults: § stands for :
       if [[ $s == secret ]]; then v=$(secret "$p"); else v=$(ask "$p" "$d"); fi
-      [[ -n $v ]] || { bad "$k is empty — skipped"; return 0; }
+      if [[ -z $v ]]; then
+        [[ $s == optional ]] && continue
+        bad "$k is empty — skipped"; return 0
+      fi
       vals+=("$k=$v")
     done
     write_cred "$f" "${vals[@]}" || { bad "could not write $f"; return 1; }
@@ -101,11 +104,100 @@ logins() {
   login_step incident "incident.io  (key: Settings → API keys → Add; tick \"View data…\" and \"View all incident data\")" \
     "$HOME/.config/incident-fzf/credentials" \
     "INCIDENT_API_KEY:API key::secret"
-  login_step cloudflare "Cloudflare  (token: dash.cloudflare.com → My Profile → API Tokens → Create Token)" \
+  printf '\n  %sCloudflare token tips:%s https://dash.cloudflare.com/profile/api-tokens → Create Custom Token\n' "$D" "$O"
+  printf '  %s• Use a User API Token (cfut_…) or Account API Token (cfat_… + Account ID).%s\n' "$D" "$O"
+  printf '  %s• Do NOT paste a Global API Key or an OAuth code containing ":".%s\n' "$D" "$O"
+  printf '  %s• Perms: Account (Settings, Workers, Pages, R2, KV, D1, Tunnel: Read) + Zone (Zone, DNS: Read).%s\n' "$D" "$O"
+  login_step cloudflare "Cloudflare  (for cloudflare-fzf / prefix F / cff)" \
     "$HOME/.config/cloudflare-fzf/credentials" \
-    "CLOUDFLARE_API_TOKEN:API token::secret"
+    "CLOUDFLARE_API_TOKEN:API token::secret" \
+    "CLOUDFLARE_ACCOUNT_ID:Account ID (optional; needed for Account tokens cfat_…)::optional"
+  if command -v cf >/dev/null 2>&1; then
+    printf '\n  %sCloudflare cf CLI%s\n' "$B" "$O"
+    if timeout 8 cf auth whoami >/dev/null 2>&1; then
+      ok "cf CLI logged in"
+    else
+      note "cf CLI not logged in"
+      yes "Run 'cf auth login' now?" && cf auth login || note "later: cf auth login"
+    fi
+  fi
   printf '\n  %sClaude Code%s\n' "$B" "$O"
   if [[ -r $HOME/.claude/.credentials.json ]]; then ok "logged in"; else note "not logged in: run  claude  once and log in"; fi
+  antigravity_step
+}
+
+antigravity_step() {
+  say "Antigravity CLI (agy) & Gemini  (default model: Gemini 4 Neon High)"
+  if ! command -v agy >/dev/null 2>&1; then
+    note "agy (Antigravity CLI) not installed"
+    if [[ $(uname -s) == Darwin ]] && command -v brew >/dev/null 2>&1; then
+      if yes "Install Antigravity CLI now (brew install --cask antigravity-cli)?"; then
+        brew install --cask antigravity-cli || bad "brew install failed"
+      fi
+    else
+      note "Install from: https://antigravity.google/docs/install"
+    fi
+  fi
+  if command -v agy >/dev/null 2>&1; then
+    local av; av=$(agy --version 2>/dev/null | head -1)
+    ok "agy ${av:-installed}"
+    if timeout 15 agy models >/dev/null 2>&1; then
+      ok "authenticated (Gemini 4 Neon available)"
+    else
+      note "not signed in yet"
+      if yes "Launch 'agy' now to sign in (Ctrl+D Ctrl+D when done)?"; then
+        agy || true
+      fi
+    fi
+    local aset="$HOME/.gemini/antigravity-cli/settings.json"
+    local cur_model=""
+    [[ -r $aset ]] && cur_model=$(jq -r '.model // empty' "$aset" 2>/dev/null)
+    if [[ -n $cur_model ]]; then
+      ok "agy default model: $cur_model"
+    else
+      if yes "Set Antigravity CLI default model to Gemini 4 Neon (High)?"; then
+        mkdir -p "$HOME/.gemini/antigravity-cli"
+        python3 - <<'PYEOF'
+import json, os
+p = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+d = json.load(open(p)) if os.path.exists(p) else {}
+d["model"] = "Gemini 4 Neon (High)"
+json.dump(d, open(p, "w"), indent=2); open(p, "a").write("\n")
+PYEOF
+        ok "saved model = Gemini 4 Neon (High) in ~/.gemini/antigravity-cli/settings.json"
+      fi
+    fi
+    local hooks="$HOME/.gemini/config/hooks.json"
+    if [[ -r $hooks ]] && grep -q 'terminal-maxxing-tmux' "$hooks" 2>/dev/null; then
+      ok "Antigravity tmux hooks installed (~/.gemini/config/hooks.json)"
+    else
+      if yes "Install Antigravity tmux tab-state hooks into ~/.gemini/config/hooks.json?"; then
+        mkdir -p "$HOME/.gemini/config"
+        python3 - <<'PYEOF'
+import json, os
+p = os.path.expanduser("~/.gemini/config/hooks.json")
+d = json.load(open(p)) if os.path.exists(p) else {}
+cmd = os.path.expanduser("~/.gemini/hooks/tmux-gemini-state.sh")
+d["terminal-maxxing-tmux"] = {
+    "SessionStart": [{"hooks": [{"type": "command", "command": f"{cmd} clear", "timeout": 5}]}],
+    "PreInvocation": [{"hooks": [{"type": "command", "command": f"{cmd} working", "timeout": 5}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{cmd} resume", "timeout": 5}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": f"{cmd} done", "timeout": 5}]}],
+}
+json.dump(d, open(p, "w"), indent=2); open(p, "a").write("\n")
+PYEOF
+        ok "installed Antigravity tmux hooks"
+      fi
+    fi
+  fi
+  local cur_ai a
+  cur_ai=$("$BIN/tm-options" get @tm_ai 2>/dev/null || echo agy)
+  echo "  Default AI CLI for dev windows (Alt+o), git-fzf, and picker handoffs (A-c):"
+  echo "    1 agy (Antigravity · Neon)   2 claude (Claude Code)   3 gemini (Gemini CLI)"
+  a=$(ask "Default AI" "$cur_ai")
+  case $a in 1|agy|antigravity) "$BIN/tm-options" set @tm_ai agy --no-reload; ok "default AI: agy" ;;
+             2|claude)          "$BIN/tm-options" set @tm_ai claude --no-reload; ok "default AI: claude" ;;
+             3|gemini)          "$BIN/tm-options" set @tm_ai gemini --no-reload; ok "default AI: gemini" ;; esac
 }
 
 clipboard() {
@@ -166,12 +258,13 @@ all() {
 }
 
 case "${1:-}" in
-  "")        all ;;
-  logins)    logins ;;
-  clipboard) clipboard ;;
-  prefs)     prefs ;;
-  ssh)       ssh_step ;;
-  check)     check_step ;;
+  "")          all ;;
+  logins)      logins ;;
+  antigravity|agy|gemini) antigravity_step ;;
+  clipboard)   clipboard ;;
+  prefs)       prefs ;;
+  ssh)         ssh_step ;;
+  check)       check_step ;;
   _hint)     hint ;;
   *)         sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

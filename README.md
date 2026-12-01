@@ -1,6 +1,6 @@
 # terminal-maxxing
 
-Terminal setup: **tmux + Neovim (LazyVim) + fzf + lazygit + Claude Code + Gemini CLI (`gemini-4-neon` default)**,
+Terminal setup: **tmux + Neovim (LazyVim) + fzf + lazygit + Claude Code + Antigravity CLI (`agy`, Gemini 4 Neon High default) + Gemini CLI**,
 in one of 18 colour themes (Dracula by default; dark, black and light), plus fzf pickers for AWS, EC2, SSM, bastions, Jenkins, Zabbix, incident.io, Jira and Confluence
 (read and edit pages as Markdown), Loki logs and production Kubernetes pods, Zabbix / incident.io alert
 counts, failing pods and ✻/✦ AI waiting / done counts in the tmux status bar, a "what changed"

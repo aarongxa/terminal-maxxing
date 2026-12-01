@@ -34,10 +34,18 @@ die() { tmux display-message "tmux-dev: $*" 2>/dev/null || echo "tmux-dev: $*" >
 resolve_ai() {
   local v="${ai:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}"
   case "$v" in
-    gemini) echo gemini ;;
-    claude) echo claude ;;
-    *) command -v claude >/dev/null 2>&1 && echo claude || echo gemini ;;
+    agy|antigravity) command -v agy >/dev/null 2>&1 && echo agy || echo gemini ;;
+    gemini)          echo gemini ;;
+    claude)          echo claude ;;
+    *)               if command -v agy >/dev/null 2>&1; then echo agy
+                     elif command -v claude >/dev/null 2>&1; then echo claude
+                     else echo gemini; fi ;;
   esac
+}
+
+agy_model() {
+  local m="${AGY_MODEL:-gemini-4-neon-high}"
+  case "$m" in neon|Neon|NEON|gemini-4-neon) echo "gemini-4-neon-high" ;; *) echo "$m" ;; esac
 }
 
 gemini_model() {
@@ -80,7 +88,12 @@ open_dir() {
   win=$(tmux new-window -P -F '#{window_id}' -n "$name" -c "$dir" \
         "TMUX_DEV=1 $edit; exec '$sh_bin'")
   tmux set-option -w -t "$win" @dev_dir "$key"
-  if [[ "$chosen_ai" == gemini ]]; then
+  if [[ "$chosen_ai" == agy ]]; then
+    local amodel
+    amodel=$(agy_model)
+    tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
+         "agy --model '$amodel'; exec '$sh_bin'"
+  elif [[ "$chosen_ai" == gemini ]]; then
     local gmodel
     gmodel=$(gemini_model)
     tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
@@ -135,9 +148,9 @@ pick() {
 pick_mode=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -g|--gemini) ai=gemini; shift ;;
-    --claude)    ai=claude; shift ;;
-    -a|--ai)     ai="${2:?ai required}"; shift 2 ;;
+    -g|--agy|--gemini) ai=$(command -v agy >/dev/null 2>&1 && echo agy || echo gemini); shift ;;
+    --claude)          ai=claude; shift ;;
+    -a|--ai)           ai="${2:?ai required}"; shift 2 ;;
     -p|--pick)   pick_mode=1; shift ;;
     --wait-ide)  wait_ide "$2"; exit 0 ;;
     -h|--help)   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;

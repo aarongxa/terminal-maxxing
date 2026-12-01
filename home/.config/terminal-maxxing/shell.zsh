@@ -46,9 +46,40 @@ mkcd() {
 }
 
 # =============================================
-# Gemini CLI (default model: gemini-4-neon / neon)
+# Antigravity CLI (agy) & Gemini CLI (default: Gemini 4 Neon High)
 # =============================================
+export AGY_MODEL="${AGY_MODEL:-gemini-4-neon-high}"
 export GEMINI_MODEL="${GEMINI_MODEL:-gemini-4-neon}"
+alias agy-ask='gemini-ask'
+alias agy-fzf='gemini-fzf'
+
+_tm_agy_model() {
+    local m="${1:-${AGY_MODEL:-gemini-4-neon-high}}"
+    case "$m" in
+        neon|Neon|NEON|gemini-4-neon) echo "gemini-4-neon-high" ;;
+        *) echo "$m" ;;
+    esac
+}
+
+agy() {
+    local has_model=0 arg first="${1:-}"
+    case "$first" in
+        acp|agent|agents|changelog|conversations|help|install|mcp|mic-serve|models|plugin|plugins|remote-control|update|-h|--help|-v|--version)
+            command agy "$@"
+            return
+            ;;
+    esac
+    for arg in "$@"; do
+        case "$arg" in
+            --model|--model=*) has_model=1; break ;;
+        esac
+    done
+    if (( has_model )); then
+        command agy "$@"
+    else
+        command agy --model "$(_tm_agy_model)" "$@"
+    fi
+}
 
 _tm_gemini_model() {
     local m="${1:-${GEMINI_MODEL:-gemini-4-neon}}"

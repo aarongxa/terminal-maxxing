@@ -228,6 +228,34 @@ json.dump(d, open(p, "w"), indent=2); open(p, "a").write("\n")
 EOF
 fi
 
+say "Configuring Antigravity CLI (agy) hooks & Gemini 4 Neon default"
+if [ -z "$DRY" ]; then
+    mkdir -p "$HOME/.gemini/config" "$HOME/.gemini/antigravity-cli"
+    [ -f "$HOME/.gemini/config/hooks.json" ] && cp -p "$HOME/.gemini/config/hooks.json" "$HOME/.gemini/config/hooks.json.bak-$(date +%Y%m%d%H%M%S)"
+    [ -f "$HOME/.gemini/antigravity-cli/settings.json" ] && cp -p "$HOME/.gemini/antigravity-cli/settings.json" "$HOME/.gemini/antigravity-cli/settings.json.bak-$(date +%Y%m%d%H%M%S)"
+    python3 - <<'EOF'
+import json, os
+
+# 1. Antigravity CLI default model -> Gemini 4 Neon (High) if not already set
+sp = os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+sd = json.load(open(sp)) if os.path.exists(sp) else {}
+sd.setdefault("model", "Gemini 4 Neon (High)")
+json.dump(sd, open(sp, "w"), indent=2); open(sp, "a").write("\n")
+
+# 2. Antigravity global hooks -> ~/.gemini/config/hooks.json
+hp = os.path.expanduser("~/.gemini/config/hooks.json")
+hd = json.load(open(hp)) if os.path.exists(hp) else {}
+cmd = os.path.expanduser("~/.gemini/hooks/tmux-gemini-state.sh")
+hd["terminal-maxxing-tmux"] = {
+    "SessionStart": [{"hooks": [{"type": "command", "command": f"{cmd} clear", "timeout": 5}]}],
+    "PreInvocation": [{"hooks": [{"type": "command", "command": f"{cmd} working", "timeout": 5}]}],
+    "PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": f"{cmd} resume", "timeout": 5}]}],
+    "Stop": [{"hooks": [{"type": "command", "command": f"{cmd} done", "timeout": 5}]}],
+}
+json.dump(hd, open(hp, "w"), indent=2); open(hp, "a").write("\n")
+EOF
+fi
+
 say "Configuring Gemini CLI hooks & default model (gemini-4-neon) in ~/.gemini/settings.json"
 if [ -z "$DRY" ]; then
     mkdir -p "$HOME/.gemini"
@@ -284,7 +312,7 @@ fi
 # 4. Report what's still missing (these come from your OS package manager)
 #--------------------------------------------------------------------------
 missing=()
-for c in tmux git jq gpg pinentry-curses python3 aws session-manager-plugin gotoaws bat starship lsd rg claude gemini cf wrangler cloudflared herdr kubectl; do command -v "$c" >/dev/null || missing+=("$c"); done
+for c in tmux git jq gpg pinentry-curses python3 aws session-manager-plugin gotoaws bat starship lsd rg claude agy gemini cf wrangler cloudflared herdr kubectl; do command -v "$c" >/dev/null || missing+=("$c"); done
 python3 -c "import boto3" 2>/dev/null || missing+=("python3-boto3 (aws-* bulk lookups)")
 echo
 say "Done."

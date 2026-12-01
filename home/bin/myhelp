@@ -327,16 +327,18 @@ t_claude() {
 }
 
 t_gemini() {
-    h "Gemini CLI  (default model: gemini-4-neon / neon)"
-    k "Alt+g"                      "persistent Gemini popup for this project (toggle)"
-    k "prefix E"                   "Gemini split to the right (gemini -m gemini-4-neon)"
-    k "Alt+G  ·  gemini-fzf"       "Gemini sessions picker: live panes + past projects"
-    k "Alt+m → 0  ·  tmux-dev -g"  "dev window: Neovim left │ Gemini CLI right"
-    k "gemini-ask PROMPT"          "open Gemini in a new window briefed with stdin / -f FILE"
-    k "gf → I"                     "git-fzf: add all + commit with Gemini-drafted subject"
-    k "Alt+m O → Default AI CLI"   "switch default dev/ask AI between claude and gemini (@tm_ai)"
-    n "Shell wrapper sets -m gemini-4-neon automatically (override: GEMINI_MODEL=... or -m)."
-    n "Hook: ~/.gemini/hooks/tmux-gemini-state.sh · popup: ~/bin/tmux-gemini-popup"
+    h "Antigravity CLI (agy) & Gemini CLI  (default: Gemini 4 Neon High)"
+    k "Alt+g"                      "persistent Antigravity / Gemini popup for this project (toggle)"
+    k "prefix E"                   "Antigravity / Gemini split to the right (gemini-4-neon-high)"
+    k "Alt+G  ·  agy-fzf"          "sessions picker: live panes + saved agy conversations + projects"
+    k "Alt+m → 0  ·  tmux-dev -g"  "dev window: Neovim left │ Antigravity CLI right"
+    k "agy-ask / gemini-ask PROMPT" "open Antigravity/Gemini in a new window briefed with stdin / -f FILE"
+    k "Alt+w"                      "jump to any waiting/done AI window (Claude or Antigravity/Gemini)"
+    k "gf → I"                     "git-fzf: add all + commit with Antigravity/Gemini-drafted subject"
+    k "tm-setup antigravity"       "configure agy sign-in, Gemini 4 Neon default, hooks & @tm_ai"
+    k "Alt+m O → Default AI CLI"   "switch default dev/ask AI between agy, claude, and gemini (@tm_ai)"
+    n "Shell wrapper sets --model gemini-4-neon-high automatically (override: AGY_MODEL / --model)."
+    n "Hooks: ~/.gemini/config/hooks.json → ~/.gemini/hooks/tmux-gemini-state.sh"
 }
 
 t_cloudflare() {
@@ -348,7 +350,11 @@ t_cloudflare() {
     k "cff r2  ·  cff kv  ·  cff d1" "R2 buckets · KV namespaces (preview keys) · D1 databases"
     k "cff whoami"                   "verify API token, list accounts, cf / wrangler / cloudflared versions"
     k "cf auth login · cf cli search" "official Cloudflare CLI (2,900+ API commands, dev/deploy)"
-    n "Login: ~/.config/cloudflare-fzf/credentials (CLOUDFLARE_API_TOKEN; set via tm-setup logins)"
+    n "Token: https://dash.cloudflare.com/profile/api-tokens → Create Custom Token"
+    n "  Use a User API Token (cfut_...) or Account API Token (cfat_... + CLOUDFLARE_ACCOUNT_ID)."
+    n "  NOT Global API Key, NOT an OAuth code with ':'. Recommended read perms:"
+    n "  Account (Settings, Workers, Pages, R2, KV, D1, Tunnel: Read) + Zone (Zone, DNS: Read)."
+    n "Saved in ~/.config/cloudflare-fzf/credentials (mode 600) via: tm-setup logins"
 }
 
 t_fail() {
@@ -443,7 +449,7 @@ TOPICS=(
   "fzf|fuzzy|t_fzf|fuzzy finder keys in shell, tmux, Neovim"
   "git|lazygit lg|t_git|lazygit keys"
   "claude|ai cc|t_claude|Claude Code in tmux and Neovim"
-  "gemini|gem neon|t_gemini|Gemini CLI in tmux (default model: gemini-4-neon)"
+  "gemini|agy antigravity gem neon|t_gemini|Antigravity CLI (agy) & Gemini CLI in tmux (Neon default)"
   "fail|trouble errors debug|t_fail|when SSH fails"
   "files|config dotfiles|t_files|where everything lives"
 )

@@ -30,7 +30,7 @@ SETTINGS=(
   "@oasis_pane_borders|header arrows|Pane borders|o"
   "@tm_paint|on off|Theme colours in panes|p"
   "@oasis_window_agents|on off|AI agent icons on tabs|w"
-  "@tm_ai|claude gemini|Default AI CLI (dev/ask)|I"
+  "@tm_ai|agy claude gemini|Default AI CLI (dev/ask)|I"
   "mouse|on off|Mouse|M"
   "status-interval|2 1 5 15|Status refresh (s)|i"
   "@tm_alerts|on off|Alerts in status bar|a"

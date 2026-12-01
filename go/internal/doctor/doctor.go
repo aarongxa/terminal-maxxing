@@ -226,7 +226,7 @@ func chkPrograms() []result {
 	}
 
 	var missing []string
-	for _, c := range []string{"bat", "fd", "delta", "starship", "aws", "kubectl", "nvim", "lazygit", "k9s", "gemini", "claude", "cf", "wrangler", "cloudflared"} {
+	for _, c := range []string{"bat", "fd", "delta", "starship", "aws", "kubectl", "nvim", "lazygit", "k9s", "agy", "gemini", "claude", "cf", "wrangler", "cloudflared"} {
 		if _, err := exec.LookPath(c); err != nil {
 			missing = append(missing, c)
 		}
@@ -239,7 +239,7 @@ func chkPrograms() []result {
 
 func chkLogins(home, binDir string) []result {
 	tools := []string{"jira", "confluence", "jenkins", "zabbix", "incident"}
-	res := make([][]result, len(tools)+3)
+	res := make([][]result, len(tools)+4)
 	var wg sync.WaitGroup
 
 	for i, t := range tools {
@@ -275,10 +275,11 @@ func chkLogins(home, binDir string) []result {
 		}(i, t)
 	}
 
-	wg.Add(3)
+	wg.Add(4)
 	go func() { defer wg.Done(); res[len(tools)] = chkClaudeLogin(home) }()
-	go func() { defer wg.Done(); res[len(tools)+1] = chkGeminiLogin(home) }()
-	go func() { defer wg.Done(); res[len(tools)+2] = chkCloudflareLogin(home) }()
+	go func() { defer wg.Done(); res[len(tools)+1] = chkAntigravityLogin(home) }()
+	go func() { defer wg.Done(); res[len(tools)+2] = chkGeminiLogin(home) }()
+	go func() { defer wg.Done(); res[len(tools)+3] = chkCloudflareLogin(home) }()
 	wg.Wait()
 
 	var flat []result
@@ -332,6 +333,42 @@ func chkClaudeLogin(home string) []result {
 	return out
 }
 
+func chkAntigravityLogin(home string) []result {
+	if _, err := exec.LookPath("agy"); err != nil {
+		return []result{{lvlInfo, "antigravity (agy)", "not installed", "brew install --cask antigravity-cli"}}
+	}
+	ver := cmdLine("agy", "--version")
+	if ver == "" {
+		ver = "installed"
+	}
+	model := os.Getenv("AGY_MODEL")
+	if b, err := os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json")); err == nil {
+		var sd struct {
+			Model string `json:"model"`
+		}
+		if json.Unmarshal(b, &sd) == nil && sd.Model != "" {
+			model = sd.Model
+		}
+	}
+	if model == "" {
+		model = "gemini-4-neon-high"
+	}
+	hooksOK := false
+	if b, err := os.ReadFile(filepath.Join(home, ".gemini", "config", "hooks.json")); err == nil {
+		hooksOK = bytes.Contains(b, []byte("terminal-maxxing-tmux"))
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	if exec.CommandContext(ctx, "agy", "models").Run() != nil {
+		return []result{{lvlWarn, "antigravity (agy)", fmt.Sprintf("%s · not signed in", ver), "run agy (or: tm-setup antigravity)"}}
+	}
+	out := []result{{lvlOK, "antigravity (agy)", fmt.Sprintf("%s · model=%s", ver, model), ""}}
+	if !hooksOK {
+		out = append(out, result{lvlWarn, "agy tmux hooks", "not installed in ~/.gemini/config/hooks.json", "tm-setup antigravity"})
+	}
+	return out
+}
+
 func chkGeminiLogin(home string) []result {
 	if _, err := exec.LookPath("gemini"); err != nil {
 		return []result{{lvlInfo, "gemini", "not installed", "brew install gemini-cli"}}
@@ -365,6 +402,13 @@ func chkCloudflareLogin(home string) []result {
 	if tok == "" {
 		tok = readKV(credFile, "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN")
 	}
+	acctID := os.Getenv("CLOUDFLARE_ACCOUNT_ID")
+	if acctID == "" {
+		acctID = os.Getenv("CF_ACCOUNT_ID")
+	}
+	if acctID == "" {
+		acctID = readKV(credFile, "CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID")
+	}
 	if tok == "" {
 		if _, err := exec.LookPath("cf"); err == nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -376,27 +420,57 @@ func chkCloudflareLogin(home string) []result {
 		}
 		return []result{{lvlInfo, "cloudflare", "not configured", "tm-setup logins  (or cloudflare-fzf -h)"}}
 	}
+	if strings.Contains(tok, ":") {
+		return []result{{lvlBad, "cloudflare", "invalid token format (contains ':'; looks like an OAuth code)", "create a Custom API Token at dash.cloudflare.com/profile/api-tokens"}}
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	client := &http.Client{Timeout: 15 * time.Second}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.cloudflare.com/client/v4/user/tokens/verify", nil)
-	req.Header.Set("Authorization", "Bearer "+tok)
-	resp, err := client.Do(req)
-	if err != nil {
-		return []result{{lvlBad, "cloudflare", "cannot reach api.cloudflare.com", "check network; try: cloudflare-fzf whoami"}}
+	cfGet := func(url string) (int, []byte, error) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		_, _ = buf.ReadFrom(resp.Body)
+		return resp.StatusCode, buf.Bytes(), nil
 	}
-	defer resp.Body.Close()
-	var vr struct {
+	type verifyResp struct {
 		Success bool `json:"success"`
 		Result  struct {
 			Status string `json:"status"`
 		} `json:"result"`
 	}
-	if resp.StatusCode == 200 && json.NewDecoder(resp.Body).Decode(&vr) == nil && vr.Success && vr.Result.Status == "active" {
-		return []result{{lvlOK, "cloudflare", "API token active", ""}}
+	// 1. User API Token verify
+	code, body, err := cfGet("https://api.cloudflare.com/client/v4/user/tokens/verify")
+	if err != nil {
+		return []result{{lvlBad, "cloudflare", "cannot reach api.cloudflare.com", "check network; try: cloudflare-fzf whoami"}}
 	}
-	return []result{{lvlBad, "cloudflare", fmt.Sprintf("API token rejected (HTTP %d)", resp.StatusCode), "check CLOUDFLARE_API_TOKEN in " + tilde(credFile, home)}}
+	var vr verifyResp
+	if code == 200 && json.Unmarshal(body, &vr) == nil && vr.Success && vr.Result.Status == "active" {
+		return []result{{lvlOK, "cloudflare", "user API token active", ""}}
+	}
+	// 2. Account API Token verify
+	if acctID != "" {
+		if c2, b2, err2 := cfGet("https://api.cloudflare.com/client/v4/accounts/" + acctID + "/tokens/verify"); err2 == nil {
+			var vr2 verifyResp
+			if c2 == 200 && json.Unmarshal(b2, &vr2) == nil && vr2.Success && vr2.Result.Status == "active" {
+				return []result{{lvlOK, "cloudflare", "account API token active · " + acctID, ""}}
+			}
+		}
+	}
+	// 3. Fallback: scoped / account token check via /accounts or /zones
+	if c3, b3, err3 := cfGet("https://api.cloudflare.com/client/v4/accounts?per_page=1"); err3 == nil && c3 == 200 && bytes.Contains(b3, []byte(`"success":true`)) {
+		return []result{{lvlOK, "cloudflare", "API token ok", ""}}
+	}
+	if c4, b4, err4 := cfGet("https://api.cloudflare.com/client/v4/zones?per_page=1"); err4 == nil && c4 == 200 && bytes.Contains(b4, []byte(`"success":true`)) {
+		return []result{{lvlOK, "cloudflare", "zone-scoped API token ok", ""}}
+	}
+	return []result{{lvlBad, "cloudflare", fmt.Sprintf("API token rejected (HTTP %d)", code), "use a User (cfut_…) or Account (cfat_… + CLOUDFLARE_ACCOUNT_ID) token in " + tilde(credFile, home)}}
 }
 
 func chkServices(home, binDir string) []result {

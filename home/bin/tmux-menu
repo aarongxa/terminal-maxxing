@@ -133,10 +133,10 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     code) TITLE="Code · AI · git"; PICKS="o c 1 W l g"; ITEMS=( \
     "Dev window picker   M-o"    o   "display-popup -E -w 80% -h 60% -T ' ✻ dev: nvim │ ai ' '~/bin/tmux-dev -p'" \
     "Dev window here    pfx V"    v   "run-shell -b \"cd '#{pane_current_path}' && ~/bin/tmux-dev\"" \
-    "Dev window (Gemini)     "   0   "display-popup -E -w 80% -h 60% -T ' ✦ dev: nvim │ gemini ' '~/bin/tmux-dev -g -p'" \
-    "Gemini popup (neon) M-g"    1   "display-popup -E -w 85% -h 85% -T ' ✦ Gemini (neon) · #{b:pane_current_path} ' \"~/bin/tmux-gemini-popup '#{pane_current_path}'\"" \
-    "Gemini split right pfx E"   2   "split-window -h -l 42% -c '#{pane_current_path}' 'gemini -m gemini-4-neon'" \
-    "Gemini sessions     M-G"    3   "display-popup -E -w 94% -h 88% -T ' ✦ Gemini sessions ' \"~/bin/gemini-fzf '$c' '$pane'\"" \
+    "Dev window (Antigravity) "  0   "display-popup -E -w 80% -h 60% -T ' ✦ dev: nvim │ agy ' '~/bin/tmux-dev -g -p'" \
+    "Antigravity popup   M-g"    1   "display-popup -E -w 85% -h 85% -T ' ✦ Antigravity (neon) · #{b:pane_current_path} ' \"~/bin/tmux-gemini-popup '#{pane_current_path}'\"" \
+    "Antigravity split  pfx E"   2   "split-window -h -l 42% -c '#{pane_current_path}' 'if command -v agy >/dev/null 2>&1; then agy --model gemini-4-neon-high; else gemini -m gemini-4-neon; fi'" \
+    "Antigravity sessions M-G"   3   "display-popup -E -w 94% -h 88% -T ' ✦ Antigravity / Gemini sessions ' \"~/bin/gemini-fzf '$c' '$pane'\"" \
     "Claude popup        M-c"    c   "display-popup -E -w 85% -h 85% -T ' ✻ Claude · #{b:pane_current_path} ' \"~/bin/tmux-claude-popup '#{pane_current_path}'\"" \
     "Claude split right pfx C"    C   "split-window -h -l 42% -c '#{pane_current_path}' claude" \
     "Jump to waiting AI  M-w"    W   "run-shell -b '~/bin/claude-waiting next $c'" \
@@ -175,9 +175,9 @@ section_menu() {   # name client pane
 sessions_menu() {
   local c=$1 cur items=() i=0 keys=123456789 name wins att mark
   cur=$(tmux display -p -c "$c" '#{session_name}')
-  # hidden AI popup sessions (claude-*, gemini-*) are left out
+  # hidden AI popup sessions (claude-*, agy-*, gemini-*) are left out
   while IFS=$'\t' read -r name wins att; do
-    [[ $name == claude-* || $name == gemini-* ]] && continue
+    [[ $name == claude-* || $name == agy-* || $name == gemini-* ]] && continue
     mark=" "; [[ $name == "$cur" ]] && mark="●"
     [[ $att -gt 0 && $name != "$cur" ]] && mark="○"
     items+=("$mark $name  ($wins win)" "${keys:i:1}" "switch-client -c '$c' -t '=$name'")

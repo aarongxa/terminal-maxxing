@@ -121,29 +121,36 @@ timeline() {   # file → "- HH:MM UTC (HH:MM local) — text" lines
   done
 }
 
-summary() {   # file → <file>.summary.md: a few sentences by claude -p (no tools; the log goes on stdin)
-  local f=$1 out tmp claude_bin sz max=400000 txt rc err
+summary() {   # file → <file>.summary.md: a few sentences by claude/agy -p (no tools; the log goes on stdin)
+  local f=$1 out tmp claude_bin sz max=400000 txt rc err who="Claude"
   [[ -r $f ]] || { echo "tmux-record: no such recording: $f" >&2; return 1; }
   out=${f%.log}.summary.md
-  claude_bin=${CLAUDE_BIN:-$(command -v claude || echo "$HOME/.local/bin/claude")}   # CLAUDE_BIN: tests
+  local pref="${TM_AI:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}"
   sz=$(stat -c %s "$f")
   err=$(mktemp) || return 1
-  # A summariser only: no tools, no MCP servers (e.g. CloudTrail), no skills, no user settings
-  # (hooks, output style: only "project" settings, and the log folder has none), its own system
-  # prompt. Runs from the log's folder so no project CLAUDE.md applies. (--bare would skip more,
-  # but it accepts only an API key, not your Claude login.)
-  txt=$(cd "$(dirname "$f")" && { (( sz > max )) && echo "# (only the last $max of $sz bytes are included)"; tail -c "$max" "$f"; } |
-    "$claude_bin" -p --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands \
-      --setting-sources project ${TMUX_RECORD_SUMMARY_MODEL:+--model "$TMUX_RECORD_SUMMARY_MODEL"} \
-      --system-prompt "You summarise terminal recordings. You have no tools and you do not investigate, advise or review; you only describe what the log shows. Reply with one plain paragraph of 3 to 5 sentences and nothing else: no headings, bullets, bold, code blocks, warnings or next steps." \
-      "The input is a timestamped terminal recording of a tmux pane (an engineer's shell session; lines with ✎ NOTE: are their own notes). Summarise the work performed in 3 to 5 plain sentences: what was looked at, what was found, what was changed, and how it ended. Name hosts, services, tickets and commands as they appear. Do not invent anything that is not in the log, and never repeat secrets, tokens or passwords. Output only the sentences." 2>"$err"); rc=$?
+  local sys_p="You summarise terminal recordings. You have no tools and you do not investigate, advise or review; you only describe what the log shows. Reply with one plain paragraph of 3 to 5 sentences and nothing else: no headings, bullets, bold, code blocks, warnings or next steps."
+  local usr_p="The input is a timestamped terminal recording of a tmux pane (an engineer's shell session; lines with ✎ NOTE: are their own notes). Summarise the work performed in 3 to 5 plain sentences: what was looked at, what was found, what was changed, and how it ended. Name hosts, services, tickets and commands as they appear. Do not invent anything that is not in the log, and never repeat secrets, tokens or passwords. Output only the sentences."
+
+  if [[ "$pref" == agy || "$pref" == antigravity ]] || { [[ -z "${CLAUDE_BIN:-}" ]] && ! command -v claude >/dev/null 2>&1 && command -v agy >/dev/null 2>&1; }; then
+    who="Antigravity"
+    local amodel="${TMUX_RECORD_SUMMARY_MODEL:-${AGY_MODEL:-gemini-4-neon-high}}"
+    case "$amodel" in neon|Neon|NEON|gemini-4-neon) amodel="gemini-4-neon-high" ;; esac
+    txt=$(cd "$(dirname "$f")" && { printf '%s\n\n%s\n\n' "$sys_p" "$usr_p"; (( sz > max )) && echo "# (only the last $max of $sz bytes are included)"; tail -c "$max" "$f"; } |
+      env -u TMUX -u TMUX_PANE agy --model "$amodel" --disable-slash-commands -p - 2>"$err"); rc=$?
+  else
+    claude_bin=${CLAUDE_BIN:-$(command -v claude || echo "$HOME/.local/bin/claude")}   # CLAUDE_BIN: tests
+    txt=$(cd "$(dirname "$f")" && { (( sz > max )) && echo "# (only the last $max of $sz bytes are included)"; tail -c "$max" "$f"; } |
+      "$claude_bin" -p --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands \
+        --setting-sources project ${TMUX_RECORD_SUMMARY_MODEL:+--model "$TMUX_RECORD_SUMMARY_MODEL"} \
+        --system-prompt "$sys_p" "$usr_p" 2>"$err"); rc=$?
+  fi
   if (( rc != 0 )) || [[ -z ${txt//[[:space:]]/} ]]; then
-    echo "tmux-record: no summary from Claude: $(head -c 300 "$err") ${txt:0:300}" >&2; rm -f "$err"; return 1
+    echo "tmux-record: no summary from $who: $(head -c 300 "$err") ${txt:0:300}" >&2; rm -f "$err"; return 1
   fi
   rm -f "$err"
   tmp=$(umask 077; mktemp "$out.XXXXXX") || return 1
   { echo "# Summary — ${f##*/}"; echo
-    echo "_Recording: ${f/#$HOME/\~} · summarised $(date '+%Y-%m-%d %H:%M %Z') by Claude_"; echo
+    echo "_Recording: ${f/#$HOME/\~} · summarised $(date '+%Y-%m-%d %H:%M %Z') by $who_"; echo
     printf '%s\n' "$txt"; } >"$tmp" && mv "$tmp" "$out" && echo "$out"
 }
 

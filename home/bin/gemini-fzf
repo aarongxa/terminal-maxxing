@@ -1,22 +1,25 @@
 #!/usr/bin/env bash
-# gemini-fzf — Gemini CLI sessions in fzf: running tmux panes, plus past project sessions.
+# gemini-fzf — Antigravity CLI (agy) & Gemini CLI sessions in fzf: live panes + saved conversations.
 #
 #   gemini-fzf [CLIENT PANE]   picker (Alt+Shift+g / Alt+m)
 #   gemini-fzf -l              print the list and exit
 #
-# Default model: gemini-4-neon (override with GEMINI_MODEL).
-# Keys:  Enter    running -> jump to its pane (a hidden Alt+g session opens as a popup)
-#                 past    -> `gemini -m <model> --resume <id>` in a new window
+# Prefers Antigravity CLI (`agy --model gemini-4-neon-high`), falls back to `gemini -m gemini-4-neon`.
+# Keys:  Enter    running -> jump to its pane (a hidden Alt+g popup reopens as a popup)
+#                 past    -> resume in a new window (`agy --conversation ID` or `gemini --resume`)
 #        C-v      past -> resume in a split to the right of the pane you came from
-#        A-n      new gemini window in the selected row's directory
-#        C-u      refresh      Esc quit
+#        A-n      new Antigravity / Gemini window in the selected row's directory
+#        C-y      copy session / conversation ID      C-u refresh      Esc quit
 set -u
 
 self=$(readlink -f "$0")
 BIN=${self%/*}
-model="${GEMINI_MODEL:-gemini-4-neon}"
-case "$model" in neon|Neon|NEON) model="gemini-4-neon" ;; esac
-gemini_bin=${GEMINI_BIN:-$(command -v gemini || echo "$HOME/.local/bin/gemini")}
+agy_bin=${AGY_BIN:-$(command -v agy 2>/dev/null || true)}
+gemini_bin=${GEMINI_BIN:-$(command -v gemini 2>/dev/null || echo "$HOME/.local/bin/gemini")}
+agy_model="${AGY_MODEL:-gemini-4-neon-high}"
+case "$agy_model" in neon|Neon|NEON|gemini-4-neon) agy_model="gemini-4-neon-high" ;; esac
+gem_model="${GEMINI_MODEL:-gemini-4-neon}"
+case "$gem_model" in neon|Neon|NEON) gem_model="gemini-4-neon" ;; esac
 
 FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
 . "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
@@ -24,13 +27,13 @@ FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
 : "${C_GRN:=$'\e[32m'}" "${C_CYN:=$'\e[36m'}" "${C_PUR:=$'\e[35m'}" "${C_DIM:=$'\e[2m'}" "${C_OFF:=$'\e[0m'}"
 
 list_rows() {
-  # 1. Running tmux panes running gemini
+  # 1. Running tmux panes running agy or gemini
   if [[ -n "${TMUX:-}" ]]; then
     tmux list-panes -a -F $'#{session_name}\t#{window_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{window_name}' 2>/dev/null |
       while IFS=$'\t' read -r sess win pane cmd cwd wname; do
-        [[ $cmd == gemini || $sess == gemini-* ]] || continue
+        [[ $cmd == agy || $cmd == gemini || $sess == agy-* || $sess == gemini-* ]] || continue
         local tag="live"
-        [[ $sess == gemini-* ]] && tag="popup"
+        [[ $sess == agy-* || $sess == gemini-* ]] && tag="popup"
         printf 'live\t%s\t%s\t%s\t%s● %-6s%s %s%-26s%s %s%s%s\n' \
           "$pane" "$cwd" "$sess" \
           "$C_GRN" "$tag" "$C_OFF" \
@@ -39,15 +42,27 @@ list_rows() {
       done
   fi
 
-  # 2. Recent Gemini projects from ~/.gemini/projects.json (resume latest)
+  # 2. Saved Antigravity CLI conversations (`agy conversations list`)
+  if [[ -n "$agy_bin" ]]; then
+    "$agy_bin" conversations list --limit 50 --sort age 2>/dev/null |
+      awk -v pur="$C_PUR" -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" -v home="$HOME" '
+        /^[0-9a-f]{8}-[0-9a-f]{4}-/ {
+          id = $1
+          rest = substr($0, length(id) + 1)
+          gsub(/^[ \t]+/, "", rest)
+          printf "agy\t%s\t%s\t%s\t%s✦ %-6s%s %s%-36s%s %s%s%s\n", id, home, id, pur, "agy", off, cyn, id, off, dim, rest, off
+        }'
+  fi
+
+  # 3. Recent Gemini CLI projects from ~/.gemini/projects.json
   local pf="$HOME/.gemini/projects.json"
   if [[ -r "$pf" ]] && command -v jq >/dev/null 2>&1; then
     jq -r '.projects // {} | to_entries[] | "\(.key)\t\(.value)"' "$pf" 2>/dev/null |
       while IFS=$'\t' read -r pdir pname; do
         [[ -d "$pdir" ]] || continue
-        printf 'past\tlatest\t%s\t%s\t%s✦ %-6s%s %s%-26s%s %s%s%s\n' \
+        printf 'gemini\tlatest\t%s\t%s\t%s✦ %-6s%s %s%-26s%s %s%s%s\n' \
           "$pdir" "$pname" \
-          "$C_PUR" "resume" "$C_OFF" \
+          "$C_PUR" "gemini" "$C_OFF" \
           "$C_CYN" "$pname" "$C_OFF" \
           "$C_DIM" "${pdir/#$HOME/\~}" "$C_OFF"
       done
@@ -62,12 +77,14 @@ esac
 
 client=${1:-$(tmux display -p '#{client_name}' 2>/dev/null || true)}
 origin=${2:-$(tmux display -p '#{pane_id}' 2>/dev/null || true)}
+prompt_label="✦ agy ($agy_model)"
+[[ -z "$agy_bin" ]] && prompt_label="✦ gemini ($gem_model)"
 
 out=$(list_rows | fzf --ansi --reverse --no-sort -d $'\t' --with-nth 5 \
-  --prompt " ✦ gemini ($model) ❯ " \
-  --header "Enter jump/resume · C-v split right · A-n new window · C-u refresh · Esc quit" \
+  --prompt " $prompt_label ❯ " \
+  --header "Enter jump/resume · C-v split right · A-n new window · C-y copy ID · C-u refresh · Esc quit" \
   --color "$FZF_COLORS" \
-  --expect 'ctrl-v,alt-n' \
+  --expect 'ctrl-v,alt-n,ctrl-y' \
   --bind "ctrl-u:reload('$self' --_list)") || exit 0
 
 key=$(sed -n 1p <<<"$out")
@@ -75,22 +92,40 @@ row=$(sed -n 2p <<<"$out")
 [[ -n "$row" ]] || exit 0
 IFS=$'\t' read -r kind target cwd sess _ <<<"$row"
 
+if [[ $key == ctrl-y ]]; then
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$target"; tmux display-message "copied $target"; else echo "$target"; fi
+  exit 0
+fi
+
 if [[ $key == alt-n ]]; then
-  tmux new-window -c "$cwd" -n "✦ $(basename "$cwd")" "$gemini_bin" -m "$model"
+  if [[ -n "$agy_bin" ]]; then
+    tmux new-window -c "$cwd" -n "✦ $(basename "$cwd")" "$agy_bin" --model "$agy_model"
+  else
+    tmux new-window -c "$cwd" -n "✦ $(basename "$cwd")" "$gemini_bin" -m "$gem_model"
+  fi
   exit 0
 fi
 
 if [[ $kind == live ]]; then
-  if [[ $sess == gemini-* ]]; then
+  if [[ $sess == agy-* || $sess == gemini-* ]]; then
     exec "$BIN/tmux-gemini-popup" "$cwd"
   fi
   tmux switch-client ${client:+-c "$client"} -t "$target" 2>/dev/null || tmux select-pane -t "$target"
   exit 0
 fi
 
-# Resume past session
+if [[ $kind == agy && -n "$agy_bin" ]]; then
+  if [[ $key == ctrl-v && -n "$origin" ]]; then
+    tmux split-window -h -l 42% -t "$origin" -c "$cwd" "$agy_bin" --model "$agy_model" --conversation "$target"
+  else
+    tmux new-window -c "$cwd" -n "✦ agy:${target:0:8}" "$agy_bin" --model "$agy_model" --conversation "$target"
+  fi
+  exit 0
+fi
+
+# Resume past gemini-cli session
 if [[ $key == ctrl-v && -n "$origin" ]]; then
-  tmux split-window -h -l 42% -t "$origin" -c "$cwd" "$gemini_bin" -m "$model" --resume "$target"
+  tmux split-window -h -l 42% -t "$origin" -c "$cwd" "$gemini_bin" -m "$gem_model" --resume "$target"
 else
-  tmux new-window -c "$cwd" -n "✦ $(basename "$cwd")" "$gemini_bin" -m "$model" --resume "$target"
+  tmux new-window -c "$cwd" -n "✦ $(basename "$cwd")" "$gemini_bin" -m "$gem_model" --resume "$target"
 fi

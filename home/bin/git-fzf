@@ -112,13 +112,22 @@ claude_msg() {
 }
 
 gemini_msg() {
-  command -v gemini >/dev/null || { info "gemini not found"; return 1; }
-  local diff model="${GEMINI_MODEL:-gemini-4-neon}"
-  case "$model" in neon|Neon|NEON) model="gemini-4-neon" ;; esac
+  local diff prompt
   diff=$(git diff --cached --stat; echo; git diff --cached | head -c 60000)
+  prompt="Write a git commit subject line for the staged diff below: imperative mood, at most 72 characters, no trailing period, no quotes, no prefix like 'feat:' unless the repo history uses them. Recent subjects for style: $(git log -5 --format='%s' 2>/dev/null | paste -sd'|'). Reply with the subject line only."
+  if command -v agy >/dev/null 2>&1; then
+    local model="${AGY_MODEL:-gemini-4-neon-high}"
+    case "$model" in neon|Neon|NEON|gemini-4-neon) model="gemini-4-neon-high" ;; esac
+    echo "${C_DIM}asking Antigravity ($model) for a message…${C_OFF}" >&2
+    printf '%s\n\n%s' "$prompt" "$diff" | env -u TMUX -u TMUX_PANE timeout 90 agy --model "$model" --disable-slash-commands -p - \
+      2>/dev/null | grep -v '^Warning:' | head -1 | sed 's/^["`'"'"']//; s/["`'"'"']$//'
+    return
+  fi
+  command -v gemini >/dev/null || { info "agy/gemini not found"; return 1; }
+  local model="${GEMINI_MODEL:-gemini-4-neon}"
+  case "$model" in neon|Neon|NEON) model="gemini-4-neon" ;; esac
   echo "${C_DIM}asking Gemini ($model) for a message…${C_OFF}" >&2
-  printf '%s' "$diff" | env -u TMUX -u TMUX_PANE timeout 90 gemini --skip-trust -m "$model" -p \
-    "Write a git commit subject line for the staged diff on stdin: imperative mood, at most 72 characters, no trailing period, no quotes, no prefix like 'feat:' unless the repo history uses them. Recent subjects for style: $(git log -5 --format='%s' 2>/dev/null | paste -sd'|'). Reply with the subject line only." \
+  printf '%s' "$diff" | env -u TMUX -u TMUX_PANE timeout 90 gemini --skip-trust -m "$model" -p "$prompt" \
     2>/dev/null | grep -v '^Warning:' | head -1 | sed 's/^["`'"'"']//; s/["`'"'"']$//'
 }
 
@@ -131,11 +140,12 @@ act_add_commit() {   # $1 = push after? $2 = claude|gemini?
   g add -A
   if [[ "$ai" == gemini ]]; then
     draft=$(gemini_msg) || true
-    [[ -z "$draft" ]] && info "no draft from Gemini; type one"
+    [[ -z "$draft" ]] && info "no draft from Antigravity/Gemini; type one"
   elif [[ -n "$ai" ]]; then
-    if [[ "${TM_AI:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}" == gemini ]] || { ! command -v claude >/dev/null 2>&1 && command -v gemini >/dev/null 2>&1; }; then
+    local pref="${TM_AI:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}"
+    if [[ "$pref" == agy || "$pref" == antigravity || "$pref" == gemini ]] || { ! command -v claude >/dev/null 2>&1 && { command -v agy >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1; }; }; then
       draft=$(gemini_msg) || true
-      [[ -z "$draft" ]] && info "no draft from Gemini; type one"
+      [[ -z "$draft" ]] && info "no draft from Antigravity/Gemini; type one"
     else
       draft=$(claude_msg) || true
       [[ -z "$draft" ]] && info "no draft from Claude; type one"

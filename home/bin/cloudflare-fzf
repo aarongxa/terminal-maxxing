@@ -141,21 +141,66 @@ ensure_account() {
 # ---- health check (tm-setup / tm-doctor) ------------------------------------
 cmd_check() {
   if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
-    if command -v wrangler >/dev/null 2>&1; then
+    if command -v cf >/dev/null 2>&1 && cf auth whoami >/dev/null 2>&1; then
+      echo "cf CLI logged in (no API token in $CRED_FILE for cloudflare-fzf)"
+      return 0
+    elif command -v wrangler >/dev/null 2>&1; then
       echo "CLOUDFLARE_API_TOKEN missing (wrangler $(wrangler --version 2>/dev/null | head -1) installed; set token in $CRED_FILE)"
     else
       echo "credentials missing ($CRED_FILE)"
     fi
     return 1
   fi
-  local ver st accts anames
-  ver=$(cfget "/user/tokens/verify" 2>&1) || { echo "${CFERR:-$ver}"; return 1; }
-  st=$(jq -r '.result.status // "unknown"' <<<"$ver" 2>/dev/null)
-  [[ "$st" == active ]] || { echo "token status: $st"; return 1; }
-  accts=$(cfget "/accounts?per_page=10" 2>/dev/null) || accts='{"result":[]}'
-  anames=$(jq -r '[.result[].name] | join(", ")' <<<"$accts" 2>/dev/null)
-  echo "token active${anames:+ · $anames}"
-  return 0
+  if [[ "$CLOUDFLARE_API_TOKEN" == *:* ]]; then
+    echo "invalid format: contains ':' (looks like an OAuth code, not an API token — create a Custom API Token at dash.cloudflare.com/profile/api-tokens)"
+    return 1
+  fi
+  if [[ "$CLOUDFLARE_API_TOKEN" =~ [[:space:]] ]]; then
+    echo "invalid format: token contains whitespace — re-copy from dash.cloudflare.com/profile/api-tokens"
+    return 1
+  fi
+
+  local ver st accts anames zcnt
+  # 1. User API Token verification (/user/tokens/verify)
+  if ver=$(cfget "/user/tokens/verify" 2>/dev/null); then
+    st=$(jq -r '.result.status // "unknown"' <<<"$ver" 2>/dev/null)
+    if [[ "$st" == active ]]; then
+      accts=$(cfget "/accounts?per_page=10" 2>/dev/null) || accts='{"result":[]}'
+      anames=$(jq -r '[.result[].name] | join(", ")' <<<"$accts" 2>/dev/null)
+      echo "user token active${anames:+ · $anames}"
+      return 0
+    fi
+    echo "user token status: $st"
+    return 1
+  fi
+
+  # 2. Account API Token verification (/accounts/<id>/tokens/verify)
+  if [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+    if ver=$(cfget "/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" 2>/dev/null); then
+      st=$(jq -r '.result.status // "unknown"' <<<"$ver" 2>/dev/null)
+      if [[ "$st" == active ]]; then
+        echo "account token active · account $CLOUDFLARE_ACCOUNT_ID"
+        return 0
+      fi
+      echo "account token status: $st"
+      return 1
+    fi
+  fi
+
+  # 3. Fallback for narrowly-scoped or account tokens without CLOUDFLARE_ACCOUNT_ID set yet
+  if accts=$(cfget "/accounts?per_page=10" 2>/dev/null); then
+    anames=$(jq -r '[.result[].name] | join(", ")' <<<"$accts" 2>/dev/null)
+    echo "token ok${anames:+ · $anames}"
+    return 0
+  fi
+  if ver=$(cfget "/zones?per_page=5" 2>/dev/null); then
+    zcnt=$(jq -r '.result_info.total_count // (.result | length)' <<<"$ver" 2>/dev/null)
+    echo "zone-scoped token ok ($zcnt zone(s))"
+    return 0
+  fi
+
+  echo "${CFERR:-token rejected — use a User API Token (cfut_...) or Account API Token (cfat_... + CLOUDFLARE_ACCOUNT_ID) from dash.cloudflare.com/profile/api-tokens}"
+  return 1
 }
 
 cmd_whoami() {

@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Persistent Gemini CLI popup for tmux (bound to Alt+g in ~/.tmux.conf).
-# One background tmux session per project directory ("gemini-<dir>-<hash>"),
-# so closing the popup (Alt+g again) leaves Gemini running; reopening from the
-# same directory reattaches to the same conversation.
-# Default model: gemini-4-neon (override with GEMINI_MODEL).
+# Persistent Antigravity CLI (agy) / Gemini CLI popup for tmux (bound to Alt+g).
+# One background tmux session per project directory ("agy-<dir>-<hash>" or "gemini-<dir>-<hash>"),
+# so closing the popup (Alt+g again) leaves the agent running; reopening reattaches.
+# Default model: gemini-4-neon-high for agy (override AGY_MODEL), gemini-4-neon for gemini (GEMINI_MODEL).
 dir="${1:-$PWD}"
 root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && dir="$root"
 base=$(basename "$dir" | tr -c 'A-Za-z0-9_-\n' '_')
@@ -12,6 +11,19 @@ if command -v md5sum >/dev/null 2>&1; then
 else
   hash=$(printf '%s' "$dir" | md5 -q | cut -c1-6)
 fi
+
+agy_bin=${AGY_BIN:-$(command -v agy 2>/dev/null || true)}
+if [[ -n "$agy_bin" && "${TM_FORCE_GEMINI_CLI:-0}" != 1 ]]; then
+  model="${AGY_MODEL:-gemini-4-neon-high}"
+  case "$model" in neon|Neon|NEON|gemini-4-neon) model="gemini-4-neon-high" ;; esac
+  name="agy-${base}-${hash}"
+  if ! tmux has-session -t "=$name" 2>/dev/null; then
+    tmux new-session -d -s "$name" -c "$dir" "$agy_bin" --model "$model"
+    tmux set-option -t "$name" status off
+  fi
+  exec env -u TMUX tmux attach-session -t "=$name"
+fi
+
 name="gemini-${base}-${hash}"
 gemini_bin=${GEMINI_BIN:-$(command -v gemini || echo "$HOME/.local/bin/gemini")}
 model="${GEMINI_MODEL:-gemini-4-neon}"
