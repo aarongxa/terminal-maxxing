@@ -101,6 +101,9 @@ logins() {
   login_step incident "incident.io  (key: Settings → API keys → Add; tick \"View data…\" and \"View all incident data\")" \
     "$HOME/.config/incident-fzf/credentials" \
     "INCIDENT_API_KEY:API key::secret"
+  login_step cloudflare "Cloudflare  (token: dash.cloudflare.com → My Profile → API Tokens → Create Token)" \
+    "$HOME/.config/cloudflare-fzf/credentials" \
+    "CLOUDFLARE_API_TOKEN:API token::secret"
   printf '\n  %sClaude Code%s\n' "$B" "$O"
   if [[ -r $HOME/.claude/.credentials.json ]]; then ok "logged in"; else note "not logged in: run  claude  once and log in"; fi
 }

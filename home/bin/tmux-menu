@@ -60,7 +60,7 @@ build_menu() {   # size client pane style → MENU (display-menu args), ROWS (it
 small_menu() {
   local c=$1 pane=$2 s="run-shell '$self section"
   tmux display-menu -c "$c" -t "$pane" -x C -y C -T "#[align=centre] 󰍜 Launcher " -- \
-    "AWS · EC2 · SSH · bastions…"       a  "$s aws $c $pane'" \
+    "AWS · Cloudflare · EC2 · SSH…"     a  "$s aws $c $pane'" \
     "Logs · Kubernetes · what changed…" l  "$s logs $c $pane'" \
     "Jenkins…"                          j  "$s jenkins $c $pane'" \
     "Jira · Confluence…"                i  "$s jira $c $pane'" \
@@ -92,10 +92,13 @@ main_menu() {   # [size] client pane
 section_items() {   # name client pane → TITLE, PICKS (keys the medium menu shows), ITEMS
   local c=$2 pane=$3
   case $1 in
-    aws) TITLE="AWS · EC2 · SSH"; PICKS="a r i e b A"; ITEMS=( \
+    aws) TITLE="AWS · Cloudflare · SSH"; PICKS="a r i e b A D"; ITEMS=( \
     "AWS profile  (asp)"         a   "run-shell '$self asp $pane'" \
     "AWS region   (asr)"         r   "run-shell '$self asr $pane'" \
     "AWS tools menu      M-a"    w   "display-popup -E -w 94% -h 88% -T ' AWS ' '~/aws-tools/bin/aws-menu'" \
+    "Cloudflare menu    pfx F"   D   "display-popup -E -w 94% -h 88% -T ' ☁ Cloudflare ' '~/bin/cloudflare-fzf'" \
+    "Cloudflare Workers"         4   "display-popup -E -w 94% -h 88% -T ' ⚡ Cloudflare Workers ' '~/bin/cloudflare-fzf workers'" \
+    "Cloudflare Zones / DNS"     5   "display-popup -E -w 94% -h 88% -T ' ☁ Cloudflare Zones ' '~/bin/cloudflare-fzf zones'" \
     "EC2 instances       M-i"    i   "display-popup -E -w 90% -h 75% -T ' EC2 instances ' '~/bin/ec2-fzf -w'" \
     "EC2 (all states)"           I   "display-popup -E -w 90% -h 75% -T ' EC2 instances (all states) ' '~/bin/ec2-fzf -w -a'" \
     "Cluster SSH         C-e"    e   "command-prompt -p 'Cluster SSH (hosts, aliases, IDs; prod_acct → gotoaws):' \"run-shell -b '~/clssh.sh %%'\"" \

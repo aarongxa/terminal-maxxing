@@ -87,7 +87,7 @@ ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }  #
 if [ -n "$TOOLS" ] && [ "$OS" = "Darwin" ]; then
     if command -v brew >/dev/null 2>&1; then
         brew_missing=()
-        for pkg in bash coreutils gnu-sed grep findutils util-linux neovim fzf lazygit fd git-delta tmux jq gnupg pinentry pinentry-mac bat starship lsd ripgrep awscli k9s; do
+        for pkg in bash coreutils gnu-sed grep findutils util-linux neovim fzf lazygit fd git-delta tmux jq gnupg pinentry pinentry-mac bat starship lsd ripgrep awscli k9s cloudflared; do
             brew list --formula "$pkg" >/dev/null 2>&1 || brew_missing+=("$pkg")
         done
         if [ ${#brew_missing[@]} -gt 0 ]; then
@@ -272,7 +272,7 @@ fi
 # 4. Report what's still missing (these come from your OS package manager)
 #--------------------------------------------------------------------------
 missing=()
-for c in tmux git jq gpg pinentry-curses python3 aws session-manager-plugin gotoaws bat starship lsd rg claude gemini herdr kubectl; do command -v "$c" >/dev/null || missing+=("$c"); done
+for c in tmux git jq gpg pinentry-curses python3 aws session-manager-plugin gotoaws bat starship lsd rg claude gemini wrangler cloudflared herdr kubectl; do command -v "$c" >/dev/null || missing+=("$c"); done
 python3 -c "import boto3" 2>/dev/null || missing+=("python3-boto3 (aws-* bulk lookups)")
 echo
 say "Done."

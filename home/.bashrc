@@ -168,6 +168,7 @@ export EDITOR=nvim
 export VISUAL=nvim
 alias lg='lazygit'
 alias gf='git-fzf'          # git actions menu (also prefix G)
+alias cf='cloudflare-fzf'   # Cloudflare picker (also prefix F)
 # LazyVim runs on Neovim: 'lazyvim' and 'vim' both open it ('\vim' = plain Vim)
 alias lazyvim='nvim'
 alias vim='nvim'
@@ -223,7 +224,8 @@ gemini() {
 }
 
 # myhelp <Tab> completes topic names
-complete -W "start ec2 aws ssh keys bconn alerts theme tmux nvim fzf git claude gemini fail files --login --status --list" myhelp
+complete -W "start ec2 aws cloudflare ssh keys bconn alerts theme tmux nvim fzf git claude gemini fail files --login --status --list" myhelp
+complete -W "zones dns workers pages r2 kv d1 tunnels whoami menu -l" cloudflare-fzf cf
 # aws-* subcommand completion
 complete -W "instances volumes eips amis cost type" aws-ec2
 complete -W "vpcs subnets sg ip vpn tgw nat endpoints flowlogs peering" aws-vpc

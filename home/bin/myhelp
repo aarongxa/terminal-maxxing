@@ -339,6 +339,17 @@ t_gemini() {
     n "Hook: ~/.gemini/hooks/tmux-gemini-state.sh · popup: ~/bin/tmux-gemini-popup"
 }
 
+t_cloudflare() {
+    h "Cloudflare  (cloudflare-fzf · prefix F · shell: cf)"
+    k "prefix F  ·  Alt+m D"         "Cloudflare menu (zones/DNS, Workers, Pages, R2, KV, D1, Tunnels)"
+    k "cf zones  ·  cf dns [ZONE]"   "zones & DNS records (C-y copy · A-p purge cache · C-o dashboard)"
+    k "cf workers  ·  Alt+m 4"       "Workers scripts (C-t live wrangler tail in new tmux window)"
+    k "cf pages  ·  cf tunnels"      "Pages projects & deploys · Zero Trust cloudflared tunnels & ingress"
+    k "cf r2  ·  cf kv  ·  cf d1"    "R2 buckets · KV namespaces (preview keys) · D1 databases"
+    k "cf whoami"                    "verify API token, list accounts, wrangler & cloudflared versions"
+    n "Login: ~/.config/cloudflare-fzf/credentials (CLOUDFLARE_API_TOKEN; set via tm-setup logins)"
+}
+
 t_fail() {
     h "When SSH fails"
     k "kex_exchange_identification" "via a bastion → bastion host key changed. Check, then:"
@@ -420,6 +431,7 @@ TOPICS=(
   "start||t_start|first commands: tmux, AWS profile, EC2"
   "ec2|getinstances gi ec2-fzf|t_getinstances|GetInstances / ec2-fzf picker keys"
   "aws|menu cost iam guardduty ecs eks lambda rds security lookups|t_aws|Alt+a menu and aws-* lookup tools"
+  "cloudflare|cf wrangler workers dns r2 kv d1 tunnels|t_cloudflare|Cloudflare zones, DNS, Workers, Pages, R2, KV, D1 & Tunnels"
   "ssh||t_ssh|SSH by name, bastions, ssh-config-gen"
   "keys|key keymap|t_keys|SSH key matching and overrides"
   "bconn||t_bconn|shared team bastion menu"

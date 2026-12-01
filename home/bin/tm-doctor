@@ -54,7 +54,7 @@ chk_programs() {
   if [[ -n $v ]]; then vge "$v" 1.7 && r ok jq "$v ($(command -v jq))" ||
     r warn jq "$v starts ~10× slower than 1.7+, and the pickers run it often" "README → \"jq 1.7 or newer\" (a static build in ~/.local/bin)"; fi
   local missing=()
-  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude; do command -v "$c" >/dev/null || missing+=("$c"); done
+  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude wrangler cloudflared; do command -v "$c" >/dev/null || missing+=("$c"); done
   (( ${#missing[@]} )) && r info "optional" "not installed: ${missing[*]}"
   return 0
 }
@@ -78,6 +78,25 @@ chk_logins() {
   cat "$W"/login-{jira,confluence,jenkins,zabbix,incident} 2>/dev/null
   chk_claude
   chk_gemini
+  chk_cloudflare
+}
+
+chk_cloudflare() {
+  local f=${CLOUDFLARE_CREDENTIALS:-$HOME/.config/cloudflare-fzf/credentials} out rc
+  if [[ ! -r $f && -z ${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}} ]]; then
+    if command -v wrangler >/dev/null 2>&1; then
+      r info cloudflare "no API token (wrangler installed)" "tm-setup logins  (or set CLOUDFLARE_API_TOKEN)"
+    else
+      r info cloudflare "not configured" "tm-setup logins  (or cloudflare-fzf -h)"
+    fi
+    return 0
+  fi
+  out=$(timeout 20 "$BIN/cloudflare-fzf" _check 2>&1); rc=$?
+  out=$(grep -v '^\s*$' <<<"$out" | tail -1); out=${out#cloudflare-fzf: }
+  if (( rc == 0 )); then r ok cloudflare "$out"
+  elif (( rc == 124 )); then r bad cloudflare "no answer in 20 s" "check network; try: cloudflare-fzf whoami"
+  else r bad cloudflare "${out:-failed}" "check CLOUDFLARE_API_TOKEN in ${f/#$HOME/\~}"; fi
+  return 0
 }
 
 chk_gemini() {
@@ -147,7 +166,7 @@ chk_aws() {
 
 chk_files() {
   local f good=() csv k ssh=() own
-  for f in "$HOME"/.config/{jira,confluence,jenkins,zabbix,incident}-fzf/credentials "$HOME/.aws/credentials" \
+  for f in "$HOME"/.config/{jira,confluence,jenkins,zabbix,incident,cloudflare}-fzf/credentials "$HOME/.aws/credentials" \
            "$HOME/.claude/.credentials.json"; do
     [[ -e $f ]] || continue
     own=$(stat -c %U "$f")

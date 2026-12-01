@@ -67,6 +67,7 @@ install -m 755 jq-linux-amd64 ~/.local/bin/jq && hash -r && jq --version
 | **Alt+m** | Launcher menu, in three sizes (Alt+m → Z, or Options → "Launcher menu size"): **large** = every item in one list, grouped by section (default); **medium** = the most-used items per section plus "more…"; **small** = 8 sections, each its own short menu ("Alt+m z B" = section z, item B; `<` back). Item keys are the same in all three. A size that does not fit the window drops to the next smaller one |
 | Alt+m → T · Alt+m → O | Theme picker · Options menu (bar, separators, mouse, alerts…); see [Themes and options](#themes-and-options) |
 | Alt+a | AWS tools menu (`aws-*`: cost, IAM, CloudTrail, GuardDuty, ECS, RDS, S3, ...) |
+| prefix F · Alt+m → D · `cf` | Cloudflare (`cloudflare-fzf`): zones & DNS (live `dig`, purge cache), Workers (`C-t` `wrangler tail`), Pages, R2, KV, D1, Zero Trust Tunnels. Login in `~/.config/cloudflare-fzf/credentials` (`CLOUDFLARE_API_TOKEN`) or via `tm-setup logins` |
 | Alt+i · prefix I | EC2 picker (running · all states); Ctrl-s in the picker = synced panes |
 | Ctrl+e · Ctrl+t | Cluster SSH/SSM · SSH to a host |
 | Alt+s · Alt+m → R · `scp-fzf` | SCP to or from any server. Pick the server (every host in your ssh config, or type any name, `user@host` or IP; Tab marks several), then upload or download, then the files in a folder browser (Enter opens a folder or takes the file, Tab marks, Alt+Enter takes whole folders or says "put them here", Left goes up, a typed path jumps there). It shows a summary and copies only after Enter. Opened from a pane that is logged in over ssh, that server is listed first. Ctrl-t in the EC2 and Zabbix pickers does the same for the selected hosts. SSM-only servers have no ssh, so no scp |
@@ -302,6 +303,7 @@ Layout is set in the Theme section of `~/.tmux.conf` (see the plugin README); co
 | `.tmux.conf` | keys above, status bar settings, Claude hooks |
 | `asp_fzf_tmux.sh` | `asp` / `asr` profile and region pickers |
 | `aws-tools/` | `aws-*` lookups + `aws-menu`; see `aws-tools/README.md` |
+| `bin/cloudflare-fzf` | Cloudflare picker: zones/DNS, Workers (`wrangler tail`), Pages, R2, KV, D1, Zero Trust tunnels |
 | `bin/ec2-fzf`, `bin/ec2-ssm-only`, `bin/ssh-config-gen` | EC2 picker, SSM-only profiles, generated SSH config |
 | `bin/scp-fzf` | SCP to or from any server: server, direction and file pickers |
 | `bin/claude-agents` | Sidebar, stream and grid views of the sub-agents a Claude session launches; `PreToolUse` hook opens it |

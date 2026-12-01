@@ -1,0 +1,648 @@
+#!/usr/bin/env bash
+# cloudflare-fzf — Cloudflare zones, DNS, Workers, Pages, R2, KV, D1 & Tunnels in fzf.
+# Uses the Cloudflare REST API v4 (curl + jq) plus wrangler / cloudflared when installed.
+#
+#   cloudflare-fzf                interactive menu (zones, workers, pages, r2, kv, d1, tunnels)   (prefix F)
+#   cloudflare-fzf zones          pick a zone -> inspect DNS records, SSL, purge cache
+#   cloudflare-fzf dns [ZONE]     DNS records for a zone (by name or ID)
+#   cloudflare-fzf workers        Workers scripts (Enter details · C-t wrangler tail in new window)
+#   cloudflare-fzf pages          Pages projects & deployments
+#   cloudflare-fzf r2 | kv | d1   R2 buckets · KV namespaces (preview lists keys) · D1 databases
+#   cloudflare-fzf tunnels        Zero Trust / cloudflared tunnels & ingress routes
+#   cloudflare-fzf whoami         verify API token, list accounts & CLI versions
+#   cloudflare-fzf -l [RESOURCE]  plain list and exit (default: zones)
+#
+# Login: ~/.config/cloudflare-fzf/credentials (chmod 600) or the same env vars:
+#   CLOUDFLARE_API_TOKEN=...      (dash.cloudflare.com -> My Profile -> API Tokens -> Create Token)
+#   CLOUDFLARE_ACCOUNT_ID=...     (optional; auto-discovered from /accounts if omitted)
+#
+# Keys:  Enter inspect / drill in · C-y copy ID / value · C-o open in Cloudflare dashboard
+#        C-t wrangler tail (workers) · A-p purge cache (zones/dns, asks y/N)
+#        A-c hand to AI (claude-ask / gemini-ask) · C-u refresh · Esc back / quit
+set -u
+
+self=$(readlink -f "$0")
+BIN=${self%/*}
+CRED_FILE="${CLOUDFLARE_CREDENTIALS:-$HOME/.config/cloudflare-fzf/credentials}"
+API="${CLOUDFLARE_API_URL:-https://api.cloudflare.com/client/v4}"
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_GRN:=$'\e[32m'}" "${C_YEL:=$'\e[33m'}" "${C_ORG:=$'\e[33m'}" \
+  "${C_CYN:=$'\e[36m'}" "${C_PUR:=$'\e[35m'}" "${C_DIM:=$'\e[2m'}" "${C_BOLD:=$'\e[1m'}" "${C_OFF:=$'\e[0m'}"
+
+die()  { echo "cloudflare-fzf: $*" >&2; exit 1; }
+fz()   { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause(){ read -rsn1 -p $'\nPress any key to continue…' _; echo; }
+
+if [[ -r "$CRED_FILE" ]]; then
+  while IFS='=' read -r k v; do
+    k=${k// /}
+    [[ -z $k || $k == \#* ]] && continue
+    v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+    case $k in
+      CLOUDFLARE_API_TOKEN|CF_API_TOKEN) : "${CLOUDFLARE_API_TOKEN:=$v}" ;;
+      CLOUDFLARE_ACCOUNT_ID|CF_ACCOUNT_ID) : "${CLOUDFLARE_ACCOUNT_ID:=$v}" ;;
+    esac
+  done < "$CRED_FILE"
+fi
+CLOUDFLARE_API_TOKEN="${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}}"
+CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:-${CF_ACCOUNT_ID:-}}"
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then PVCACHE="$XDG_RUNTIME_DIR/cloudflare-fzf"
+else PVCACHE="$HOME/.cache/cloudflare-fzf"; fi
+mkdir -p -m 700 "$PVCACHE" 2>/dev/null || true
+
+cached() {   # key ttl cmd...
+  local key=$1 ttl=$2; shift 2
+  local f="$PVCACHE/${key//[^A-Za-z0-9._-]/_}"
+  if [[ -s "$f" ]] && (( $(date +%s) - $(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f" 2>/dev/null || echo 0) < ttl )); then
+    cat "$f"; return 0
+  fi
+  "$@" | tee "$f.$$"
+  if [[ ${PIPESTATUS[0]} == 0 ]]; then mv -f "$f.$$" "$f"; else rm -f "$f.$$"; return 1; fi
+}
+
+copy_val() {
+  local v=$1
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux set-buffer -w -- "$v"
+    tmux display-message "copied: ${v:0:80}"
+  elif command -v pbcopy >/dev/null 2>&1; then
+    printf '%s' "$v" | pbcopy
+    echo "copied: $v"
+  else
+    printf '%s\n' "$v"
+  fi
+}
+
+open_url() {
+  local u=$1
+  if [[ $(uname -s) == Darwin ]] && command -v open >/dev/null 2>&1; then
+    open "$u" >/dev/null 2>&1 &
+  elif [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v xdg-open >/dev/null 2>&1; then
+    xdg-open "$u" >/dev/null 2>&1 &
+  else
+    copy_val "$u"
+  fi
+}
+
+CFERR=""
+cfapi() {   # METHOD PATH [JSON_BODY]  -> JSON; token goes via curl -K, never argv
+  local method=$1 path=$2 body=${3:-} out code
+  [[ -n "$CLOUDFLARE_API_TOKEN" ]] || { CFERR="CLOUDFLARE_API_TOKEN not set (run: tm-setup logins, or create $CRED_FILE)"; echo "cloudflare-fzf: $CFERR" >&2; return 1; }
+  local -a args=(curl -gs --max-time 20 -X "$method" -w $'\n%{http_code}'
+                 -K <(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CLOUDFLARE_API_TOKEN"))
+  [[ -n "$body" ]] && args+=(--data "$body")
+  out=$("${args[@]}" "$API$path") || { CFERR="cannot reach $API (network?)"; echo "cloudflare-fzf: $CFERR" >&2; return 1; }
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  case $code in
+    2??)
+      if [[ $(jq -r '.success // true' <<<"$out" 2>/dev/null) == false ]]; then
+        CFERR=$(jq -r '[.errors[]? | "\(.code // ""): \(.message // "")"] | join("; ")' <<<"$out" 2>/dev/null)
+        echo "cloudflare-fzf: ${CFERR:-API error}" >&2; return 1
+      fi
+      printf '%s\n' "$out" ;;
+    401|403)
+      CFERR="API token rejected (HTTP $code) — check CLOUDFLARE_API_TOKEN in $CRED_FILE"
+      echo "cloudflare-fzf: $CFERR" >&2; return 1 ;;
+    *)
+      CFERR="HTTP $code: $(jq -r '[.errors[]?.message] | join("; ")' <<<"$out" 2>/dev/null | head -c 200)"
+      echo "cloudflare-fzf: $CFERR" >&2; return 1 ;;
+  esac
+}
+
+cfget() { cfapi GET "$1"; }
+
+ensure_account() {
+  if [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]]; then
+    echo "$CLOUDFLARE_ACCOUNT_ID"; return 0
+  fi
+  local accts n
+  accts=$(cached accounts 300 cfget "/accounts?per_page=50") || return 1
+  n=$(jq '.result | length' <<<"$accts")
+  if (( n == 0 )); then die "no Cloudflare accounts visible to this token"; fi
+  if (( n == 1 )); then
+    CLOUDFLARE_ACCOUNT_ID=$(jq -r '.result[0].id' <<<"$accts")
+    echo "$CLOUDFLARE_ACCOUNT_ID"; return 0
+  fi
+  if [[ -t 1 ]]; then
+    CLOUDFLARE_ACCOUNT_ID=$(jq -r '.result[] | "\(.id)\t\(.name)"' <<<"$accts" |
+      fz -d $'\t' --with-nth 2 --prompt ' account ❯ ' --header 'Select Cloudflare account' | cut -f1)
+  else
+    CLOUDFLARE_ACCOUNT_ID=$(jq -r '.result[0].id' <<<"$accts")
+  fi
+  [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || return 1
+  echo "$CLOUDFLARE_ACCOUNT_ID"
+}
+
+# ---- health check (tm-setup / tm-doctor) ------------------------------------
+cmd_check() {
+  if [[ -z "$CLOUDFLARE_API_TOKEN" ]]; then
+    if command -v wrangler >/dev/null 2>&1; then
+      echo "CLOUDFLARE_API_TOKEN missing (wrangler $(wrangler --version 2>/dev/null | head -1) installed; set token in $CRED_FILE)"
+    else
+      echo "credentials missing ($CRED_FILE)"
+    fi
+    return 1
+  fi
+  local ver st accts anames
+  ver=$(cfget "/user/tokens/verify" 2>&1) || { echo "${CFERR:-$ver}"; return 1; }
+  st=$(jq -r '.result.status // "unknown"' <<<"$ver" 2>/dev/null)
+  [[ "$st" == active ]] || { echo "token status: $st"; return 1; }
+  accts=$(cfget "/accounts?per_page=10" 2>/dev/null) || accts='{"result":[]}'
+  anames=$(jq -r '[.result[].name] | join(", ")' <<<"$accts" 2>/dev/null)
+  echo "token active${anames:+ · $anames}"
+  return 0
+}
+
+cmd_whoami() {
+  echo "${C_BOLD}Cloudflare${C_OFF}"
+  if [[ -n "$CLOUDFLARE_API_TOKEN" ]]; then
+    local v a
+    if v=$(cfget "/user/tokens/verify"); then
+      printf '  %s✔%s API token: %s\n' "$C_GRN" "$C_OFF" "$(jq -r '.result.status' <<<"$v")"
+    fi
+    if a=$(cfget "/accounts?per_page=20"); then
+      echo "  Accounts:"
+      jq -r '.result[] | "    \(.name)  (\(.id))"' <<<"$a"
+    fi
+  else
+    printf '  %s!%s CLOUDFLARE_API_TOKEN not set (%s)\n' "$C_YEL" "$C_OFF" "${CRED_FILE/#$HOME/\~}"
+  fi
+  echo
+  if command -v wrangler >/dev/null 2>&1; then
+    echo "${C_BOLD}wrangler${C_OFF} ($(wrangler --version 2>/dev/null | tr -d '\n' | sed 's/^[[:space:]]*//'))"
+    wrangler whoami 2>&1 | sed 's/^/  /' || true
+  else
+    echo "  wrangler: not installed (npm i -g wrangler)"
+  fi
+  if command -v cloudflared >/dev/null 2>&1; then
+    echo "${C_BOLD}cloudflared${C_OFF}: $(cloudflared --version 2>/dev/null | head -1)"
+  else
+    echo "  cloudflared: not installed (brew install cloudflared)"
+  fi
+}
+
+# ---- Zones & DNS ------------------------------------------------------------
+zones_rows() {
+  local json
+  json=$(cached zones 60 cfget "/zones?per_page=100&order=name") || return 1
+  jq -r --arg c_grn "$C_GRN" --arg c_yel "$C_YEL" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    .result[] |
+    (.status as $s | if $s == "active" then $c_grn + "● active  " + $c_off else $c_yel + "○ " + ($s|.[0:8]) + $c_off end) as $st |
+    "\(.id)\t\(.name)\t\(.account.id // "")\t\($st) \($c_cyn)\(.name + (" " * ([0, (34 - (.name|length))] | max)))\($c_off) \($c_dim)\(.plan.name // "-")  \(.account.name // "")\($c_off)"
+  ' <<<"$json"
+}
+
+prev_zone() {
+  local zid=$1 zname=$2
+  local z recs ssl
+  z=$(cached "zone-$zid" 60 cfget "/zones/$zid") || return 1
+  recs=$(cached "dns-$zid" 60 cfget "/zones/$zid/dns_records?per_page=100" 2>/dev/null) || recs='{"result":[]}'
+  ssl=$(cached "ssl-$zid" 120 cfget "/zones/$zid/settings/ssl" 2>/dev/null) || ssl='{}'
+  printf '%s%s%s  %s(%s)%s\n\n' "$C_BOLD" "$zname" "$C_OFF" "$C_DIM" "$zid" "$C_OFF"
+  jq -r --arg ssl "$(jq -r '.result.value // "?"' <<<"$ssl")" --arg n "$(jq '.result | length' <<<"$recs")" '
+    .result |
+    "Status:       \(.status)\(if .paused then " (PAUSED)" else "" end)",
+    "Plan:         \(.plan.name // "-")",
+    "Account:      \(.account.name // "-") (\(.account.id // "-"))",
+    "SSL/TLS:      \($ssl)",
+    "DNS records:  \($n)",
+    "Name servers: \((.name_servers // []) | join(", "))"
+  ' <<<"$z"
+  echo
+  printf '%sTop DNS records:%s\n' "$C_DIM" "$C_OFF"
+  jq -r '.result[:15][] | "  \(if .proxied then "☁" else "○" end) \(.type + (" " * ([0, (6 - (.type|length))] | max))) \(.name) -> \(.content | .[0:50])"' <<<"$recs"
+}
+
+purge_zone_cache() {
+  local zid=$1 zname=$2
+  echo
+  printf '%sPurge cache for %s%s\n' "$C_YEL" "$zname" "$C_OFF"
+  echo "  1) Specific URL(s) (space-separated)"
+  echo "  2) Everything in zone (purge_everything)"
+  local choice urls payload
+  read -rp "Choice [1/2/Esc]: " choice
+  case "$choice" in
+    1)
+      read -rp "URL(s): " urls
+      [[ -n "$urls" ]] || return 0
+      payload=$(jq -cn --arg u "$urls" '{files: ($u | split(" ") | map(select(length > 0)))}')
+      read -rp "Purge these URL(s) from $zname? [y/N] " yn
+      [[ $yn =~ ^[Yy]$ ]] || return 0
+      cfapi POST "/zones/$zid/purge_cache" "$payload" >/dev/null && echo "${C_GRN}✔ Purged URL(s)${C_OFF}" ;;
+    2)
+      read -rp "Type '$zname' to purge EVERYTHING: " confirm
+      [[ "$confirm" == "$zname" ]] || { echo "Cancelled."; return 0; }
+      cfapi POST "/zones/$zid/purge_cache" '{"purge_everything":true}' >/dev/null && echo "${C_GRN}✔ Purged entire cache for $zname${C_OFF}" ;;
+    *) return 0 ;;
+  esac
+  pause
+}
+
+dns_rows() {
+  local zid=$1 json
+  json=$(cached "dns-$zid" 60 cfget "/zones/$zid/dns_records?per_page=500&order=type") || return 1
+  jq -r --arg c_org "$C_ORG" --arg c_dim "$C_DIM" --arg c_cyn "$C_CYN" --arg c_grn "$C_GRN" --arg c_off "$C_OFF" '
+    .result[] |
+    (if .proxied then $c_org + "☁" + $c_off else $c_dim + "○" + $c_off end) as $px |
+    (if .ttl == 1 then "auto" else "\(.ttl)s" end) as $ttl |
+    "\(.id)\t\(.type)\t\(.name)\t\(.content)\t\($px) \($c_grn)\(.type + (" " * ([0, (6 - (.type|length))] | max)))\($c_off) \($c_cyn)\(.name + (" " * ([0, (36 - (.name|length))] | max)))\($c_off) \($c_dim)\($ttl + (" " * ([0, (6 - ($ttl|length))] | max)))\($c_off) \(.content | .[0:60])"
+  ' <<<"$json"
+}
+
+prev_dns() {
+  local zid=$1 rid=$2 rtype=$3 rname=$4
+  local rec
+  rec=$(cached "dns-$zid" 60 cfget "/zones/$zid/dns_records?per_page=500&order=type" | jq --arg id "$rid" '.result[] | select(.id == $id)')
+  jq -r '
+    "Name:     \(.name)",
+    "Type:     \(.type)",
+    "Content:  \(.content)",
+    "Proxied:  \(.proxied) (proxiable: \(.proxiable))",
+    "TTL:      \(if .ttl == 1 then "Auto" else "\(.ttl)s" end)",
+    (if .priority then "Priority: \(.priority)" else empty end),
+    (if (.comment // "") != "" then "Comment:  \(.comment)" else empty end),
+    "Modified: \(.modified_on // "-")",
+    "ID:       \(.id)"
+  ' <<<"$rec"
+  if command -v dig >/dev/null 2>&1 && [[ "$rtype" =~ ^(A|AAAA|CNAME|TXT|MX|NS)$ ]]; then
+    echo
+    printf '%sLive dig %s %s:%s\n' "$C_DIM" "$rtype" "$rname" "$C_OFF"
+    dig +short "$rname" "$rtype" 2>/dev/null | head -10 | sed 's/^/  /'
+  fi
+}
+
+pick_dns() {
+  local zid=$1 zname=$2 acct=${3:-}
+  while true; do
+    local out key row rid rtype rname rcontent
+    out=$(dns_rows "$zid" | fz -d $'\t' --with-nth 5 \
+      --prompt " ☁ dns ($zname) ❯ " \
+      --header "Enter details · C-y copy content · C-o dashboard · A-p purge cache · A-c ask AI · C-u refresh · Esc back" \
+      --expect 'ctrl-y,ctrl-o,alt-p,alt-c' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/dns-$zid')+reload('$self' --_dns '$zid')" \
+      --preview "'$self' --_prev_dns '$zid' {1} {2} {3}" \
+      --preview-window 'right,45%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r rid rtype rname rcontent _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$rcontent" ;;
+      ctrl-o) open_url "https://dash.cloudflare.com/${acct:+$acct/}$zname/dns/records" ;;
+      alt-p)  purge_zone_cache "$zid" "$zname" ;;
+      alt-c)  prev_dns "$zid" "$rid" "$rtype" "$rname" | "$BIN/claude-ask" -n "cf-$zname" "Inspect this Cloudflare DNS record for $zname and check for any misconfigurations or issues." ;;
+      *)      prev_dns "$zid" "$rid" "$rtype" "$rname" | less -R ;;
+    esac
+  done
+}
+
+pick_zones() {
+  while true; do
+    local out key row zid zname acct
+    out=$(zones_rows | fz -d $'\t' --with-nth 4 \
+      --prompt ' ☁ zones ❯ ' \
+      --header "Enter DNS records · C-y copy zone ID · C-o dashboard · A-p purge cache · A-c ask AI · C-u refresh · Esc back" \
+      --expect 'ctrl-y,ctrl-o,alt-p,alt-c' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/zones')+reload('$self' --_zones)" \
+      --preview "'$self' --_prev_zone {1} {2}" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r zid zname acct _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$zid" ;;
+      ctrl-o) open_url "https://dash.cloudflare.com/${acct:+$acct/}$zname" ;;
+      alt-p)  purge_zone_cache "$zid" "$zname" ;;
+      alt-c)  prev_zone "$zid" "$zname" | "$BIN/claude-ask" -n "cf-$zname" "Review this Cloudflare zone ($zname) summary and DNS records." ;;
+      *)      pick_dns "$zid" "$zname" "$acct" ;;
+    esac
+  done
+}
+
+# ---- Workers ----------------------------------------------------------------
+workers_rows() {
+  local acct=$1 json
+  json=$(cached "workers-$acct" 60 cfget "/accounts/$acct/workers/scripts") || return 1
+  jq -r --arg c_org "$C_ORG" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    .result | sort_by(.modified_on // "") | reverse | .[] |
+    "\(.id)\t\(.modified_on // "-")\t\($c_org)⚡\($c_off) \($c_cyn)\(.id + (" " * ([0, (34 - (.id|length))] | max)))\($c_off) \($c_dim)\((.modified_on // "-") | .[0:19] | gsub("T";" "))  compat:\(.compatibility_date // "-")\($c_off)"
+  ' <<<"$json"
+}
+
+prev_worker() {
+  local acct=$1 name=$2
+  local json
+  json=$(cached "workers-$acct" 60 cfget "/accounts/$acct/workers/scripts" | jq --arg n "$name" '.result[] | select(.id == $n)')
+  printf '%s⚡ %s%s\n\n' "$C_BOLD" "$name" "$C_OFF"
+  jq -r '
+    "Script:       \(.id)",
+    "Modified:     \(.modified_on // "-")",
+    "Created:      \(.created_on // "-")",
+    "Compat date:  \(.compatibility_date // "-")",
+    "Usage model:  \(.usage_model // "-")",
+    "Handlers:     \((.handlers // []) | join(", "))",
+    "Tail workers: \((.tail_consumers // []) | map(.service) | join(", "))"
+  ' <<<"$json"
+  echo
+  printf '%sShortcuts:%s  C-t = wrangler tail %s\n' "$C_DIM" "$C_OFF" "$name"
+}
+
+pick_workers() {
+  local acct; acct=$(ensure_account) || return 1
+  while true; do
+    local out key row wname
+    out=$(workers_rows "$acct" | fz -d $'\t' --with-nth 3 \
+      --prompt ' ⚡ workers ❯ ' \
+      --header "Enter details · C-t wrangler tail · C-y copy name · C-o dashboard · A-c ask AI · C-u refresh · Esc back" \
+      --expect 'ctrl-t,ctrl-y,ctrl-o,alt-c' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/workers-$acct')+reload('$self' --_workers '$acct')" \
+      --preview "'$self' --_prev_worker '$acct' {1}" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r wname _ <<<"$row"
+    case "$key" in
+      ctrl-t)
+        command -v wrangler >/dev/null 2>&1 || { echo "wrangler is not installed (npm i -g wrangler)"; pause; continue; }
+        if [[ -n "${TMUX:-}" ]]; then
+          tmux new-window -n "⚡ tail:$wname" "wrangler tail '$wname'; echo; read -rsn1 -p 'Exited — press a key'"
+        else
+          wrangler tail "$wname"
+        fi ;;
+      ctrl-y) copy_val "$wname" ;;
+      ctrl-o) open_url "https://dash.cloudflare.com/$acct/workers/services/view/$wname/production" ;;
+      alt-c)  prev_worker "$acct" "$wname" | "$BIN/claude-ask" -n "cf-$wname" "Inspect this Cloudflare Worker ($wname)." ;;
+      *)      prev_worker "$acct" "$wname" | less -R ;;
+    esac
+  done
+}
+
+# ---- Pages ------------------------------------------------------------------
+pages_rows() {
+  local acct=$1 json
+  json=$(cached "pages-$acct" 60 cfget "/accounts/$acct/pages/projects") || return 1
+  jq -r --arg c_grn "$C_GRN" --arg c_red "$C_RED" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    .result[] |
+    (.latest_deployment.latest_stage.status // "-") as $st |
+    (if $st == "success" then $c_grn + "✔" + $c_off elif $st == "failure" then $c_red + "✖" + $c_off else $c_dim + "○" + $c_off end) as $ic |
+    "\(.name)\thttps://\(.subdomain)\t\($ic) \($c_cyn)\(.name + (" " * ([0, (28 - (.name|length))] | max)))\($c_off) \($c_dim)\(.subdomain)  (\(.production_branch // "main"))\($c_off)"
+  ' <<<"$json"
+}
+
+prev_page() {
+  local acct=$1 name=$2
+  local json
+  json=$(cached "pages-$acct" 60 cfget "/accounts/$acct/pages/projects" | jq --arg n "$name" '.result[] | select(.name == $n)')
+  printf '%s📄 %s%s\n\n' "$C_BOLD" "$name" "$C_OFF"
+  jq -r '
+    "Subdomain:   https://\(.subdomain)",
+    "Domains:     \((.domains // []) | join(", "))",
+    "Prod branch: \(.production_branch // "-")",
+    "Latest deploy:",
+    "  URL:       \(.latest_deployment.url // "-")",
+    "  Status:    \(.latest_deployment.latest_stage.status // "-")",
+    "  Branch:    \(.latest_deployment.deployment_trigger.metadata.branch // "-")",
+    "  Commit:    \(.latest_deployment.deployment_trigger.metadata.commit_message // "-" | split("\n")[0])",
+    "  Created:   \(.latest_deployment.created_on // "-")"
+  ' <<<"$json"
+}
+
+pick_pages() {
+  local acct; acct=$(ensure_account) || return 1
+  while true; do
+    local out key row pname purl
+    out=$(pages_rows "$acct" | fz -d $'\t' --with-nth 3 \
+      --prompt ' 📄 pages ❯ ' \
+      --header "Enter details · C-y copy URL · C-o open dashboard · C-u refresh · Esc back" \
+      --expect 'ctrl-y,ctrl-o' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/pages-$acct')+reload('$self' --_pages '$acct')" \
+      --preview "'$self' --_prev_page '$acct' {1}" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r pname purl _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$purl" ;;
+      ctrl-o) open_url "https://dash.cloudflare.com/$acct/pages/view/$pname" ;;
+      *)      prev_page "$acct" "$pname" | less -R ;;
+    esac
+  done
+}
+
+# ---- R2 / KV / D1 / Tunnels -------------------------------------------------
+r2_rows() {
+  local acct=$1 json
+  json=$(cached "r2-$acct" 60 cfget "/accounts/$acct/r2/buckets") || return 1
+  jq -r --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    (.result.buckets // .result // [])[] |
+    "\(.name)\t\($c_cyn)\(.name + (" " * ([0, (32 - (.name|length))] | max)))\($c_off) \($c_dim)\(.location // "-")  created:\((.creation_date // "-") | .[0:10])\($c_off)"
+  ' <<<"$json"
+}
+
+pick_r2() {
+  local acct; acct=$(ensure_account) || return 1
+  local out key row bname
+  out=$(r2_rows "$acct" | fz -d $'\t' --with-nth 2 \
+    --prompt ' 🪣 R2 buckets ❯ ' \
+    --header "C-y copy bucket name · C-o open dashboard · Esc back" \
+    --expect 'ctrl-y,ctrl-o') || return 0
+  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+  [[ -n "$row" ]] || return 0
+  IFS=$'\t' read -r bname _ <<<"$row"
+  case "$key" in
+    ctrl-o) open_url "https://dash.cloudflare.com/$acct/r2/default/buckets/$bname" ;;
+    *)      copy_val "$bname" ;;
+  esac
+}
+
+kv_rows() {
+  local acct=$1 json
+  json=$(cached "kv-$acct" 60 cfget "/accounts/$acct/storage/kv/namespaces?per_page=100") || return 1
+  jq -r --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    .result[] |
+    "\(.id)\t\(.title)\t\($c_cyn)\(.title + (" " * ([0, (32 - (.title|length))] | max)))\($c_off) \($c_dim)\(.id)\($c_off)"
+  ' <<<"$json"
+}
+
+prev_kv() {
+  local acct=$1 nsid=$2 title=$3
+  printf '%s🔑 %s%s  %s(%s)%s\n\n' "$C_BOLD" "$title" "$C_OFF" "$C_DIM" "$nsid" "$C_OFF"
+  echo "Sample keys (first 30):"
+  cached "kvkeys-$nsid" 60 cfget "/accounts/$acct/storage/kv/namespaces/$nsid/keys?limit=30" |
+    jq -r '.result[] | "  \(.name)\(if .expiration then "  (exp: \(.expiration))" else "" end)"' 2>/dev/null
+}
+
+pick_kv() {
+  local acct; acct=$(ensure_account) || return 1
+  local out key row nsid title
+  out=$(kv_rows "$acct" | fz -d $'\t' --with-nth 3 \
+    --prompt ' 🔑 KV namespaces ❯ ' \
+    --header "Enter sample keys · C-y copy namespace ID · C-o dashboard · Esc back" \
+    --expect 'ctrl-y,ctrl-o' \
+    --preview "'$self' --_prev_kv '$acct' {1} {2}" \
+    --preview-window 'right,48%,border-left,wrap') || return 0
+  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+  [[ -n "$row" ]] || return 0
+  IFS=$'\t' read -r nsid title _ <<<"$row"
+  case "$key" in
+    ctrl-y) copy_val "$nsid" ;;
+    ctrl-o) open_url "https://dash.cloudflare.com/$acct/workers/kv/namespaces/$nsid" ;;
+    *)      prev_kv "$acct" "$nsid" "$title" | less -R ;;
+  esac
+}
+
+d1_rows() {
+  local acct=$1 json
+  json=$(cached "d1-$acct" 60 cfget "/accounts/$acct/d1/database?per_page=100") || return 1
+  jq -r --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    .result[] |
+    "\(.uuid)\t\(.name)\t\($c_cyn)\(.name + (" " * ([0, (30 - (.name|length))] | max)))\($c_off) \($c_dim)\(.uuid)  tables:\(.num_tables // "?")  \(((.file_size // 0) / 1024 | floor))KB\($c_off)"
+  ' <<<"$json"
+}
+
+pick_d1() {
+  local acct; acct=$(ensure_account) || return 1
+  local out key row dbid dbname
+  out=$(d1_rows "$acct" | fz -d $'\t' --with-nth 3 \
+    --prompt ' 🗄 D1 databases ❯ ' \
+    --header "C-y copy UUID · C-o dashboard · Esc back" \
+    --expect 'ctrl-y,ctrl-o') || return 0
+  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+  [[ -n "$row" ]] || return 0
+  IFS=$'\t' read -r dbid dbname _ <<<"$row"
+  case "$key" in
+    ctrl-o) open_url "https://dash.cloudflare.com/$acct/workers/d1/databases/$dbid" ;;
+    *)      copy_val "$dbid" ;;
+  esac
+}
+
+tunnels_rows() {
+  local acct=$1 json
+  json=$(cached "tunnels-$acct" 60 cfget "/accounts/$acct/cfd_tunnel?is_deleted=false&per_page=100") || return 1
+  jq -r --arg c_grn "$C_GRN" --arg c_yel "$C_YEL" --arg c_red "$C_RED" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    .result[] |
+    (.status // "unknown") as $s |
+    (if $s == "healthy" then $c_grn + "● healthy " + $c_off elif $s == "degraded" then $c_yel + "◐ degraded" + $c_off else $c_red + "○ " + ($s|.[0:8]) + $c_off end) as $st |
+    "\(.id)\t\(.name)\t\($st) \($c_cyn)\(.name + (" " * ([0, (28 - (.name|length))] | max)))\($c_off) \($c_dim)conns:\((.connections // []) | length)  \(.id)\($c_off)"
+  ' <<<"$json"
+}
+
+prev_tunnel() {
+  local acct=$1 tid=$2 tname=$3
+  local cfg
+  printf '%s🚇 %s%s  %s(%s)%s\n\n' "$C_BOLD" "$tname" "$C_OFF" "$C_DIM" "$tid" "$C_OFF"
+  cached "tunnels-$acct" 60 cfget "/accounts/$acct/cfd_tunnel?is_deleted=false&per_page=100" |
+    jq -r --arg id "$tid" '.result[] | select(.id == $id) |
+      "Status:      \(.status)",
+      "Created:     \(.created_at // "-")",
+      "Connections: \((.connections // []) | length)",
+      ((.connections // [])[] | "  • \(.colo_name // "?")  v\(.client_version // "?")  \(.origin_ip // "")")'
+  if cfg=$(cached "tcfg-$tid" 60 cfget "/accounts/$acct/cfd_tunnel/$tid/configurations" 2>/dev/null); then
+    echo
+    printf '%sIngress routes:%s\n' "$C_DIM" "$C_OFF"
+    jq -r '.result.config.ingress[]? | "  \(.hostname // "*")\(.path // "") -> \(.service)"' <<<"$cfg"
+  fi
+}
+
+pick_tunnels() {
+  local acct; acct=$(ensure_account) || return 1
+  while true; do
+    local out key row tid tname
+    out=$(tunnels_rows "$acct" | fz -d $'\t' --with-nth 3 \
+      --prompt ' 🚇 tunnels ❯ ' \
+      --header "Enter details · C-y copy tunnel ID · C-o Zero Trust dashboard · A-c ask AI · C-u refresh · Esc back" \
+      --expect 'ctrl-y,ctrl-o,alt-c' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/tunnels-$acct')+reload('$self' --_tunnels '$acct')" \
+      --preview "'$self' --_prev_tunnel '$acct' {1} {2}" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r tid tname _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$tid" ;;
+      ctrl-o) open_url "https://one.dash.cloudflare.com/$acct/networks/tunnels" ;;
+      alt-c)  prev_tunnel "$acct" "$tid" "$tname" | "$BIN/claude-ask" -n "cf-$tname" "Inspect this Cloudflare Tunnel ($tname) status and ingress configuration." ;;
+      *)      prev_tunnel "$acct" "$tid" "$tname" | less -R ;;
+    esac
+  done
+}
+
+# ---- Top-level menu ---------------------------------------------------------
+main_menu() {
+  local items choice
+  items=$(printf '%s\n' \
+    "zones	☁  Zones & DNS records	Browse domains, DNS records, SSL mode, purge cache" \
+    "workers	⚡ Workers scripts	List Workers, inspect routes, C-t wrangler tail" \
+    "pages	📄 Pages projects	Projects, domains, latest deployment status" \
+    "r2	🪣 R2 buckets	Object storage buckets" \
+    "kv	🔑 KV namespaces	Workers KV namespaces & sample keys" \
+    "d1	🗄  D1 databases	Serverless SQLite databases" \
+    "tunnels	🚇 Zero Trust tunnels	cloudflared tunnels, active connections & ingress" \
+    "whoami	ℹ  Account & CLI info	Verify API token, accounts, wrangler & cloudflared")
+  while true; do
+    choice=$(printf '%s\n' "$items" | fz -d $'\t' --with-nth 2,3 \
+      --prompt ' ☁ Cloudflare ❯ ' \
+      --header 'Enter open · Esc quit' | cut -f1) || exit 0
+    [[ -n "$choice" ]] || exit 0
+    case "$choice" in
+      zones)   pick_zones ;;
+      workers) pick_workers ;;
+      pages)   pick_pages ;;
+      r2)      pick_r2 ;;
+      kv)      pick_kv ;;
+      d1)      pick_d1 ;;
+      tunnels) pick_tunnels ;;
+      whoami)  cmd_whoami; pause ;;
+    esac
+  done
+}
+
+# ---- CLI dispatch -----------------------------------------------------------
+case "${1:-menu}" in
+  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  _check)    cmd_check; exit $? ;;
+  whoami)    cmd_whoami ;;
+  menu)      main_menu ;;
+  zones|z)   pick_zones ;;
+  dns)
+    if [[ -n "${2:-}" ]]; then
+      z=$(zones_rows | awk -F'\t' -v q="$2" '$1==q || $2==q {print; exit}')
+      [[ -n "$z" ]] || die "zone not found: $2"
+      IFS=$'\t' read -r zid zname acct _ <<<"$z"
+      pick_dns "$zid" "$zname" "$acct"
+    else
+      pick_zones
+    fi ;;
+  workers|w) pick_workers ;;
+  pages|p)   pick_pages ;;
+  r2)        pick_r2 ;;
+  kv)        pick_kv ;;
+  d1)        pick_d1 ;;
+  tunnels|t) pick_tunnels ;;
+  -l)
+    case "${2:-zones}" in
+      zones)   zones_rows | cut -f4 ;;
+      workers) acct=$(ensure_account) && workers_rows "$acct" | cut -f3 ;;
+      pages)   acct=$(ensure_account) && pages_rows "$acct" | cut -f3 ;;
+      r2)      acct=$(ensure_account) && r2_rows "$acct" | cut -f2 ;;
+      kv)      acct=$(ensure_account) && kv_rows "$acct" | cut -f3 ;;
+      d1)      acct=$(ensure_account) && d1_rows "$acct" | cut -f3 ;;
+      tunnels) acct=$(ensure_account) && tunnels_rows "$acct" | cut -f3 ;;
+      *)       die "unknown list type: $2 (zones|workers|pages|r2|kv|d1|tunnels)" ;;
+    esac ;;
+  --_zones)       zones_rows ;;
+  --_prev_zone)   prev_zone "$2" "$3" ;;
+  --_dns)         dns_rows "$2" ;;
+  --_prev_dns)    prev_dns "$2" "$3" "$4" "$5" ;;
+  --_workers)     workers_rows "$2" ;;
+  --_prev_worker) prev_worker "$2" "$3" ;;
+  --_pages)       pages_rows "$2" ;;
+  --_prev_page)   prev_page "$2" "$3" ;;
+  --_prev_kv)     prev_kv "$2" "$3" "$4" ;;
+  --_tunnels)     tunnels_rows "$2" ;;
+  --_prev_tunnel) prev_tunnel "$2" "$3" "$4" ;;
+  *)              die "unknown command: $1 (see: cloudflare-fzf -h)" ;;
+esac
