@@ -92,10 +92,11 @@ CFERR=""
 cfapi() {   # METHOD PATH [JSON_BODY]  -> JSON; token goes via curl -K, never argv
   local method=$1 path=$2 body=${3:-} out code
   [[ -n "$CLOUDFLARE_API_TOKEN" ]] || { CFERR="CLOUDFLARE_API_TOKEN not set (run: tm-setup logins, or create $CRED_FILE)"; echo "cloudflare-fzf: $CFERR" >&2; return 1; }
-  local -a args=(curl -gs --max-time 20 -X "$method" -w $'\n%{http_code}'
-                 -K <(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CLOUDFLARE_API_TOKEN"))
-  [[ -n "$body" ]] && args+=(--data "$body")
-  out=$("${args[@]}" "$API$path") || { CFERR="cannot reach $API (network?)"; echo "cloudflare-fzf: $CFERR" >&2; return 1; }
+  local -a extra=()
+  [[ -n "$body" ]] && extra=(--data "$body")
+  out=$(curl -gs --max-time 20 -X "$method" -w $'\n%{http_code}' \
+        -K <(printf 'header = "Authorization: Bearer %s"\nheader = "Content-Type: application/json"\n' "$CLOUDFLARE_API_TOKEN") \
+        "${extra[@]}" "$API$path") || { CFERR="cannot reach $API (network?)"; echo "cloudflare-fzf: $CFERR" >&2; return 1; }
   code=${out##*$'\n'}; out=${out%$'\n'*}
   case $code in
     2??)
