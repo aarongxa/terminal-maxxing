@@ -14,6 +14,10 @@
 # Settings: TM_REPO (default ~/terminal-maxxing) · TM_DOCTOR_PERSONAL (files meant to differ from
 #   the repo; default "myhelp .tmux.conf .bashrc clssh.sh") · AWS_KEY_MAX_DAYS (default 90).
 set -u
+# Prefer the compiled Go engine (tm-core doctor) when installed; set TM_DOCTOR_BASH=1 for bash fallback.
+if [[ -z "${TM_DOCTOR_BASH:-}" ]] && command -v tm-core >/dev/null 2>&1; then
+  exec tm-core doctor "$@"
+fi
 self=$(readlink -f "$0")
 BIN=${self%/*}
 REPO=${TM_REPO:-$HOME/terminal-maxxing}

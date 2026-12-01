@@ -23,6 +23,7 @@ cd terminal-maxxing
 > Run `--dry-run` and move anything you want to keep into the new files afterwards.
 
 * On Linux, tools go into `~/.local/bin`: Neovim, lazygit, fd, delta, and fzf if older than 0.48. On macOS, missing CLI and GNU tools (`bash`, `coreutils`, `gnu-sed`, `grep`, `findutils`, `util-linux`, `neovim`, `fzf`, `lazygit`, `fd`, `git-delta`, `tmux`, `jq`, etc.) are installed via Homebrew.
+* When Go is installed, `install.sh` builds `go/cmd/tm-core` → `~/.local/bin/tm-core` (stdlib-only companion binary: `tm-core daemon` pushes status-bar segments directly into tmux options for 0 forks per tick, and `tm-core doctor` runs parallel native health checks; all scripts fall back cleanly to Bash if `tm-core` is absent).
 * Claude Code tmux hooks are **merged** into `~/.claude/settings.json` (nothing else is changed). Safe to re-run.
 * Gemini CLI tmux hooks and default model (`gemini-4-neon`) are **merged** into `~/.gemini/settings.json`. Override the model anytime via `GEMINI_MODEL=...` or `-m`.
 * Claude Code mods are installed for your user (skip with `--no-mods`); see [Claude Code mods](#claude-code-mods).

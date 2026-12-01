@@ -169,6 +169,18 @@ elif [ -n "$TOOLS" ]; then
 fi
 
 if [ -n "$TOOLS" ]; then
+    # Build compiled Go companion engine (tm-core: status-bar daemon + parallel doctor; stdlib only)
+    GO_DIR="$(cd "$SRC/.." && pwd)/go"
+    if [ -f "$GO_DIR/go.mod" ] && command -v go >/dev/null 2>&1; then
+        say "Building tm-core (Go status-bar daemon & parallel doctor) → ~/.local/bin/tm-core"
+        run mkdir -p "$HOME/.local/bin"
+        if [ -z "$DRY" ]; then
+            (cd "$GO_DIR" && go build -ldflags="-s -w" -o "$HOME/.local/bin/tm-core" ./cmd/tm-core) || warn "tm-core build failed; bash fallbacks remain active"
+        else
+            echo "    would: (cd $GO_DIR && go build -ldflags=\"-s -w\" -o $HOME/.local/bin/tm-core ./cmd/tm-core)"
+        fi
+    fi
+
     # tmux plugin manager + plugins (tmux-fzf; the bar theme is ~/.config/tmux/plugins/tmux-dracula-oasis, copied above)
     if [ ! -d "$HOME/.tmux/plugins/tpm" ]; then
         say "Installing tmux plugin manager"
