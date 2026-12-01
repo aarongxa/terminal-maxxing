@@ -340,13 +340,14 @@ t_gemini() {
 }
 
 t_cloudflare() {
-    h "Cloudflare  (cloudflare-fzf · prefix F · shell: cf)"
+    h "Cloudflare  (cloudflare-fzf · prefix F · shell: cff · official CLI: cf)"
     k "prefix F  ·  Alt+m D"         "Cloudflare menu (zones/DNS, Workers, Pages, R2, KV, D1, Tunnels)"
-    k "cf zones  ·  cf dns [ZONE]"   "zones & DNS records (C-y copy · A-p purge cache · C-o dashboard)"
-    k "cf workers  ·  Alt+m 4"       "Workers scripts (C-t live wrangler tail in new tmux window)"
-    k "cf pages  ·  cf tunnels"      "Pages projects & deploys · Zero Trust cloudflared tunnels & ingress"
-    k "cf r2  ·  cf kv  ·  cf d1"    "R2 buckets · KV namespaces (preview keys) · D1 databases"
-    k "cf whoami"                    "verify API token, list accounts, wrangler & cloudflared versions"
+    k "cff zones · cff dns [ZONE]"   "zones & DNS records (C-y copy · A-p purge cache · C-o dashboard)"
+    k "cff workers  ·  Alt+m 4"      "Workers scripts (C-t live wrangler tail in new tmux window)"
+    k "cff pages  ·  cff tunnels"    "Pages projects & deploys · Zero Trust cloudflared tunnels & ingress"
+    k "cff r2  ·  cff kv  ·  cff d1" "R2 buckets · KV namespaces (preview keys) · D1 databases"
+    k "cff whoami"                   "verify API token, list accounts, cf / wrangler / cloudflared versions"
+    k "cf auth login · cf cli search" "official Cloudflare CLI (2,900+ API commands, dev/deploy)"
     n "Login: ~/.config/cloudflare-fzf/credentials (CLOUDFLARE_API_TOKEN; set via tm-setup logins)"
 }
 

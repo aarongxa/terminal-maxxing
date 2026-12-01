@@ -54,7 +54,7 @@ chk_programs() {
   if [[ -n $v ]]; then vge "$v" 1.7 && r ok jq "$v ($(command -v jq))" ||
     r warn jq "$v starts ~10× slower than 1.7+, and the pickers run it often" "README → \"jq 1.7 or newer\" (a static build in ~/.local/bin)"; fi
   local missing=()
-  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude wrangler cloudflared; do command -v "$c" >/dev/null || missing+=("$c"); done
+  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude cf wrangler cloudflared; do command -v "$c" >/dev/null || missing+=("$c"); done
   (( ${#missing[@]} )) && r info "optional" "not installed: ${missing[*]}"
   return 0
 }
@@ -84,8 +84,10 @@ chk_logins() {
 chk_cloudflare() {
   local f=${CLOUDFLARE_CREDENTIALS:-$HOME/.config/cloudflare-fzf/credentials} out rc
   if [[ ! -r $f && -z ${CLOUDFLARE_API_TOKEN:-${CF_API_TOKEN:-}} ]]; then
-    if command -v wrangler >/dev/null 2>&1; then
-      r info cloudflare "no API token (wrangler installed)" "tm-setup logins  (or set CLOUDFLARE_API_TOKEN)"
+    if command -v cf >/dev/null 2>&1 && timeout 10 cf auth whoami >/dev/null 2>&1; then
+      r ok cloudflare "cf CLI logged in (no API token for cloudflare-fzf)"
+    elif command -v cf >/dev/null 2>&1 || command -v wrangler >/dev/null 2>&1; then
+      r info cloudflare "no API token (CLI installed)" "cf auth login  or  tm-setup logins"
     else
       r info cloudflare "not configured" "tm-setup logins  (or cloudflare-fzf -h)"
     fi

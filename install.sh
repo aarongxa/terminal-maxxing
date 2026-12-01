@@ -272,7 +272,7 @@ fi
 # 4. Report what's still missing (these come from your OS package manager)
 #--------------------------------------------------------------------------
 missing=()
-for c in tmux git jq gpg pinentry-curses python3 aws session-manager-plugin gotoaws bat starship lsd rg claude gemini wrangler cloudflared herdr kubectl; do command -v "$c" >/dev/null || missing+=("$c"); done
+for c in tmux git jq gpg pinentry-curses python3 aws session-manager-plugin gotoaws bat starship lsd rg claude gemini cf wrangler cloudflared herdr kubectl; do command -v "$c" >/dev/null || missing+=("$c"); done
 python3 -c "import boto3" 2>/dev/null || missing+=("python3-boto3 (aws-* bulk lookups)")
 echo
 say "Done."

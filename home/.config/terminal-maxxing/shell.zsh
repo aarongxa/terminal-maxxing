@@ -27,7 +27,7 @@ export EDITOR=nvim
 export VISUAL=nvim
 alias lg='lazygit'
 alias gf='git-fzf'
-alias cf='cloudflare-fzf'
+alias cff='cloudflare-fzf'
 alias lazyvim='nvim'
 alias vim='nvim'
 alias fh='~/fh.sh'
@@ -195,7 +195,7 @@ if whence -w compdef >/dev/null 2>&1 || autoload -Uz compinit; then
     TM_COMP_WORDS=(
         [myhelp]="start ec2 aws cloudflare ssh keys bconn alerts theme tmux nvim fzf git claude gemini fail files --login --status --list"
         [cloudflare-fzf]="zones dns workers pages r2 kv d1 tunnels whoami menu -l"
-        [cf]="zones dns workers pages r2 kv d1 tunnels whoami menu -l"
+        [cff]="zones dns workers pages r2 kv d1 tunnels whoami menu -l"
         [aws-ec2]="instances volumes eips amis cost type"
         [aws-vpc]="vpcs subnets sg ip vpn tgw nat endpoints flowlogs peering"
         [aws-cost]="services daily accounts tag forecast sp ri budgets anomalies -A -f"

@@ -173,6 +173,12 @@ cmd_whoami() {
     printf '  %s!%s CLOUDFLARE_API_TOKEN not set (%s)\n' "$C_YEL" "$C_OFF" "${CRED_FILE/#$HOME/\~}"
   fi
   echo
+  if command -v cf >/dev/null 2>&1; then
+    echo "${C_BOLD}cf CLI${C_OFF} ($(cf --version 2>/dev/null | head -1))"
+    cf auth whoami 2>&1 | sed 's/^/  /' || true
+  else
+    echo "  cf CLI: not installed (npm i -g cf)"
+  fi
   if command -v wrangler >/dev/null 2>&1; then
     echo "${C_BOLD}wrangler${C_OFF} ($(wrangler --version 2>/dev/null | tr -d '\n' | sed 's/^[[:space:]]*//'))"
     wrangler whoami 2>&1 | sed 's/^/  /' || true
