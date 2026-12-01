@@ -1,0 +1,459 @@
+#!/usr/bin/env bash
+# tm-update — unified updater across Homebrew, pip, uv, npm, yarn, gh, AI CLIs, Neovim, tmux, and terminal-maxxing.
+#
+#   tm-update                       interactive fzf dashboard (Tab select, Enter update, Alt-a update all, Alt-c check)
+#   tm-update check | -c            parallel read-only check of outdated packages across all detected managers
+#   tm-update all   | -a [-y]       update every detected ecosystem (--greedy includes auto-updating brew casks)
+#   tm-update <targets...> [-y]     update specific ecosystems: brew pip uv pipx npm yarn pnpm bun gh ai nvim tmux rust mas apt macos tm
+#   tm-update -l                    list ecosystems detected on this machine
+#
+# Flags:
+#   -y, --yes       skip confirmation prompts (also sets NONINTERACTIVE=1 for brew)
+#   --greedy        include auto-updating Homebrew casks (`brew upgrade --greedy`)
+#   --cleanup       run `brew cleanup` after Homebrew upgrades
+#
+# Env: TM_REPO (path to terminal-maxxing checkout, default ~/terminal-maxxing)
+set -u
+
+self=$(readlink -f "$0")
+TM_REPO="${TM_REPO:-$HOME/terminal-maxxing}"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+YES=0
+GREEDY=0
+CLEANUP=0
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { [[ -t 0 ]] && read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+say()   { printf '\n%s==>%s %s%s%s\n' "$C_PUR" "$C_OFF" "$C_BOLD" "$*" "$C_OFF"; }
+ok()    { printf '%s✔%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+warn()  { printf '%s⚠%s %s\n' "$C_YEL" "$C_OFF" "$*"; }
+err()   { printf '%s✖%s %s\n' "$C_RED" "$C_OFF" "$*"; }
+yes_no(){ (( YES )) && return 0; local a; read -rp "$1 [Y/n] " a </dev/tty; [[ -z "$a" || "${a,,}" == y || "${a,,}" == yes ]]; }
+
+pip_bin() {
+  if command -v pip3 >/dev/null 2>&1; then echo pip3
+  elif command -v pip >/dev/null 2>&1; then echo pip
+  else return 1; fi
+}
+
+#--------------------------------------------------------------------------
+# Ecosystem registry: id | icon | label | description
+#--------------------------------------------------------------------------
+ALL_TARGETS=(brew pip uv pipx npm yarn pnpm bun gh ai nvim tmux rust mas apt macos tm)
+
+has_target() {
+  case "$1" in
+    brew)  command -v brew >/dev/null 2>&1 ;;
+    pip)   pip_bin >/dev/null 2>&1 ;;
+    uv)    command -v uv >/dev/null 2>&1 ;;
+    pipx)  command -v pipx >/dev/null 2>&1 ;;
+    npm)   command -v npm >/dev/null 2>&1 ;;
+    yarn)  command -v yarn >/dev/null 2>&1 ;;
+    pnpm)  command -v pnpm >/dev/null 2>&1 ;;
+    bun)   command -v bun >/dev/null 2>&1 ;;
+    gh)    command -v gh >/dev/null 2>&1 ;;
+    ai)    command -v claude >/dev/null 2>&1 || command -v agy >/dev/null 2>&1 || command -v codex >/dev/null 2>&1 ;;
+    nvim)  command -v nvim >/dev/null 2>&1 && [[ -d "$HOME/.config/nvim" ]] ;;
+    tmux)  [[ -x "$HOME/.tmux/plugins/tpm/bin/update_plugins" ]] ;;
+    rust)  command -v rustup >/dev/null 2>&1 || command -v cargo-install-update >/dev/null 2>&1 ;;
+    mas)   command -v mas >/dev/null 2>&1 ;;
+    apt)   command -v apt >/dev/null 2>&1 && [[ $(uname -s) == Linux ]] ;;
+    macos) [[ $(uname -s) == Darwin ]] && command -v softwareupdate >/dev/null 2>&1 ;;
+    tm)    [[ -d "$TM_REPO/.git" ]] ;;
+    *)     return 1 ;;
+  esac
+}
+
+meta_target() {
+  case "$1" in
+    brew)  printf '🍺\tHomebrew\tFormulae & casks (brew update + upgrade)' ;;
+    pip)   printf '🐍\tpip (user)\tUser-installed Python packages (PEP 668 safe)' ;;
+    uv)    printf '⚡\tuv tools\tuv tool upgrade --all + uv self update' ;;
+    pipx)  printf '📦\tpipx\tpipx upgrade-all' ;;
+    npm)   printf '📦\tnpm (global)\tGlobal npm packages (Homebrew + NVM if present)' ;;
+    yarn)  printf '🧶\tyarn (global)\tGlobal yarn packages' ;;
+    pnpm)  printf '📦\tpnpm (global)\tGlobal pnpm packages' ;;
+    bun)   printf '🥟\tbun\tbun upgrade + global packages' ;;
+    gh)    printf '🐙\tgh extensions\tGitHub CLI extensions (gh extension upgrade --all)' ;;
+    ai)    printf '✦ \tAI CLIs\tClaude Code, Antigravity (agy), and Codex CLI' ;;
+    nvim)  printf '📝\tNeovim (Lazy)\tLazyVim plugins (nvim --headless +Lazy! sync)' ;;
+    tmux)  printf '🪟\ttmux (TPM)\ttmux Plugin Manager plugins' ;;
+    rust)  printf '🦀\tRust / Cargo\trustup update + cargo-update' ;;
+    mas)   printf '🍎\tMac App Store\tmas upgrade' ;;
+    apt)   printf '🐧\tAPT (Linux)\tsudo apt update && sudo apt upgrade' ;;
+    macos) printf '💻\tmacOS updates\tCheck macOS softwareupdate (interactive)' ;;
+    tm)    printf '🚀\tterminal-maxxing\tgit pull + rebuild tm-core + install.sh' ;;
+  esac
+}
+
+#--------------------------------------------------------------------------
+# Read-only check / preview per ecosystem
+#--------------------------------------------------------------------------
+check_one() {
+  local t=$1
+  case "$t" in
+    brew)
+      local flags=(--verbose)
+      (( GREEDY )) && flags+=(--greedy)
+      local out
+      out=$(brew outdated "${flags[@]}" 2>/dev/null || true)
+      if [[ -z "$out" ]]; then echo "up to date"
+      else printf '%s\n' "$out"; fi ;;
+    pip)
+      local pb out
+      pb=$(pip_bin) || return 0
+      out=$("$pb" list --user --outdated --format=columns 2>/dev/null | tail -n +3 || true)
+      if [[ -z "$out" ]]; then echo "up to date (user packages)"
+      else printf '%s\n' "$out"; fi ;;
+    uv)
+      local tools
+      tools=$(uv tool list 2>/dev/null || true)
+      printf 'uv %s\n' "$(uv --version 2>/dev/null)"
+      if [[ -n "$tools" ]]; then printf '%s\n' "$tools"; else echo "no uv tools installed"; fi ;;
+    pipx)
+      pipx list --short 2>/dev/null || echo "no pipx packages" ;;
+    npm)
+      local out
+      out=$(npm outdated -g --depth=0 2>/dev/null || true)
+      if [[ -z "$out" ]]; then echo "up to date (global npm)"
+      else printf '%s\n' "$out"; fi ;;
+    yarn)
+      yarn global list --depth=0 2>/dev/null || echo "no global yarn packages" ;;
+    pnpm)
+      pnpm outdated -g 2>/dev/null || echo "up to date" ;;
+    bun)
+      printf 'bun %s\n' "$(bun --version 2>/dev/null)" ;;
+    gh)
+      local exts
+      exts=$(gh extension list 2>/dev/null || true)
+      if [[ -z "$exts" ]]; then echo "no gh extensions installed"
+      else printf '%s\n' "$exts"; fi ;;
+    ai)
+      command -v claude >/dev/null 2>&1 && printf 'claude: %s\n' "$(claude --version 2>/dev/null | head -1)"
+      command -v agy >/dev/null 2>&1    && printf 'agy:    %s\n' "$(agy --version 2>/dev/null | head -1)"
+      command -v codex >/dev/null 2>&1  && printf 'codex:  %s\n' "$(codex --version 2>/dev/null | head -1)" ;;
+    nvim)
+      printf 'nvim: %s\n' "$(nvim --version 2>/dev/null | head -1)"
+      echo "LazyVim plugins in ~/.local/share/nvim/lazy" ;;
+    tmux)
+      echo "TPM plugins:"
+      ls -1 "$HOME/.tmux/plugins" 2>/dev/null | sed 's/^/  • /' ;;
+    rust)
+      command -v rustup >/dev/null 2>&1 && rustup check 2>/dev/null || true ;;
+    mas)
+      local out; out=$(mas outdated 2>/dev/null || true)
+      if [[ -z "$out" ]]; then echo "up to date"; else printf '%s\n' "$out"; fi ;;
+    apt)
+      apt list --upgradable 2>/dev/null | tail -n +2 ;;
+    macos)
+      softwareupdate -l 2>&1 | grep -E 'Label:|Title:|No new software' || true ;;
+    tm)
+      git -C "$TM_REPO" fetch --quiet 2>/dev/null || true
+      local behind
+      behind=$(git -C "$TM_REPO" rev-list --count HEAD..@{u} 2>/dev/null || echo 0)
+      printf 'HEAD: %s\n' "$(git -C "$TM_REPO" log -1 --format='%h %s' 2>/dev/null)"
+      if (( behind > 0 )); then echo "$behind commit(s) behind origin"; else echo "up to date with origin"; fi ;;
+  esac
+}
+
+preview_target() {
+  local t=$1 icon label desc
+  IFS=$'\t' read -r icon label desc <<<"$(meta_target "$t")"
+  printf '%s%s %s%s\n%s%s%s\n\n' "$C_PUR$C_BOLD" "$icon" "$label" "$C_OFF" "$C_DIM" "$desc" "$C_OFF"
+  check_one "$t"
+}
+
+cmd_check() {
+  local tmp t
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  local active=()
+  for t in "${ALL_TARGETS[@]}"; do
+    [[ "$t" == macos ]] && continue   # softwareupdate -l is slow; check explicitly if wanted
+    has_target "$t" || continue
+    active+=("$t")
+    ( check_one "$t" >"$tmp/$t.out" 2>&1 ) &
+  done
+  wait
+
+  printf '%sOutdated package check%s\n\n' "$C_BOLD" "$C_OFF"
+  for t in "${active[@]}"; do
+    local icon label _ out n
+    IFS=$'\t' read -r icon label _ <<<"$(meta_target "$t")"
+    out=$(cat "$tmp/$t.out" 2>/dev/null || true)
+    if [[ "$t" == brew || "$t" == pip || "$t" == npm || "$t" == mas ]]; then
+      if [[ "$out" == "up to date"* || -z "$out" ]]; then
+        printf '  %s✔%s %-18s %sup to date%s\n' "$C_GRN" "$C_OFF" "$icon $label" "$C_DIM" "$C_OFF"
+      else
+        n=$(grep -cve '^[[:space:]]*$' <<<"$out" || echo 0)
+        # npm outdated has a header line
+        [[ "$t" == npm && $n -gt 0 ]] && n=$((n - 1))
+        printf '  %s▲%s %-18s %s%d outdated%s\n' "$C_YEL" "$C_OFF" "$icon $label" "$C_YEL" "$n" "$C_OFF"
+        printf '%s\n' "$out" | sed 's/^/      /'
+      fi
+    else
+      local first
+      first=$(head -1 <<<"$out")
+      printf '  %sℹ%s %-18s %s%s%s\n' "$C_CYN" "$C_OFF" "$icon $label" "$C_DIM" "${first:-ready}" "$C_OFF"
+    fi
+  done
+}
+
+#--------------------------------------------------------------------------
+# Updaters per ecosystem
+#--------------------------------------------------------------------------
+refresh_brew_pill() {
+  if command -v tm-core >/dev/null 2>&1; then
+    tm-core daemon --refresh-brew >/dev/null 2>&1 || true
+  fi
+}
+
+update_one() {
+  local t=$1 rc=0
+  local icon label _
+  IFS=$'\t' read -r icon label _ <<<"$(meta_target "$t")"
+  say "$icon Updating $label ($t)"
+
+  case "$t" in
+    brew)
+      local env_args=()
+      (( YES )) && env_args=(NONINTERACTIVE=1)
+      env "${env_args[@]}" brew update || rc=$?
+      local up_args=()
+      (( GREEDY )) && up_args+=(--greedy)
+      env "${env_args[@]}" brew upgrade "${up_args[@]}" || rc=$?
+      if (( CLEANUP )); then
+        brew cleanup --prune=all || true
+      fi
+      refresh_brew_pill ;;
+
+    pip)
+      local pb
+      pb=$(pip_bin) || return 0
+      local pkgs=()
+      mapfile -t pkgs < <("$pb" list --user --outdated --format=freeze 2>/dev/null | cut -d= -f1)
+      if (( ${#pkgs[@]} == 0 )); then
+        ok "pip user packages already up to date"
+      else
+        echo "${C_DIM}Upgrading: ${pkgs[*]}${C_OFF}"
+        local extra=()
+        "$pb" install --help 2>/dev/null | grep -q -- '--break-system-packages' && extra+=(--break-system-packages)
+        "$pb" install --user --upgrade "${extra[@]}" "${pkgs[@]}" || rc=$?
+      fi ;;
+
+    uv)
+      uv tool upgrade --all || rc=$?
+      if [[ "$(command -v uv)" == "$HOME/.local/bin/uv" ]]; then
+        uv self update || true
+      fi ;;
+
+    pipx)
+      pipx upgrade-all || rc=$? ;;
+
+    npm)
+      local outdated
+      outdated=$(npm outdated -g --depth=0 2>/dev/null || true)
+      if [[ -z "$outdated" ]]; then
+        ok "global npm packages already up to date"
+      else
+        npm update -g || rc=$?
+      fi
+      # Also refresh NVM default npm global packages if distinct from Homebrew npm
+      if [[ -d "$HOME/.nvm/versions/node" ]]; then
+        local nvm_npm
+        nvm_npm=$(find "$HOME/.nvm/versions/node" -maxdepth 3 -path '*/bin/npm' 2>/dev/null | sort -V | tail -1 || true)
+        if [[ -n "$nvm_npm" && "$nvm_npm" != "$(command -v npm)" ]]; then
+          local nvm_out
+          nvm_out=$("$nvm_npm" outdated -g --depth=0 2>/dev/null || true)
+          if [[ -n "$nvm_out" ]]; then
+            echo "${C_DIM}Updating NVM global npm packages ($nvm_npm)…${C_OFF}"
+            "$nvm_npm" update -g || true
+          fi
+        fi
+      fi ;;
+
+    yarn)
+      yarn global upgrade || rc=$? ;;
+
+    pnpm)
+      pnpm update -g || rc=$? ;;
+
+    bun)
+      bun upgrade || rc=$? ;;
+
+    gh)
+      local exts
+      exts=$(gh extension list 2>/dev/null || true)
+      if [[ -z "$exts" ]]; then
+        ok "no gh extensions installed"
+      else
+        gh extension upgrade --all || rc=$?
+      fi ;;
+
+    ai)
+      if command -v claude >/dev/null 2>&1; then
+        echo "${C_DIM}$ claude update${C_OFF}"
+        claude update || rc=$?
+      fi
+      if command -v agy >/dev/null 2>&1; then
+        echo "${C_DIM}$ agy update${C_OFF}"
+        agy update || true
+      fi
+      if command -v codex >/dev/null 2>&1; then
+        if command -v npm >/dev/null 2>&1 && npm list -g --depth=0 @openai/codex >/dev/null 2>&1; then
+          echo "${C_DIM}$ npm update -g @openai/codex${C_OFF}"
+          npm update -g @openai/codex || true
+        else
+          echo "${C_DIM}codex: $(codex --version 2>/dev/null | head -1) (standalone binary)${C_OFF}"
+        fi
+      fi ;;
+
+    nvim)
+      nvim --headless "+Lazy! sync" +qa || rc=$? ;;
+
+    tmux)
+      "$HOME/.tmux/plugins/tpm/bin/update_plugins" all || rc=$? ;;
+
+    rust)
+      command -v rustup >/dev/null 2>&1 && { rustup update || rc=$?; }
+      command -v cargo-install-update >/dev/null 2>&1 && { cargo install-update -a || rc=$?; } ;;
+
+    mas)
+      mas upgrade || rc=$? ;;
+
+    apt)
+      sudo apt update && sudo apt upgrade ${YES:+-y} || rc=$? ;;
+
+    macos)
+      softwareupdate -l || true
+      if yes_no "Install available macOS software updates now?"; then
+        sudo softwareupdate -i -a || rc=$?
+      fi ;;
+
+    tm)
+      git -C "$TM_REPO" pull --ff-only || rc=$?
+      if command -v go >/dev/null 2>&1 && [[ -d "$TM_REPO/go" ]]; then
+        (cd "$TM_REPO/go" && go build -ldflags="-s -w" -o "$HOME/.local/bin/tm-core" ./cmd/tm-core) || rc=$?
+      fi
+      "$TM_REPO/install.sh" --no-tools --no-mods || rc=$? ;;
+  esac
+
+  return $rc
+}
+
+run_targets() {
+  local targets=("$@")
+  local start=$SECONDS
+  local passed=() failed=() t
+  for t in "${targets[@]}"; do
+    if ! has_target "$t"; then
+      warn "$t not installed — skipping"
+      continue
+    fi
+    if update_one "$t"; then
+      passed+=("$t")
+    else
+      failed+=("$t")
+    fi
+  done
+
+  echo
+  printf '%sSummary (%ds):%s ' "$C_BOLD" $(( SECONDS - start )) "$C_OFF"
+  for t in "${passed[@]}"; do printf '%s✔ %s%s  ' "$C_GRN" "$t" "$C_OFF"; done
+  for t in "${failed[@]}"; do printf '%s✖ %s%s  ' "$C_RED" "$t" "$C_OFF"; done
+  echo
+  (( ${#failed[@]} == 0 ))
+}
+
+#--------------------------------------------------------------------------
+# Interactive fzf dashboard
+#--------------------------------------------------------------------------
+menu() {
+  while true; do
+    local rows="" t icon label desc
+    for t in "${ALL_TARGETS[@]}"; do
+      has_target "$t" || continue
+      IFS=$'\t' read -r icon label desc <<<"$(meta_target "$t")"
+      rows+="$(printf '%s\t%s %s%-18s%s %s%s%s\n' "$t" "$icon" "$C_CYN" "$label" "$C_OFF" "$C_DIM" "$desc" "$C_OFF")"$'\n'
+    done
+    local out key picked=()
+    out=$(printf '%s' "$rows" | fz -m -d $'\t' --with-nth 2 \
+      --prompt ' ⬆ tm-update ❯ ' \
+      --header 'Tab mark · Ctrl-a all · Enter update selected · Alt-a update ALL · Alt-c check outdated · Esc quit' \
+      --bind 'ctrl-a:select-all' \
+      --expect 'alt-a,alt-c' \
+      --preview "'$self' _preview {1}" \
+      --preview-window 'right,54%,wrap') || exit 0
+    key=$(sed -n 1p <<<"$out")
+    case "$key" in
+      alt-c)
+        clear; cmd_check; echo; pause ;;
+      alt-a)
+        clear
+        local all_t=()
+        for t in "${ALL_TARGETS[@]}"; do
+          [[ "$t" == macos ]] && continue
+          has_target "$t" && all_t+=("$t")
+        done
+        echo "${C_BOLD}Will update:${C_OFF} ${all_t[*]}"
+        if yes_no "Proceed with all updates?"; then
+          run_targets "${all_t[@]}" || true
+        fi
+        pause ;;
+      *)
+        mapfile -t picked < <(sed 1d <<<"$out" | cut -f1)
+        (( ${#picked[@]} )) || continue
+        clear
+        run_targets "${picked[@]}" || true
+        pause ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# CLI argument parsing
+#--------------------------------------------------------------------------
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -y|--yes)  YES=1; shift ;;
+    --greedy)  GREEDY=1; shift ;;
+    --cleanup) CLEANUP=1; shift ;;
+    _preview)  preview_target "${2:?}"; exit 0 ;;
+    -l|--list)
+      for t in "${ALL_TARGETS[@]}"; do
+        has_target "$t" || continue
+        IFS=$'\t' read -r icon label desc <<<"$(meta_target "$t")"
+        printf '%-8s %s %-18s %s\n' "$t" "$icon" "$label" "$desc"
+      done
+      exit 0 ;;
+    *) POSITIONAL+=("$1"); shift ;;
+  esac
+done
+
+if (( ${#POSITIONAL[@]} == 0 )); then
+  menu
+  exit 0
+fi
+
+case "${POSITIONAL[0]}" in
+  check|-c|--check)
+    cmd_check ;;
+  all|-a|--all)
+    targets=()
+    for t in "${ALL_TARGETS[@]}"; do
+      [[ "$t" == macos ]] && continue
+      has_target "$t" && targets+=("$t")
+    done
+    echo "${C_BOLD}Detected ecosystems:${C_OFF} ${targets[*]}"
+    yes_no "Update all?" && run_targets "${targets[@]}" ;;
+  *)
+    run_targets "${POSITIONAL[@]}" ;;
+esac

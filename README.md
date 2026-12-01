@@ -73,7 +73,8 @@ install -m 755 jq-linux-amd64 ~/.local/bin/jq && hash -r && jq --version
 | prefix D · `dkf` · `docker-fzf` | Docker (`docker-fzf`): containers (logs/shell/restart/stop/rm/AI triage), Compose stacks, Images + prune, and Volumes |
 | prefix W · `gwf` · `wt-fzf` | Git worktrees (`wt-fzf`): switch/create/remove worktrees and spin up parallel AI `tmux-dev` windows per worktree |
 | prefix O · `pf` · `ports-fzf` | Listening TCP ports (`ports-fzf`): inspect process/command, open `http://localhost:<port>`, `SIGTERM`/`SIGKILL` with confirmation, copy URL |
-| prefix B · `brf` · `brew-fzf` | macOS Homebrew manager (`brew-fzf`): outdated formulae/casks upgrade, `brew services` start/stop/restart, installed search & uninstall |
+| prefix B · `brf` · `brew-fzf` | macOS Homebrew manager (`brew-fzf`): outdated formulae/casks upgrade, `brew services` start/stop/restart, installed search & uninstall. Live outdated monitor (`🍺 N` pill + tmux alert when new updates appear) pushed by `tm-core daemon` (toggle via `Alt+m → O → B`) |
+| prefix u · `up` / `upc` · `tm-update` | Unified updater (`tm-update`): interactive fzf picker + CLI (`tm-update check`, `tm-update all`, `tm-update brew pip uv npm ai`) covering Homebrew (`--greedy`), `pip3` (PEP 668 safe), `uv`, `pipx`, `npm` (+ NVM), `yarn`, `pnpm`, `bun`, `gh` extensions, AI CLIs (`claude`, `agy`, `codex`), LazyVim, TPM, `rust`, `mas`, `apt`, `macos`, and `terminal-maxxing` |
 | prefix M · Alt+m → `%` / `^` | System monitors in tmux popups: `btop` and Apple Silicon `macmon` |
 | Alt+i · prefix I | EC2 picker (running · all states); Ctrl-s in the picker = synced panes |
 | Ctrl+e · Ctrl+t | Cluster SSH/SSM · SSH to a host |

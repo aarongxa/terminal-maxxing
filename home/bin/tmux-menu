@@ -152,10 +152,11 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     "Git worktrees      pfx W"   '=' "display-popup -E -w 90% -h 78% -d '#{pane_current_path}' -T ' 🌿 Git worktrees ' '~/bin/wt-fzf'" \
     "lazygit            pfx g"    g   "display-popup -E -w 92% -h 90% -d '#{pane_current_path}' -T ' lazygit ' lazygit" \
     "Git actions        pfx G"    G   "display-popup -E -w 90% -h 80% -d '#{pane_current_path}' -T ' git actions ' '~/bin/git-fzf'" ) ;;
-    sys) TITLE="Docker · Ports · macOS"; PICKS='# : $ %'; ITEMS=( \
+    sys) TITLE="Docker · Ports · macOS"; PICKS='# : $ ~ %'; ITEMS=( \
     "Docker (docker-fzf) pfx D"  '#' "display-popup -E -w 94% -h 88% -T ' 🐳 Docker ' '~/bin/docker-fzf'" \
     "Listening ports    pfx O"   ':' "display-popup -E -w 90% -h 75% -T ' 🔌 Listening ports ' '~/bin/ports-fzf'" \
     "Homebrew (brew-fzf) pfx B"  '$' "display-popup -E -w 92% -h 82% -T ' 🍺 Homebrew ' '~/bin/brew-fzf'" \
+    "Update all (tm-update) pfx u" '~' "display-popup -E -w 94% -h 86% -T ' ⬆ Update all ' '~/bin/tm-update'" \
     "System monitor (btop) pfx M" '%' "display-popup -E -w 94% -h 88% -T ' 📊 btop ' 'if command -v btop >/dev/null 2>&1; then btop; else top; fi'" \
     "Apple Silicon (macmon)"     '^' "display-popup -E -w 92% -h 82% -T ' 🍎 macmon ' 'if command -v macmon >/dev/null 2>&1; then macmon; else top; fi'" ) ;;
     tmux) TITLE="tmux · sessions · recording"; PICKS="S Y P L"; ITEMS=( \

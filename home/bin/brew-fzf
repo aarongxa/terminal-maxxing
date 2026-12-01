@@ -71,12 +71,15 @@ pick_outdated() {
     key=$(sed -n 1p <<<"$out")
     if [[ "$key" == ctrl-u ]]; then continue; fi
     if [[ "$key" == alt-a ]]; then
-      clear; brew upgrade; pause; continue
+      clear; brew upgrade
+      command -v tm-core >/dev/null 2>&1 && tm-core daemon --refresh-brew >/dev/null 2>&1 || true
+      pause; continue
     fi
     mapfile -t pkgs < <(sed 1d <<<"$out" | cut -f1)
     (( ${#pkgs[@]} )) || continue
     clear
     brew upgrade "${pkgs[@]}"
+    command -v tm-core >/dev/null 2>&1 && tm-core daemon --refresh-brew >/dev/null 2>&1 || true
     pause
   done
 }
@@ -140,6 +143,7 @@ main_menu() {
   local items choice
   items=$(printf '%s\n' \
     "outdated	⬆  Outdated packages	Upgrade outdated Homebrew formulae & casks" \
+    "update-all	🚀 Update ALL ecosystems	Run tm-update (brew, pip, uv, npm, gh, AI CLIs, nvim, tmux)" \
     "services	⚙  Brew services	Start, stop, and restart background services" \
     "installed	📦 Installed packages	Search formulae & casks, inspect info, uninstall" \
     "doctor	🩺 brew doctor	Check Homebrew environment health" \
@@ -150,11 +154,12 @@ main_menu() {
       --header 'Enter open · Esc quit' | cut -f1) || exit 0
     [[ -n "$choice" ]] || exit 0
     case "$choice" in
-      outdated)  pick_outdated ;;
-      services)  pick_services ;;
-      installed) pick_installed ;;
-      doctor)    clear; brew doctor || true; pause ;;
-      cleanup)   clear; brew cleanup --prune=all; pause ;;
+      outdated)   pick_outdated ;;
+      update-all) tm-update ;;
+      services)   pick_services ;;
+      installed)  pick_installed ;;
+      doctor)     clear; brew doctor || true; pause ;;
+      cleanup)    clear; brew cleanup --prune=all; pause ;;
     esac
   done
 }

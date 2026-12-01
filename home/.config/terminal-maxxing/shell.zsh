@@ -35,6 +35,8 @@ alias pf='ports-fzf'
 alias olf='ollama-fzf'
 alias brf='brew-fzf'
 alias aia='ai-agents'
+alias up='tm-update'
+alias upc='tm-update check'
 alias lazyvim='nvim'
 alias vim='nvim'
 alias fh='~/fh.sh'
@@ -247,6 +249,8 @@ if whence -w compdef >/dev/null 2>&1 || autoload -Uz compinit; then
         [dkf]="containers compose images volumes menu -l"
         [brew-fzf]="outdated services installed menu -l"
         [brf]="outdated services installed menu -l"
+        [tm-update]="check all brew pip uv pipx npm yarn pnpm bun gh ai nvim tmux rust mas apt macos tm -y --greedy --cleanup -l"
+        [up]="check all brew pip uv pipx npm yarn pnpm bun gh ai nvim tmux rust mas apt macos tm -y --greedy --cleanup -l"
         [tm-core]="daemon doctor clip what-changed brief version"
         [aws-ec2]="instances volumes eips amis cost type"
         [aws-vpc]="vpcs subnets sg ip vpn tgw nat endpoints flowlogs peering"

@@ -25,7 +25,8 @@ const (
 
 // Options configures daemon execution.
 type Options struct {
-	Once bool
+	Once        bool
+	RefreshBrew bool
 }
 
 // CacheBase returns $XDG_RUNTIME_DIR if present and a directory, else ~/.cache.
@@ -51,6 +52,20 @@ func Status() (bool, string) {
 
 // Run starts the background status-bar daemon (singleton per user/runtime dir).
 func Run(opts Options) error {
+	if opts.RefreshBrew {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		d := newRunner()
+		seg := d.refreshBrew(ctx, false)
+		if tmux.HasServer() {
+			if tmux.GetOption("@tm_brew") == "off" {
+				seg = ""
+			}
+			_ = tmux.BatchSetOptions(map[string]string{"@tm_brew_seg": seg})
+			tmux.RefreshStatus()
+		}
+		return nil
+	}
 	if !opts.Once {
 		if !tmux.HasServer() {
 			return nil
@@ -117,7 +132,9 @@ type runner struct {
 	lastK8s    time.Time
 	lastWatch  time.Time
 	lastCF     time.Time
+	lastBrew   time.Time
 	cfAcctID   string
+	brewSeen   map[string]struct{}
 
 	published map[string]string
 }
@@ -130,6 +147,7 @@ func newRunner() *runner {
 		cacheBase:  CacheBase(),
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 		pal:        palette.Load(""),
+		brewSeen:   make(map[string]struct{}),
 		published:  make(map[string]string),
 	}
 }
@@ -201,6 +219,16 @@ func (r *runner) tick(ctx context.Context, force bool) {
 		r.lastCF = now
 		seg := r.refreshCloudflare(ctx)
 		r.queueUpdate(updates, "@tm_cf_seg", seg)
+	}
+
+	// 6. Homebrew outdated monitor (every 30m; refreshes brew metadata every 4h)
+	brewInt := envDuration("BREW_INTERVAL", 1800*time.Second)
+	if tmux.GetOption("@tm_brew") == "off" {
+		r.queueUpdate(updates, "@tm_brew_seg", "")
+	} else if force || themeReload || now.Sub(r.lastBrew) >= brewInt {
+		r.lastBrew = now
+		seg := r.refreshBrew(ctx, !force && !themeReload)
+		r.queueUpdate(updates, "@tm_brew_seg", seg)
 	}
 
 	if len(updates) > 0 && tmux.HasServer() {
@@ -633,6 +661,87 @@ func (r *runner) refreshCloudflare(ctx context.Context) string {
 		}
 	}
 	return FormatCloudflarePill(healthy, total, failedPages, zones, r.pal)
+}
+
+// ---- Homebrew outdated monitor ----------------------------------------------
+
+// FormatBrewPill renders the @tm_brew_seg pill (empty when 0 outdated).
+func FormatBrewPill(count int, pal palette.Palette) string {
+	if count <= 0 {
+		return ""
+	}
+	col := pal.Yellow
+	if count >= 10 {
+		col = pal.Orange
+	}
+	return fmt.Sprintf("#[fg=%s]🍺 %d", col, count)
+}
+
+func (r *runner) refreshBrew(ctx context.Context, allowNotify bool) string {
+	brewBin, err := exec.LookPath("brew")
+	if err != nil {
+		return ""
+	}
+	cacheDir := filepath.Join(r.cacheBase, "tm-core")
+	_ = os.MkdirAll(cacheDir, 0o700)
+	updateStamp := filepath.Join(cacheDir, "brew-update.stamp")
+	outdatedFile := filepath.Join(cacheDir, "brew-outdated.txt")
+
+	// Refresh Homebrew index at most once every 4 hours (configurable via BREW_UPDATE_INTERVAL)
+	updInt := envDuration("BREW_UPDATE_INTERVAL", 4*time.Hour)
+	needUpdate := true
+	if st, err := os.Stat(updateStamp); err == nil && time.Since(st.ModTime()) < updInt {
+		needUpdate = false
+	}
+	if needUpdate {
+		uctx, ucancel := context.WithTimeout(ctx, 45*time.Second)
+		_ = exec.CommandContext(uctx, brewBin, "update", "--quiet").Run()
+		ucancel()
+		_ = os.WriteFile(updateStamp, []byte(fmt.Sprintf("%d\n", time.Now().Unix())), 0o600)
+	}
+
+	args := []string{"outdated", "--quiet"}
+	if os.Getenv("BREW_GREEDY") == "1" {
+		args = append(args, "--greedy")
+	}
+	octx, ocancel := context.WithTimeout(ctx, 20*time.Second)
+	defer ocancel()
+	raw, err := exec.CommandContext(octx, brewBin, args...).Output()
+	if err != nil {
+		return ""
+	}
+	var pkgs []string
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			pkgs = append(pkgs, line)
+		}
+	}
+	_ = atomicWrite(outdatedFile, []byte(strings.Join(pkgs, "\n")+"\n"))
+
+	// Notify in tmux when newly outdated packages appear
+	var newlyOutdated []string
+	for _, p := range pkgs {
+		if _, ok := r.brewSeen[p]; !ok {
+			newlyOutdated = append(newlyOutdated, p)
+		}
+	}
+	r.brewSeen = make(map[string]struct{}, len(pkgs))
+	for _, p := range pkgs {
+		r.brewSeen[p] = struct{}{}
+	}
+	if allowNotify && len(newlyOutdated) > 0 && tmux.HasServer() {
+		shown := newlyOutdated
+		more := ""
+		if len(shown) > 4 {
+			more = fmt.Sprintf(" +%d more", len(shown)-4)
+			shown = shown[:4]
+		}
+		msg := fmt.Sprintf("🍺 %d Homebrew update(s): %s%s (prefix B or tm-update)", len(pkgs), strings.Join(shown, ", "), more)
+		_ = exec.Command("tmux", "display-message", "-d", "5000", msg).Run()
+	}
+
+	return FormatBrewPill(len(pkgs), r.pal)
 }
 
 func atomicWrite(path string, data []byte) error {

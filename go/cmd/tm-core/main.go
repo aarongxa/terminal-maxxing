@@ -37,6 +37,8 @@ func main() {
 			switch a {
 			case "--once":
 				opts.Once = true
+			case "--refresh-brew":
+				opts.RefreshBrew = true
 			case "--status":
 				if running, pid := daemon.Status(); running {
 					fmt.Printf("running (pid %s)\n", pid)
@@ -45,7 +47,7 @@ func main() {
 				fmt.Println("stopped")
 				os.Exit(1)
 			case "-h", "--help":
-				fmt.Println("Usage: tm-core daemon [--once | --status]")
+				fmt.Println("Usage: tm-core daemon [--once | --refresh-brew | --status]")
 				return
 			default:
 				fmt.Fprintf(os.Stderr, "tm-core daemon: unknown flag %q\n", a)

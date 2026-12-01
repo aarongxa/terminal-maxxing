@@ -50,3 +50,16 @@ func TestFormatCloudflarePill(t *testing.T) {
 		t.Fatalf("empty = %q", got)
 	}
 }
+
+func TestFormatBrewPill(t *testing.T) {
+	pal := palette.Default()
+	if got := FormatBrewPill(0, pal); got != "" {
+		t.Fatalf("zero outdated = %q", got)
+	}
+	if got := FormatBrewPill(3, pal); !strings.Contains(got, "🍺 3") || !strings.Contains(got, pal.Yellow) {
+		t.Fatalf("3 outdated = %q", got)
+	}
+	if got := FormatBrewPill(12, pal); !strings.Contains(got, "🍺 12") || !strings.Contains(got, pal.Orange) {
+		t.Fatalf("12 outdated = %q", got)
+	}
+}

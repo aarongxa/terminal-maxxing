@@ -233,7 +233,7 @@ t_tmux() {
     k "Alt+C"                      "Claude sessions picker (running + past, resume)"
     k "Alt+o  ·  prefix V"         "dev window: nvim left │ AI CLI (@tm_ai) right"
     k "prefix H · D · W · O"       "GitHub (gh-fzf) · Docker · Git worktrees · Listening ports"
-    k "prefix B · prefix M"        "Homebrew (brew-fzf) · system monitor (btop)"
+    k "prefix B · prefix u · M"    "Homebrew (brew-fzf) · Update all (tm-update) · btop"
     k "prefix g  ·  prefix G"      "lazygit popup  ·  git-fzf actions menu"
     k "Ctrl+p"                     "paste buffer"
     k "prefix d  ·  prefix r"      "detach  ·  reload ~/.tmux.conf"

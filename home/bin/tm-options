@@ -35,6 +35,7 @@ SETTINGS=(
   "status-interval|2 1 5 15|Status refresh (s)|i"
   "@tm_alerts|on off|Alerts in status bar|a"
   "@tm_cf|on off|Cloudflare status in bar|F"
+  "@tm_brew|on off|Brew updates in status bar|B"
   "@tm_claude_usage|on off|Claude usage in status bar|u"
   "@tm_agents|auto keep off|Claude agents sidebar (prefix A)|A"
   "@tm_k8s|on off|Kubernetes health in status bar|k"
