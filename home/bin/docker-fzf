@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# docker-fzf — Docker containers, Compose stacks, images & volumes in fzf.
+#
+#   docker-fzf                interactive menu (containers, compose, images, volumes)
+#   docker-fzf ps             containers (Enter logs · C-s shell · C-r restart · C-x rm · C-d inspect)
+#   docker-fzf compose        Docker Compose projects
+#   docker-fzf images         images (size, age, remove, system prune)
+#   docker-fzf volumes        volumes (inspect, remove)
+#   docker-fzf -l             plain container list and exit
+#
+# Keys (containers): Enter follow logs · C-s exec shell (new tmux window) · C-r restart
+#                    C-x stop/remove (y/N) · C-d inspect · C-y copy ID · A-c AI triage logs
+set -u
+
+self=$(readlink -f "$0")
+BIN=${self%/*}
+command -v docker >/dev/null 2>&1 || { echo "docker-fzf: docker not installed" >&2; exit 1; }
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_GRN:=$'\e[32m'}" "${C_YEL:=$'\e[33m'}" "${C_CYN:=$'\e[36m'}" "${C_DIM:=$'\e[2m'}" "${C_OFF:=$'\e[0m'}"
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { read -rsn1 -p $'\nPress any key to continue…' _; echo; }
+copy_v(){ if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied: $1"; elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; else echo "$1"; fi; }
+
+ps_rows() {
+  docker ps -a --format '{{.ID}}\t{{.Names}}\t{{.State}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}' 2>/dev/null |
+    while IFS=$'\t' read -r id name state image status ports; do
+      local ic="${C_DIM}○${C_OFF}"
+      [[ "$state" == running ]] && ic="${C_GRN}●${C_OFF}"
+      [[ "$state" == restarting || "$state" == paused ]] && ic="${C_YEL}◐${C_OFF}"
+      printf '%s\t%s\t%s\t%s %s%-26.26s%s %s%-28.28s%s %s%s%s\n' \
+        "$id" "$name" "$state" \
+        "$ic" "$C_CYN" "$name" "$C_OFF" \
+        "$C_DIM" "$image" "$C_OFF" \
+        "$C_DIM" "$status${ports:+ · $ports}" "$C_OFF"
+    done
+}
+
+pick_ps() {
+  while true; do
+    local out key row cid cname cstate
+    out=$(ps_rows | fz -d $'\t' --with-nth 4 \
+      --prompt ' 🐳 containers ❯ ' \
+      --header "Enter logs -f · C-s shell · C-r restart · C-x stop/rm · C-d inspect · C-y copy ID · A-c AI logs · C-u refresh · Esc back" \
+      --expect 'ctrl-s,ctrl-r,ctrl-x,ctrl-d,ctrl-y,alt-c' \
+      --bind "ctrl-u:reload('$self' --_ps)" \
+      --preview "docker ps -a --filter id={1} --format 'Name:   {{.Names}}\nImage:  {{.Image}}\nStatus: {{.Status}}\nPorts:  {{.Ports}}'; echo; echo '--- last 40 log lines ---'; docker logs --tail 40 {1} 2>&1" \
+      --preview-window 'right,52%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r cid cname cstate _ <<<"$row"
+    case "$key" in
+      ctrl-s)
+        local shcmd="docker exec -it '$cid' sh -c 'command -v bash >/dev/null && exec bash || exec sh'"
+        if [[ -n "${TMUX:-}" ]]; then tmux new-window -n "🐳 $cname" "$shcmd"
+        else eval "$shcmd"; fi ;;
+      ctrl-r) docker restart "$cid" && echo "${C_GRN}✔ Restarted $cname${C_OFF}"; pause ;;
+      ctrl-x)
+        read -rp "Stop and remove container '$cname' ($cid)? [y/N] " yn
+        [[ $yn =~ ^[Yy]$ ]] && docker rm -f "$cid" && echo "${C_GRN}✔ Removed $cname${C_OFF}"
+        pause ;;
+      ctrl-d) docker inspect "$cid" | jq -C . 2>/dev/null | less -R || docker inspect "$cid" | less ;;
+      ctrl-y) copy_v "$cid" ;;
+      alt-c)  { docker inspect --format 'Name={{.Name}} Image={{.Config.Image}} State={{.State.Status}}' "$cid"; echo; docker logs --tail 200 "$cid" 2>&1; } | "$BIN/claude-ask" -n "docker-$cname" "Analyze these logs from Docker container $cname and diagnose any errors." ;;
+      *)
+        if [[ -n "${TMUX:-}" ]]; then tmux new-window -n "🐳 logs:$cname" "docker logs -f --tail 200 '$cid'; echo; read -rsn1 -p 'Exited — press a key'"
+        else docker logs -f --tail 200 "$cid"; fi ;;
+    esac
+  done
+}
+
+compose_rows() {
+  docker compose ls --all --format json 2>/dev/null |
+    jq -r --arg c_grn "$C_GRN" --arg c_dim "$C_DIM" --arg c_cyn "$C_CYN" --arg c_off "$C_OFF" '
+      .[] |
+      (if (.Status | test("running")) then $c_grn + "●" + $c_off else $c_dim + "○" + $c_off end) as $ic |
+      "\(.Name)\t\(.ConfigFiles)\t\($ic) \($c_cyn)\(.Name + (" " * ([0, (24 - (.Name|length))] | max)))\($c_off) \($c_dim)\(.Status)  \(.ConfigFiles)\($c_off)"
+    '
+}
+
+pick_compose() {
+  while true; do
+    local out key row proj cfg
+    out=$(compose_rows | fz -d $'\t' --with-nth 3 \
+      --prompt ' 🐙 compose ❯ ' \
+      --header "Enter logs · C-r restart · C-x down (y/N) · Esc back" \
+      --expect 'ctrl-r,ctrl-x' \
+      --preview "docker compose -p {1} ps 2>/dev/null" \
+      --preview-window 'right,50%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r proj cfg _ <<<"$row"
+    case "$key" in
+      ctrl-r) docker compose -p "$proj" restart; pause ;;
+      ctrl-x) read -rp "Bring down compose project '$proj'? [y/N] " yn; [[ $yn =~ ^[Yy]$ ]] && docker compose -p "$proj" down; pause ;;
+      *)
+        if [[ -n "${TMUX:-}" ]]; then tmux new-window -n "🐙 $proj" "docker compose -p '$proj' logs -f --tail 150; echo; read -rsn1 -p 'Exited — press a key'"
+        else docker compose -p "$proj" logs -f --tail 150; fi ;;
+    esac
+  done
+}
+
+pick_images() {
+  while true; do
+    local out key row iid repo
+    out=$(docker images --format '{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.Size}}\t{{.CreatedSince}}' 2>/dev/null |
+      awk -F'\t' -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '{printf "%s\t%s\t%s%-42.42s%s %s%10s  %s%s\n", $1, $2, cyn, $2, off, dim, $3, $4, off}' |
+      fz -d $'\t' --with-nth 3 \
+        --prompt ' 📀 images ❯ ' \
+        --header "C-x remove image (y/N) · A-p docker system prune (y/N) · C-y copy ID · Esc back" \
+        --expect 'ctrl-x,alt-p,ctrl-y' \
+        --preview "docker image inspect {1} 2>/dev/null | jq -C '.[0] | {Id, RepoTags, Architecture, Os, Size, Created}' 2>/dev/null" \
+        --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r iid repo _ <<<"$row"
+    case "$key" in
+      ctrl-x) read -rp "Remove image $repo ($iid)? [y/N] " yn; [[ $yn =~ ^[Yy]$ ]] && docker rmi "$iid"; pause ;;
+      alt-p)  read -rp "Run 'docker system prune'? [y/N] " yn; [[ $yn =~ ^[Yy]$ ]] && docker system prune -f; pause ;;
+      ctrl-y) copy_v "$iid" ;;
+    esac
+  done
+}
+
+pick_volumes() {
+  while true; do
+    local out key row vname
+    out=$(docker volume ls --format '{{.Name}}\t{{.Driver}}' 2>/dev/null |
+      awk -F'\t' -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '{printf "%s\t%s%-44.44s%s %s%s%s\n", $1, cyn, $1, off, dim, $2, off}' |
+      fz -d $'\t' --with-nth 2 \
+        --prompt ' 💾 volumes ❯ ' \
+        --header "Enter inspect · C-x remove (y/N) · C-y copy name · Esc back" \
+        --expect 'ctrl-x,ctrl-y' \
+        --preview "docker volume inspect {1} 2>/dev/null | jq -C . 2>/dev/null" \
+        --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r vname _ <<<"$row"
+    case "$key" in
+      ctrl-x) read -rp "Remove volume '$vname'? [y/N] " yn; [[ $yn =~ ^[Yy]$ ]] && docker volume rm "$vname"; pause ;;
+      ctrl-y) copy_v "$vname" ;;
+      *)      docker volume inspect "$vname" | jq -C . 2>/dev/null | less -R ;;
+    esac
+  done
+}
+
+main_menu() {
+  local items choice
+  items=$(printf '%s\n' \
+    "ps	🐳 Containers	Logs, exec shell, restart, remove, inspect, AI triage" \
+    "compose	🐙 Compose Stacks	Manage Docker Compose projects & logs" \
+    "images	📀 Images	Inspect size/age, remove, system prune" \
+    "volumes	💾 Volumes	Inspect and remove Docker volumes")
+  while true; do
+    choice=$(printf '%s\n' "$items" | fz -d $'\t' --with-nth 2,3 --prompt ' 🐳 Docker ❯ ' --header 'Enter open · Esc quit' | cut -f1) || exit 0
+    [[ -n "$choice" ]] || exit 0
+    case "$choice" in
+      ps) pick_ps ;; compose) pick_compose ;; images) pick_images ;; volumes) pick_volumes ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  menu)      main_menu ;;
+  ps|c)      pick_ps ;;
+  compose)   pick_compose ;;
+  images|i)  pick_images ;;
+  volumes|v) pick_volumes ;;
+  -l)        ps_rows | cut -f4 ;;
+  --_ps)     ps_rows ;;
+  *)         echo "docker-fzf: unknown command '$1' (see: docker-fzf -h)" >&2; exit 1 ;;
+esac

@@ -170,6 +170,13 @@ export VISUAL=nvim
 alias lg='lazygit'
 alias gf='git-fzf'          # git actions menu (also prefix G)
 alias cff='cloudflare-fzf'  # Cloudflare fzf picker (also prefix F; leaves `cf` for official Cloudflare CLI)
+alias ghf='gh-fzf'          # GitHub PRs / Actions / Issues / Repos (prefix H)
+alias dkf='docker-fzf'      # Docker containers / Compose / Images / Volumes (prefix D)
+alias gwf='wt-fzf'          # Git worktrees + parallel AI dev (prefix W)
+alias pf='ports-fzf'        # Listening TCP ports & process killer (prefix O)
+alias olf='ollama-fzf'      # Local Ollama models picker
+alias brf='brew-fzf'        # macOS Homebrew outdated / services / packages (prefix B)
+alias aia='ai-agents'       # Unified AI agents overview (prefix U)
 # LazyVim runs on Neovim: 'lazyvim' and 'vim' both open it ('\vim' = plain Vim)
 alias lazyvim='nvim'
 alias vim='nvim'
@@ -245,7 +252,11 @@ gemini() {
 
 # myhelp <Tab> completes topic names
 complete -W "start ec2 aws cloudflare ssh keys bconn alerts theme tmux nvim fzf git claude gemini fail files --login --status --list" myhelp
-complete -W "zones dns workers pages r2 kv d1 tunnels whoami menu -l" cloudflare-fzf cff
+complete -W "zones dns workers pages r2 kv d1 tunnels dev deploy whoami menu -l" cloudflare-fzf cff
+complete -W "prs actions issues repos menu -l" gh-fzf ghf
+complete -W "containers compose images volumes menu -l" docker-fzf dkf
+complete -W "outdated services installed menu -l" brew-fzf brf
+complete -W "daemon doctor clip what-changed brief version" tm-core
 # aws-* subcommand completion
 complete -W "instances volumes eips amis cost type" aws-ec2
 complete -W "vpcs subnets sg ip vpn tgw nat endpoints flowlogs peering" aws-vpc

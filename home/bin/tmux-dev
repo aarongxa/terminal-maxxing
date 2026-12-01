@@ -37,8 +37,10 @@ resolve_ai() {
     agy|antigravity) command -v agy >/dev/null 2>&1 && echo agy || echo gemini ;;
     gemini)          echo gemini ;;
     claude)          echo claude ;;
+    codex)           echo codex ;;
     *)               if command -v agy >/dev/null 2>&1; then echo agy
                      elif command -v claude >/dev/null 2>&1; then echo claude
+                     elif command -v codex >/dev/null 2>&1; then echo codex
                      else echo gemini; fi ;;
   esac
 }
@@ -98,6 +100,9 @@ open_dir() {
     gmodel=$(gemini_model)
     tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
          "gemini -m '$gmodel'; exec '$sh_bin'"
+  elif [[ "$chosen_ai" == codex ]]; then
+    tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
+         "codex; exec '$sh_bin'"
   else
     marker=$(mktemp)            # claude waits for an nvim lock file newer than this
     tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
@@ -150,6 +155,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     -g|--agy|--gemini) ai=$(command -v agy >/dev/null 2>&1 && echo agy || echo gemini); shift ;;
     --claude)          ai=claude; shift ;;
+    --codex)           ai=codex; shift ;;
     -a|--ai)           ai="${2:?ai required}"; shift 2 ;;
     -p|--pick)   pick_mode=1; shift ;;
     --wait-ide)  wait_ide "$2"; exit 0 ;;

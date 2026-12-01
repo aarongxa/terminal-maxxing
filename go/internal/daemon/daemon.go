@@ -116,6 +116,8 @@ type runner struct {
 	lastAlerts time.Time
 	lastK8s    time.Time
 	lastWatch  time.Time
+	lastCF     time.Time
+	cfAcctID   string
 
 	published map[string]string
 }
@@ -189,6 +191,16 @@ func (r *runner) tick(ctx context.Context, force bool) {
 		r.lastWatch = now
 		seg := r.refreshWatches(ctx)
 		r.queueUpdate(updates, "@tm_watch_seg", seg)
+	}
+
+	// 5. Cloudflare status pill (every 120s, native Go HTTP)
+	cfInt := envDuration("CF_INTERVAL", 120*time.Second)
+	if tmux.GetOption("@tm_cf") == "off" {
+		r.queueUpdate(updates, "@tm_cf_seg", "")
+	} else if force || themeReload || now.Sub(r.lastCF) >= cfInt {
+		r.lastCF = now
+		seg := r.refreshCloudflare(ctx)
+		r.queueUpdate(updates, "@tm_cf_seg", seg)
 	}
 
 	if len(updates) > 0 && tmux.HasServer() {
@@ -467,6 +479,160 @@ func (r *runner) refreshWatches(ctx context.Context) string {
 		return ""
 	}
 	return strings.TrimSpace(string(b))
+}
+
+// ---- Cloudflare status pill (native Go HTTP) --------------------------------
+
+// FormatCloudflarePill renders the @tm_cf_seg status pill from tunnel/pages/zone counts.
+func FormatCloudflarePill(tunnelsHealthy, tunnelsTotal, pagesFailed, zonesTotal int, pal palette.Palette) string {
+	if pagesFailed > 0 {
+		return fmt.Sprintf("#[fg=%s]☁ %d fail", pal.Red, pagesFailed)
+	}
+	if tunnelsTotal > 0 {
+		col := pal.Green
+		if tunnelsHealthy == 0 {
+			col = pal.Red
+		} else if tunnelsHealthy < tunnelsTotal {
+			col = pal.Yellow
+		}
+		return fmt.Sprintf("#[fg=%s]☁ %d/%d", col, tunnelsHealthy, tunnelsTotal)
+	}
+	if zonesTotal > 0 {
+		return fmt.Sprintf("#[fg=%s]☁ %dz", pal.Cyan, zonesTotal)
+	}
+	return ""
+}
+
+func (r *runner) readCloudflareCreds() (tok, acct string) {
+	credFile := os.Getenv("CLOUDFLARE_CREDENTIALS")
+	if credFile == "" {
+		credFile = filepath.Join(r.home, ".config", "cloudflare-fzf", "credentials")
+	}
+	tok = os.Getenv("CLOUDFLARE_API_TOKEN")
+	if tok == "" {
+		tok = os.Getenv("CF_API_TOKEN")
+	}
+	acct = os.Getenv("CLOUDFLARE_ACCOUNT_ID")
+	if acct == "" {
+		acct = os.Getenv("CF_ACCOUNT_ID")
+	}
+	if raw, err := os.ReadFile(credFile); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			switch strings.TrimSpace(k) {
+			case "CLOUDFLARE_API_TOKEN", "CF_API_TOKEN":
+				if tok == "" {
+					tok = v
+				}
+			case "CLOUDFLARE_ACCOUNT_ID", "CF_ACCOUNT_ID":
+				if acct == "" {
+					acct = v
+				}
+			}
+		}
+	}
+	return tok, acct
+}
+
+func (r *runner) cfGet(ctx context.Context, tok, path string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.cloudflare.com/client/v4"+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+}
+
+func (r *runner) refreshCloudflare(ctx context.Context) string {
+	tok, acct := r.readCloudflareCreds()
+	if tok == "" || strings.Contains(tok, ":") {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	if acct == "" {
+		acct = r.cfAcctID
+	}
+	if acct == "" {
+		if body, err := r.cfGet(cctx, tok, "/accounts?per_page=1"); err == nil {
+			var aResp struct {
+				Result []struct {
+					ID string `json:"id"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(body, &aResp) == nil && len(aResp.Result) > 0 {
+				acct = aResp.Result[0].ID
+				r.cfAcctID = acct
+			}
+		}
+	}
+
+	healthy, total, failedPages, zones := 0, 0, 0, 0
+	if acct != "" {
+		if body, err := r.cfGet(cctx, tok, "/accounts/"+acct+"/cfd_tunnel?is_deleted=false&per_page=100"); err == nil {
+			var tResp struct {
+				Result []struct {
+					Status string `json:"status"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(body, &tResp) == nil {
+				total = len(tResp.Result)
+				for _, t := range tResp.Result {
+					if t.Status == "healthy" {
+						healthy++
+					}
+				}
+			}
+		}
+		if body, err := r.cfGet(cctx, tok, "/accounts/"+acct+"/pages/projects"); err == nil {
+			var pResp struct {
+				Result []struct {
+					Latest struct {
+						Stage struct {
+							Status string `json:"status"`
+						} `json:"latest_stage"`
+					} `json:"latest_deployment"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(body, &pResp) == nil {
+				for _, p := range pResp.Result {
+					if p.Latest.Stage.Status == "failure" {
+						failedPages++
+					}
+				}
+			}
+		}
+	}
+	if total == 0 && failedPages == 0 {
+		if body, err := r.cfGet(cctx, tok, "/zones?per_page=50"); err == nil {
+			var zResp struct {
+				Result []struct {
+					ID string `json:"id"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(body, &zResp) == nil {
+				zones = len(zResp.Result)
+			}
+		}
+	}
+	return FormatCloudflarePill(healthy, total, failedPages, zones, r.pal)
 }
 
 func atomicWrite(path string, data []byte) error {

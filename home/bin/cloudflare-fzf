@@ -494,20 +494,62 @@ r2_rows() {
   ' <<<"$json"
 }
 
+r2_objects_rows() {
+  local acct=$1 bname=$2 json
+  json=$(cached "r2obj-$acct-$bname" 60 cfget "/accounts/$acct/r2/buckets/$bname/objects?per_page=200") || return 1
+  jq -r --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+    (.result // [])[] |
+    "\(.key)\t\(.size // 0)\t\(.last_modified // "-")\t\(.etag // "")\t\($c_cyn)\(.key + (" " * ([0, (44 - (.key|length))] | max)))\($c_off) \($c_dim)\(((.size // 0) / 1024 | floor))KB  \((.last_modified // "-") | .[0:19] | gsub("T";" "))\($c_off)"
+  ' <<<"$json"
+}
+
+pick_r2_objects() {
+  local acct=$1 bname=$2
+  while true; do
+    local out key row okey osize omod oetag
+    out=$(r2_objects_rows "$acct" "$bname" | fz -d $'\t' --with-nth 5 \
+      --prompt " 🪣 $bname ❯ " \
+      --header "Enter inspect · C-d download to ~/Downloads · C-y copy key · C-u refresh · Esc back" \
+      --expect 'ctrl-d,ctrl-y' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/r2obj-$acct-$bname')+reload('$self' --_r2_objects '$acct' '$bname')") || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r okey osize omod oetag _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$okey" ;;
+      ctrl-d)
+        local dest="$HOME/Downloads/$(basename "$okey")"
+        mkdir -p "$HOME/Downloads"
+        if command -v wrangler >/dev/null 2>&1; then
+          wrangler r2 object get "$bname/$okey" --remote --file "$dest" && echo "${C_GRN}✔ Downloaded to $dest${C_OFF}"
+        else
+          echo "wrangler not installed — copy key or install wrangler to download"
+        fi
+        pause ;;
+      *)
+        printf '%s🪣 %s / %s%s\n\nSize:          %s bytes\nLast Modified: %s\nETag:          %s\n' \
+          "$C_BOLD" "$bname" "$okey" "$C_OFF" "$osize" "$omod" "$oetag" | less -R ;;
+    esac
+  done
+}
+
 pick_r2() {
   local acct; acct=$(ensure_account) || return 1
-  local out key row bname
-  out=$(r2_rows "$acct" | fz -d $'\t' --with-nth 2 \
-    --prompt ' 🪣 R2 buckets ❯ ' \
-    --header "C-y copy bucket name · C-o open dashboard · Esc back" \
-    --expect 'ctrl-y,ctrl-o') || return 0
-  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
-  [[ -n "$row" ]] || return 0
-  IFS=$'\t' read -r bname _ <<<"$row"
-  case "$key" in
-    ctrl-o) open_url "https://dash.cloudflare.com/$acct/r2/default/buckets/$bname" ;;
-    *)      copy_val "$bname" ;;
-  esac
+  while true; do
+    local out key row bname
+    out=$(r2_rows "$acct" | fz -d $'\t' --with-nth 2 \
+      --prompt ' 🪣 R2 buckets ❯ ' \
+      --header "Enter browse objects · C-y copy bucket name · C-o open dashboard · Esc back" \
+      --expect 'ctrl-y,ctrl-o') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r bname _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$bname" ;;
+      ctrl-o) open_url "https://dash.cloudflare.com/$acct/r2/default/buckets/$bname" ;;
+      *)      pick_r2_objects "$acct" "$bname" ;;
+    esac
+  done
 }
 
 kv_rows() {
@@ -555,20 +597,64 @@ d1_rows() {
   ' <<<"$json"
 }
 
+prev_d1() {
+  local acct=$1 dbid=$2 dbname=$3
+  printf '%s🗄 %s%s  %s(%s)%s\n\n' "$C_BOLD" "$dbname" "$C_OFF" "$C_DIM" "$dbid" "$C_OFF"
+  echo "Tables:"
+  local res
+  if res=$(cached "d1tbl-$dbid" 60 cfapi POST "/accounts/$acct/d1/database/$dbid/query" '{"sql":"SELECT name FROM sqlite_master WHERE type='\''table'\'' ORDER BY name;"}' 2>/dev/null); then
+    jq -r '.result[0].results[]?.name // empty | "  • " + .' <<<"$res"
+  else
+    echo "  (unable to list tables — check D1 read permission)"
+  fi
+}
+
+query_d1() {
+  local acct=$1 dbid=$2 dbname=$3 sql payload res
+  clear
+  prev_d1 "$acct" "$dbid" "$dbname"
+  echo
+  while true; do
+    IFS= read -e -r -p "${C_CYN}d1($dbname)>${C_OFF} " sql </dev/tty || break
+    [[ -n "$sql" ]] || break
+    [[ "$sql" == "quit" || "$sql" == "exit" || "$sql" == "\\q" ]] && break
+    payload=$(jq -cn --arg s "$sql" '{sql:$s}')
+    if res=$(cfapi POST "/accounts/$acct/d1/database/$dbid/query" "$payload"); then
+      jq -r '
+        .result[0] |
+        if (.results | length) == 0 then
+          "OK (0 rows · changes: \(.meta.changes // 0) · duration: \(.meta.duration // 0)ms)"
+        else
+          (.results[0] | keys_unsorted) as $cols |
+          ($cols | join("\t")),
+          (.results[] | [ .[$cols[]] | tostring ] | join("\t"))
+        end
+      ' <<<"$res" | column -t -s $'\t' | less -R -F -X
+    fi
+    echo
+  done
+}
+
 pick_d1() {
   local acct; acct=$(ensure_account) || return 1
-  local out key row dbid dbname
-  out=$(d1_rows "$acct" | fz -d $'\t' --with-nth 3 \
-    --prompt ' 🗄 D1 databases ❯ ' \
-    --header "C-y copy UUID · C-o dashboard · Esc back" \
-    --expect 'ctrl-y,ctrl-o') || return 0
-  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
-  [[ -n "$row" ]] || return 0
-  IFS=$'\t' read -r dbid dbname _ <<<"$row"
-  case "$key" in
-    ctrl-o) open_url "https://dash.cloudflare.com/$acct/workers/d1/databases/$dbid" ;;
-    *)      copy_val "$dbid" ;;
-  esac
+  while true; do
+    local out key row dbid dbname
+    out=$(d1_rows "$acct" | fz -d $'\t' --with-nth 3 \
+      --prompt ' 🗄 D1 databases ❯ ' \
+      --header "Enter SQL query runner · C-y copy UUID · C-o dashboard · C-u refresh · Esc back" \
+      --expect 'ctrl-y,ctrl-o' \
+      --bind "ctrl-u:execute-silent(rm -f '$PVCACHE/d1-$acct')+reload('$self' --_d1 '$acct')" \
+      --preview "'$self' --_prev_d1 '$acct' {1} {2}" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r dbid dbname _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_val "$dbid" ;;
+      ctrl-o) open_url "https://dash.cloudflare.com/$acct/workers/d1/databases/$dbid" ;;
+      *)      query_d1 "$acct" "$dbid" "$dbname" ;;
+    esac
+  done
 }
 
 tunnels_rows() {
@@ -622,6 +708,47 @@ pick_tunnels() {
   done
 }
 
+run_worker_dev() {
+  local dir="${1:-$PWD}" cmd=""
+  if [[ -f "$dir/wrangler.jsonc" || -f "$dir/wrangler.json" || -f "$dir/wrangler.toml" ]]; then
+    if command -v cf >/dev/null 2>&1; then cmd="cf dev"
+    elif command -v wrangler >/dev/null 2>&1; then cmd="wrangler dev"
+    fi
+  elif command -v cf >/dev/null 2>&1; then
+    cmd="cf dev"
+  fi
+  if [[ -z "$cmd" ]]; then
+    echo "${C_ORG}No Workers config or cf/wrangler CLI found in $dir${C_OFF}"
+    pause; return 1
+  fi
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux new-window -c "$dir" -n "⚡ cf-dev" "$cmd; echo; read -rsn1 -p 'Exited — press a key'"
+  else
+    (cd "$dir" && eval "$cmd")
+  fi
+}
+
+run_worker_deploy() {
+  local dir="${1:-$PWD}" cmd="" a
+  if [[ -f "$dir/wrangler.jsonc" || -f "$dir/wrangler.json" || -f "$dir/wrangler.toml" ]]; then
+    if command -v cf >/dev/null 2>&1; then cmd="cf deploy"
+    elif command -v wrangler >/dev/null 2>&1; then cmd="wrangler deploy"
+    fi
+  elif command -v cf >/dev/null 2>&1; then
+    cmd="cf deploy"
+  fi
+  if [[ -z "$cmd" ]]; then
+    echo "${C_ORG}No Workers config or cf/wrangler CLI found in $dir${C_OFF}"
+    pause; return 1
+  fi
+  echo "${C_YEL}Directory:${C_OFF} $dir"
+  echo "${C_YEL}Command:${C_OFF}   $cmd"
+  read -rp "Deploy to Cloudflare now? [y/N] " a </dev/tty
+  [[ "${a,,}" == y || "${a,,}" == yes ]] || return 0
+  (cd "$dir" && eval "$cmd")
+  pause
+}
+
 # ---- Top-level menu ---------------------------------------------------------
 main_menu() {
   local items choice
@@ -629,11 +756,13 @@ main_menu() {
     "zones	☁  Zones & DNS records	Browse domains, DNS records, SSL mode, purge cache" \
     "workers	⚡ Workers scripts	List Workers, inspect routes, C-t wrangler tail" \
     "pages	📄 Pages projects	Projects, domains, latest deployment status" \
-    "r2	🪣 R2 buckets	Object storage buckets" \
+    "r2	🪣 R2 buckets & objects	Browse buckets, inspect objects, download via wrangler" \
     "kv	🔑 KV namespaces	Workers KV namespaces & sample keys" \
-    "d1	🗄  D1 databases	Serverless SQLite databases" \
+    "d1	🗄  D1 databases & SQL	Serverless SQLite databases + interactive SQL runner" \
     "tunnels	🚇 Zero Trust tunnels	cloudflared tunnels, active connections & ingress" \
-    "whoami	ℹ  Account & CLI info	Verify API token, accounts, wrangler & cloudflared")
+    "dev	▶  Worker local dev	Start cf dev / wrangler dev for current directory" \
+    "deploy	🚀 Worker deploy	Deploy current Workers repo (asks y/N first)" \
+    "whoami	ℹ  Account & CLI info	Verify API token, accounts, cf, wrangler & cloudflared")
   while true; do
     choice=$(printf '%s\n' "$items" | fz -d $'\t' --with-nth 2,3 \
       --prompt ' ☁ Cloudflare ❯ ' \
@@ -647,6 +776,8 @@ main_menu() {
       kv)      pick_kv ;;
       d1)      pick_d1 ;;
       tunnels) pick_tunnels ;;
+      dev)     run_worker_dev "$PWD" ;;
+      deploy)  run_worker_deploy "$PWD" ;;
       whoami)  cmd_whoami; pause ;;
     esac
   done
@@ -674,6 +805,8 @@ case "${1:-menu}" in
   kv)        pick_kv ;;
   d1)        pick_d1 ;;
   tunnels|t) pick_tunnels ;;
+  dev)       run_worker_dev "${2:-$PWD}" ;;
+  deploy)    run_worker_deploy "${2:-$PWD}" ;;
   -l)
     case "${2:-zones}" in
       zones)   zones_rows | cut -f4 ;;
@@ -694,6 +827,9 @@ case "${1:-menu}" in
   --_pages)       pages_rows "$2" ;;
   --_prev_page)   prev_page "$2" "$3" ;;
   --_prev_kv)     prev_kv "$2" "$3" "$4" ;;
+  --_r2_objects)  r2_objects_rows "$2" "$3" ;;
+  --_d1)          d1_rows "$2" ;;
+  --_prev_d1)     prev_d1 "$2" "$3" "$4" ;;
   --_tunnels)     tunnels_rows "$2" ;;
   --_prev_tunnel) prev_tunnel "$2" "$3" "$4" ;;
   *)              die "unknown command: $1 (see: cloudflare-fzf -h)" ;;

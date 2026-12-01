@@ -131,24 +131,57 @@ gemini_msg() {
     2>/dev/null | grep -v '^Warning:' | head -1 | sed 's/^["`'"'"']//; s/["`'"'"']$//'
 }
 
+codex_msg() {
+  command -v codex >/dev/null || { info "codex not found"; return 1; }
+  local diff prompt
+  diff=$(git diff --cached --stat; echo; git diff --cached | head -c 60000)
+  prompt="Write a git commit subject line for the staged diff below: imperative mood, at most 72 characters, no trailing period, no quotes, no prefix like 'feat:' unless the repo history uses them. Recent subjects for style: $(git log -5 --format='%s' 2>/dev/null | paste -sd'|'). Reply with the subject line only."
+  echo "${C_DIM}asking Codex for a message…${C_OFF}" >&2
+  printf '%s\n\n%s' "$prompt" "$diff" | env -u TMUX -u TMUX_PANE timeout 90 codex exec --skip-git-repo-check - \
+    2>/dev/null | awk 'NF' | tail -1 | sed 's/^["`'"'"']//; s/["`'"'"']$//'
+}
+
+ollama_msg() {
+  command -v ollama-fzf >/dev/null 2>&1 || { info "ollama-fzf not found"; return 1; }
+  local diff
+  diff=$(git diff --cached --stat; echo; git diff --cached | head -c 40000)
+  echo "${C_DIM}asking local Ollama model for a message…${C_OFF}" >&2
+  printf '%s' "$diff" | ollama-fzf _draft "$(git log -5 --format='%s' 2>/dev/null | paste -sd'|')"
+}
+
 #--------------------------------------------------------------------------
 # actions
 #--------------------------------------------------------------------------
-act_add_commit() {   # $1 = push after? $2 = claude|gemini?
+act_add_commit() {   # $1 = push after? $2 = default|gemini|codex|ollama?
   dirty || { info "nothing to commit"; return; }
   local msg draft="" ai="${2:-}"
   g add -A
   if [[ "$ai" == gemini ]]; then
     draft=$(gemini_msg) || true
     [[ -z "$draft" ]] && info "no draft from Antigravity/Gemini; type one"
+  elif [[ "$ai" == codex ]]; then
+    draft=$(codex_msg) || true
+    [[ -z "$draft" ]] && info "no draft from Codex; type one"
+  elif [[ "$ai" == ollama ]]; then
+    draft=$(ollama_msg) || true
+    [[ -z "$draft" ]] && info "no draft from Ollama; type one"
   elif [[ -n "$ai" ]]; then
     local pref="${TM_AI:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}"
-    if [[ "$pref" == agy || "$pref" == antigravity || "$pref" == gemini ]] || { ! command -v claude >/dev/null 2>&1 && { command -v agy >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1; }; }; then
+    if [[ "$pref" == agy || "$pref" == antigravity || "$pref" == gemini ]]; then
+      draft=$(gemini_msg) || true
+      [[ -z "$draft" ]] && info "no draft from Antigravity/Gemini; type one"
+    elif [[ "$pref" == codex ]]; then
+      draft=$(codex_msg) || true
+      [[ -z "$draft" ]] && info "no draft from Codex; type one"
+    elif command -v claude >/dev/null 2>&1; then
+      draft=$(claude_msg) || true
+      [[ -z "$draft" ]] && info "no draft from Claude; type one"
+    elif command -v agy >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1; then
       draft=$(gemini_msg) || true
       [[ -z "$draft" ]] && info "no draft from Antigravity/Gemini; type one"
     else
-      draft=$(claude_msg) || true
-      [[ -z "$draft" ]] && info "no draft from Claude; type one"
+      draft=$(codex_msg) || true
+      [[ -z "$draft" ]] && info "no draft from AI; type one"
     fi
   fi
   msg=$(ask_msg "$draft") || { g reset -q; info "unstaged again"; return; }
@@ -319,8 +352,10 @@ ACTIONS=$'a\tAdd all + commit\tgit add -A · commit -m
 A\tAdd all + commit + push\tgit add -A · commit -m · push (-u first time)
 s\tPick files + commit\tfzf multi-select (diff preview) · add · commit -m · push?
 c\tCommit staged\tcommit -m with only what is staged
-i\tAdd all + commit, Claude drafts the message\tclaude -p (Haiku) writes a subject; you edit it before committing
-I\tAdd all + commit, Gemini drafts the message\tgemini -m gemini-4-neon writes a subject; you edit it before committing
+i\tAdd all + commit, AI drafts the message\tuses @tm_ai (agy/claude/codex/gemini); you edit before committing
+I\tAdd all + commit, Antigravity/Gemini drafts\tagy/gemini writes a subject; you edit it before committing
+o\tAdd all + commit, Codex drafts the message\tcodex exec writes a subject; you edit it before committing
+O\tAdd all + commit, Ollama drafts (local)\tlocal Ollama model drafts a subject offline; you edit before committing
 m\tAmend: add all to last commit\tgit add -A · commit --amend --no-edit
 M\tReword last commit\tcommit --amend --only -m
 u\tUndo last commit\treset --soft HEAD~1 (changes stay staged)
@@ -339,6 +374,7 @@ run_action() {
     a) act_add_commit ;;            A) act_add_commit push ;;
     s) act_pick_commit ;;           c) act_commit_staged ;;
     i) act_add_commit "" claude ;;  I) act_add_commit "" gemini ;;
+    o) act_add_commit "" codex ;;   O) act_add_commit "" ollama ;;
     m) act_amend ;;
     M) act_reword ;;                u) act_undo ;;
     y) act_sync ;;                  b) act_new_branch ;;
@@ -362,7 +398,7 @@ cd "$(git rev-parse --show-toplevel)" || exit 1
 while :; do
   pick=$(awk -F'\t' -v a="$C_PNK" -v d="$C_DIM" -v o="$C_OFF" '{ printf "%s\t%s%s%s  %-44s %s%s%s\n", $1, a, $1, o, $2, d, $3, o }' <<<"$ACTIONS" |
     fz -d $'\t' --with-nth 2 --prompt ' git ❯ ' --header "$(status_line)" \
-       --bind 'a:become(echo a),A:become(echo A),s:become(echo s),c:become(echo c),i:become(echo i),m:become(echo m),M:become(echo M),u:become(echo u),y:become(echo y),b:become(echo b),w:become(echo w),z:become(echo z),Z:become(echo Z),f:become(echo f),d:become(echo d),x:become(echo x),l:become(echo l),/:show-input+change-prompt( search ❯ )' \
+       --bind 'a:become(echo a),A:become(echo A),s:become(echo s),c:become(echo c),i:become(echo i),I:become(echo I),o:become(echo o),O:become(echo O),m:become(echo m),M:become(echo M),u:become(echo u),y:become(echo y),b:become(echo b),w:become(echo w),z:become(echo z),Z:become(echo Z),f:become(echo f),d:become(echo d),x:become(echo x),l:become(echo l),/:show-input+change-prompt( search ❯ )' \
        --no-input --preview 'git -c color.status=always status -sb | head -30; echo; git log --oneline --color=always -8' \
        --preview-window 'right,40%' | cut -f1) || exit 0
   [[ -n "$pick" ]] || exit 0

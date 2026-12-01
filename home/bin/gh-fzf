@@ -1,0 +1,210 @@
+#!/usr/bin/env bash
+# gh-fzf — GitHub PRs, Actions runs, Issues & repos in fzf (uses your `gh` login).
+#
+#   gh-fzf                 interactive menu (PRs, Actions runs, Issues, Repos)
+#   gh-fzf prs             open PRs in current repo (diff preview, checkout, checks, merge)
+#   gh-fzf runs            GitHub Actions workflow runs (watch live, logs, rerun failed)
+#   gh-fzf issues          open issues in current repo
+#   gh-fzf repos           your GitHub repos (clone or open in tmux-dev)
+#   gh-fzf -l [TYPE]       plain list and exit (prs|runs|issues|repos)
+#
+# Keys:  Enter view/open · C-c checkout PR · C-k checks · C-f watch run · C-r rerun failed
+#        C-m merge PR (asks y/N) · C-o open in browser · C-y copy URL · A-c hand to AI
+set -u
+
+self=$(readlink -f "$0")
+BIN=${self%/*}
+command -v gh >/dev/null 2>&1 || { echo "gh-fzf: gh CLI not installed (brew install gh)" >&2; exit 1; }
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_GRN:=$'\e[32m'}" "${C_YEL:=$'\e[33m'}" "${C_CYN:=$'\e[36m'}" "${C_PUR:=$'\e[35m'}" "${C_DIM:=$'\e[2m'}" "${C_OFF:=$'\e[0m'}"
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { read -rsn1 -p $'\nPress any key to continue…' _; echo; }
+copy_v(){ if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied: ${1:0:80}"; elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; else echo "$1"; fi; }
+open_u(){ if [[ $(uname -s) == Darwin ]]; then open "$1" >/dev/null 2>&1 & elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1 & else copy_v "$1"; fi; }
+
+in_repo() { git rev-parse --is-inside-work-tree >/dev/null 2>&1; }
+
+prs_rows() {
+  gh pr list --limit 50 --json number,title,author,headRefName,isDraft,url,updatedAt 2>/dev/null |
+    jq -r --arg c_grn "$C_GRN" --arg c_dim "$C_DIM" --arg c_cyn "$C_CYN" --arg c_pur "$C_PUR" --arg c_off "$C_OFF" '
+      .[] |
+      (if .isDraft then $c_dim + "◌" + $c_off else $c_grn + "●" + $c_off end) as $st |
+      "\(.number)\t\(.url)\t\(.headRefName)\t\($st) \($c_cyn)#\(.number)\($c_off)  \(.title | .[0:58])  \($c_pur)\(.headRefName)\($c_off) \($c_dim)@\(.author.login // "?")\($c_off)"
+    '
+}
+
+pick_prs() {
+  in_repo || { echo "gh-fzf prs: run inside a git repository" >&2; pause; return 1; }
+  while true; do
+    local out key row num url branch
+    out=$(prs_rows | fz -d $'\t' --with-nth 4 \
+      --prompt ' 🔀 PRs ❯ ' \
+      --header "Enter view · C-c checkout · C-k checks · C-m merge · C-o browser · C-y copy URL · A-c AI review · C-u refresh · Esc back" \
+      --expect 'ctrl-c,ctrl-k,ctrl-m,ctrl-o,ctrl-y,alt-c' \
+      --bind "ctrl-u:reload('$self' --_prs)" \
+      --preview "gh pr view {1} --comments 2>/dev/null | head -40; echo '--- diff ---'; gh pr diff {1} --color=always 2>/dev/null | head -120" \
+      --preview-window 'right,52%,border-left') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r num url branch _ <<<"$row"
+    case "$key" in
+      ctrl-c) gh pr checkout "$num"; pause ;;
+      ctrl-k) gh pr checks "$num"; pause ;;
+      ctrl-m) read -rp "Merge PR #$num ($branch)? [y/N] " yn; [[ $yn =~ ^[Yy]$ ]] && gh pr merge "$num" --squash && echo "${C_GRN}✔ Merged #$num${C_OFF}"; pause ;;
+      ctrl-o) open_u "$url" ;;
+      ctrl-y) copy_v "$url" ;;
+      alt-c)  { gh pr view "$num" --comments; echo; gh pr diff "$num"; } | "$BIN/claude-ask" -n "pr-$num" "Review GitHub PR #$num ($url). Flag bugs, security issues, and suggested improvements." ;;
+      *)      gh pr view "$num" --comments | less -R ;;
+    esac
+  done
+}
+
+runs_rows() {
+  gh run list --limit 40 --json databaseId,displayTitle,workflowName,headBranch,status,conclusion,url,createdAt 2>/dev/null |
+    jq -r --arg c_grn "$C_GRN" --arg c_red "$C_RED" --arg c_yel "$C_YEL" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+      .[] |
+      (if .status != "completed" then $c_yel + "◐" + $c_off
+       elif .conclusion == "success" then $c_grn + "✔" + $c_off
+       elif .conclusion == "failure" then $c_red + "✖" + $c_off
+       else $c_dim + "○" + $c_off end) as $ic |
+      "\(.databaseId)\t\(.url)\t\(.workflowName)\t\($ic) \($c_cyn)\(.workflowName | .[0:24])\($c_off)  \(.displayTitle | .[0:42])  \($c_dim)\(.headBranch) · \((.createdAt // "")[0:16] | gsub("T";" "))\($c_off)"
+    '
+}
+
+pick_runs() {
+  in_repo || { echo "gh-fzf runs: run inside a git repository" >&2; pause; return 1; }
+  while true; do
+    local out key row rid url wf
+    out=$(runs_rows | fz -d $'\t' --with-nth 4 \
+      --prompt ' ⚙ Actions ❯ ' \
+      --header "Enter failed log · C-f watch live · C-r rerun failed · C-o browser · C-y copy URL · A-c AI triage · C-u refresh · Esc back" \
+      --expect 'ctrl-f,ctrl-r,ctrl-o,ctrl-y,alt-c' \
+      --bind "ctrl-u:reload('$self' --_runs)" \
+      --preview "gh run view {1} 2>/dev/null" \
+      --preview-window 'right,50%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r rid url wf _ <<<"$row"
+    case "$key" in
+      ctrl-f)
+        if [[ -n "${TMUX:-}" ]]; then tmux new-window -n "⚙ gh:$rid" "gh run watch '$rid'; echo; read -rsn1 -p 'Done — press a key'"
+        else gh run watch "$rid"; fi ;;
+      ctrl-r) read -rp "Rerun failed jobs for run $rid? [y/N] " yn; [[ $yn =~ ^[Yy]$ ]] && gh run rerun "$rid" --failed; pause ;;
+      ctrl-o) open_u "$url" ;;
+      ctrl-y) copy_v "$url" ;;
+      alt-c)  { gh run view "$rid"; echo; gh run view "$rid" --log-failed 2>/dev/null | tail -c 40000; } | "$BIN/claude-ask" -n "gh-$rid" "Diagnose why GitHub Actions run $rid ($wf) failed and propose a fix." ;;
+      *)      { gh run view "$rid" --log-failed 2>/dev/null || gh run view "$rid" --log 2>/dev/null; } | less -R ;;
+    esac
+  done
+}
+
+issues_rows() {
+  gh issue list --limit 50 --json number,title,author,labels,url 2>/dev/null |
+    jq -r --arg c_grn "$C_GRN" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+      .[] |
+      "\(.number)\t\(.url)\t\($c_grn)●\($c_off) \($c_cyn)#\(.number)\($c_off)  \(.title | .[0:64])  \($c_dim)\(([.labels[].name] | join(","))) @\(.author.login // "?")\($c_off)"
+    '
+}
+
+pick_issues() {
+  in_repo || { echo "gh-fzf issues: run inside a git repository" >&2; pause; return 1; }
+  while true; do
+    local out key row num url
+    out=$(issues_rows | fz -d $'\t' --with-nth 3 \
+      --prompt ' 🐛 Issues ❯ ' \
+      --header "Enter view · C-o browser · C-y copy URL · A-c hand to AI · C-u refresh · Esc back" \
+      --expect 'ctrl-o,ctrl-y,alt-c' \
+      --bind "ctrl-u:reload('$self' --_issues)" \
+      --preview "gh issue view {1} --comments 2>/dev/null" \
+      --preview-window 'right,50%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r num url _ <<<"$row"
+    case "$key" in
+      ctrl-o) open_u "$url" ;;
+      ctrl-y) copy_v "$url" ;;
+      alt-c)  gh issue view "$num" --comments | "$BIN/claude-ask" -n "issue-$num" "Analyze GitHub issue #$num ($url) and outline an implementation plan." ;;
+      *)      gh issue view "$num" --comments | less -R ;;
+    esac
+  done
+}
+
+repos_rows() {
+  gh repo list --limit 100 --json nameWithOwner,name,description,isPrivate,url,sshUrl,updatedAt 2>/dev/null |
+    jq -r --arg c_yel "$C_YEL" --arg c_grn "$C_GRN" --arg c_cyn "$C_CYN" --arg c_dim "$C_DIM" --arg c_off "$C_OFF" '
+      .[] |
+      (if .isPrivate then $c_yel + "🔒" + $c_off else $c_grn + "🌐" + $c_off end) as $vis |
+      "\(.nameWithOwner)\t\(.name)\t\(.url)\t\(.sshUrl)\t\($vis) \($c_cyn)\(.nameWithOwner + (" " * ([0, (34 - (.nameWithOwner|length))] | max)))\($c_off) \($c_dim)\((.description // "") | .[0:48])\($c_off)"
+    '
+}
+
+pick_repos() {
+  while true; do
+    local out key row full short url ssh_url local_dir
+    out=$(repos_rows | fz -d $'\t' --with-nth 5 \
+      --prompt ' 📦 Repos ❯ ' \
+      --header "Enter open in tmux-dev (or clone) · C-o browser · C-y copy SSH URL · C-u refresh · Esc back" \
+      --expect 'ctrl-o,ctrl-y' \
+      --bind "ctrl-u:reload('$self' --_repos)" \
+      --preview "gh repo view {1} 2>/dev/null" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r full short url ssh_url _ <<<"$row"
+    case "$key" in
+      ctrl-o) open_u "$url" ;;
+      ctrl-y) copy_v "$ssh_url" ;;
+      *)
+        local_dir="$HOME/$short"
+        if [[ ! -d "$local_dir" ]]; then
+          read -rp "Clone $full into $local_dir? [y/N] " yn
+          [[ $yn =~ ^[Yy]$ ]] || continue
+          gh repo clone "$full" "$local_dir" || { pause; continue; }
+        fi
+        if [[ -n "${TMUX:-}" && -x "$BIN/tmux-dev" ]]; then
+          "$BIN/tmux-dev" "$local_dir"
+          return 0
+        else
+          echo "Local path: $local_dir"; pause
+        fi ;;
+    esac
+  done
+}
+
+main_menu() {
+  local items choice
+  items=$(printf '%s\n' \
+    "prs	🔀 Pull Requests	Diff preview, checkout, checks, squash-merge, AI review" \
+    "runs	⚙  Actions Runs	Workflow status, live watch, failed logs, rerun, AI triage" \
+    "issues	🐛 Issues	Open issues in this repository" \
+    "repos	📦 My Repositories	Jump to local checkout in tmux-dev or clone")
+  while true; do
+    choice=$(printf '%s\n' "$items" | fz -d $'\t' --with-nth 2,3 --prompt ' 🐙 GitHub ❯ ' --header 'Enter open · Esc quit' | cut -f1) || exit 0
+    [[ -n "$choice" ]] || exit 0
+    case "$choice" in
+      prs) pick_prs ;; runs) pick_runs ;; issues) pick_issues ;; repos) pick_repos ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  menu)      main_menu ;;
+  prs|pr)    pick_prs ;;
+  runs|ci)   pick_runs ;;
+  issues|is) pick_issues ;;
+  repos|r)   pick_repos ;;
+  -l)
+    case "${2:-prs}" in
+      prs) prs_rows | cut -f4 ;; runs) runs_rows | cut -f4 ;; issues) issues_rows | cut -f3 ;; repos) repos_rows | cut -f5 ;;
+    esac ;;
+  --_prs)    prs_rows ;;
+  --_runs)   runs_rows ;;
+  --_issues) issues_rows ;;
+  --_repos)  repos_rows ;;
+  *)         echo "gh-fzf: unknown command '$1' (see: gh-fzf -h)" >&2; exit 1 ;;
+esac

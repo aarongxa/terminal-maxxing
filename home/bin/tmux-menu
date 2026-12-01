@@ -34,7 +34,7 @@ run_in_shell() {   # $1 = command, $2 = pane
 # tmux silently skips a menu taller than the window, so a size that doesn't fit drops the blank
 # lines between sections, then the section headings, then falls back to the next smaller size. Item keys are unique across
 # all sections and the same in every size: "Alt+m B" (large/medium) = "Alt+m z B" (small).
-SECTIONS=(aws logs jenkins jira alerts code tmux settings)
+SECTIONS=(aws logs jenkins jira alerts code sys tmux settings)
 
 size() {   # [wanted] → large|medium|small
   local s=${1:-}
@@ -66,6 +66,7 @@ small_menu() {
     "Jira · Confluence…"                i  "$s jira $c $pane'" \
     "Alerts · incidents · shift…"       z  "$s alerts $c $pane'" \
     "Code · AI · git…"                  c  "$s code $c $pane'" \
+    "Docker · Ports · macOS…"           d  "$s sys $c $pane'" \
     "tmux · sessions · recording…"      t  "$s tmux $c $pane'" \
     "Settings · health · help…"         o  "$s settings $c $pane'"
 }
@@ -130,7 +131,7 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     "Watches 󰈈           M-W"    V   "display-popup -E -w 90% -h 70% -T ' 󰈈 watches ' '~/bin/tm-watch list'" \
     "Morning brief       M-B"    B   "display-popup -E -w 94% -h 88% -T ' morning brief ' '~/bin/morning-brief'" \
     "End-of-shift summary ✻"     E   "display-popup -E -w 90 -h 16 -T ' ✻ end of shift ' '~/bin/shift-summary'" ) ;;
-    code) TITLE="Code · AI · git"; PICKS="o c 1 W l g"; ITEMS=( \
+    code) TITLE="Code · AI · git"; PICKS='o c 1 + * 6 g'; ITEMS=( \
     "Dev window picker   M-o"    o   "display-popup -E -w 80% -h 60% -T ' ✻ dev: nvim │ ai ' '~/bin/tmux-dev -p'" \
     "Dev window here    pfx V"    v   "run-shell -b \"cd '#{pane_current_path}' && ~/bin/tmux-dev\"" \
     "Dev window (Antigravity) "  0   "display-popup -E -w 80% -h 60% -T ' ✦ dev: nvim │ agy ' '~/bin/tmux-dev -g -p'" \
@@ -139,13 +140,24 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     "Antigravity sessions M-G"   3   "display-popup -E -w 94% -h 88% -T ' ✦ Antigravity / Gemini sessions ' \"~/bin/gemini-fzf '$c' '$pane'\"" \
     "Claude popup        M-c"    c   "display-popup -E -w 85% -h 85% -T ' ✻ Claude · #{b:pane_current_path} ' \"~/bin/tmux-claude-popup '#{pane_current_path}'\"" \
     "Claude split right pfx C"    C   "split-window -h -l 42% -c '#{pane_current_path}' claude" \
+    "Codex popup         M-x"    '+' "display-popup -E -w 85% -h 85% -T ' ◈ Codex · #{b:pane_current_path} ' \"~/bin/tmux-codex-popup '#{pane_current_path}'\"" \
+    "Ollama models (local)"      '@' "display-popup -E -w 90% -h 78% -T ' 🦙 Ollama models ' '~/bin/ollama-fzf'" \
+    "AI agents overview pfx U"   '*' "display-popup -E -w 92% -h 80% -T ' ✦ AI agents ' '~/bin/ai-agents'" \
     "Jump to waiting AI  M-w"    W   "run-shell -b '~/bin/claude-waiting next $c'" \
     "Claude sessions     M-C"    l   "display-popup -E -w 94% -h 88% -T ' ✻ Claude sessions ' \"~/bin/claude-fzf '$c' '$pane'\"" \
     "Claude agents sidebar pfx A" N  "run-shell '~/bin/claude-agents toggle $pane'" \
     "Claude agents grid"         Q   "run-shell '~/bin/claude-agents grid $pane'" \
     "Claude usage"               u   "display-popup -E -w 80 -h 12 -T ' ✻ Claude usage ' '~/bin/claude-usage refresh; ~/bin/claude-usage show; read -rsn1'" \
+    "GitHub (gh-fzf)    pfx H"   6   "display-popup -E -w 94% -h 88% -d '#{pane_current_path}' -T ' 🐙 GitHub ' '~/bin/gh-fzf'" \
+    "Git worktrees      pfx W"   '=' "display-popup -E -w 90% -h 78% -d '#{pane_current_path}' -T ' 🌿 Git worktrees ' '~/bin/wt-fzf'" \
     "lazygit            pfx g"    g   "display-popup -E -w 92% -h 90% -d '#{pane_current_path}' -T ' lazygit ' lazygit" \
     "Git actions        pfx G"    G   "display-popup -E -w 90% -h 80% -d '#{pane_current_path}' -T ' git actions ' '~/bin/git-fzf'" ) ;;
+    sys) TITLE="Docker · Ports · macOS"; PICKS='# : $ %'; ITEMS=( \
+    "Docker (docker-fzf) pfx D"  '#' "display-popup -E -w 94% -h 88% -T ' 🐳 Docker ' '~/bin/docker-fzf'" \
+    "Listening ports    pfx O"   ':' "display-popup -E -w 90% -h 75% -T ' 🔌 Listening ports ' '~/bin/ports-fzf'" \
+    "Homebrew (brew-fzf) pfx B"  '$' "display-popup -E -w 92% -h 82% -T ' 🍺 Homebrew ' '~/bin/brew-fzf'" \
+    "System monitor (btop) pfx M" '%' "display-popup -E -w 94% -h 88% -T ' 📊 btop ' 'if command -v btop >/dev/null 2>&1; then btop; else top; fi'" \
+    "Apple Silicon (macmon)"     '^' "display-popup -E -w 92% -h 82% -T ' 🍎 macmon ' 'if command -v macmon >/dev/null 2>&1; then macmon; else top; fi'" ) ;;
     tmux) TITLE="tmux · sessions · recording"; PICKS="S Y P L"; ITEMS=( \
     "Sessions…"                  S   "run-shell '$self sessions $c'" \
     "Session / window tree"      t   "choose-tree -Zs" \
@@ -175,9 +187,9 @@ section_menu() {   # name client pane
 sessions_menu() {
   local c=$1 cur items=() i=0 keys=123456789 name wins att mark
   cur=$(tmux display -p -c "$c" '#{session_name}')
-  # hidden AI popup sessions (claude-*, agy-*, gemini-*) are left out
+  # hidden AI popup sessions (claude-*, agy-*, gemini-*, codex-*) are left out
   while IFS=$'\t' read -r name wins att; do
-    [[ $name == claude-* || $name == agy-* || $name == gemini-* ]] && continue
+    [[ $name == claude-* || $name == agy-* || $name == gemini-* || $name == codex-* ]] && continue
     mark=" "; [[ $name == "$cur" ]] && mark="●"
     [[ $att -gt 0 && $name != "$cur" ]] && mark="○"
     items+=("$mark $name  ($wins win)" "${keys:i:1}" "switch-client -c '$c' -t '=$name'")

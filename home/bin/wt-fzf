@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+# wt-fzf — git worktrees + parallel AI tmux-dev windows in fzf.
+# Run multiple Antigravity (agy) / Claude / Codex agents on separate branches of the
+# same repo in isolated worktrees without colliding on files.
+#
+#   wt-fzf              pick a worktree (Enter opens tmux-dev · C-n new worktree · C-x remove)
+#   wt-fzf -l           list worktrees and exit
+#
+# Keys:  Enter open tmux-dev (default @tm_ai) · C-g open with Antigravity (agy)
+#        C-k open with Claude · C-o open plain tmux window · C-n new worktree + tmux-dev
+#        C-x remove worktree (asks y/N) · C-y copy path · Esc quit
+set -u
+
+self=$(readlink -f "$0")
+BIN=${self%/*}
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "wt-fzf: not inside a git repository" >&2; exit 1; }
+repo_name=$(basename "$root")
+parent_dir=$(dirname "$root")
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_GRN:=$'\e[32m'}" "${C_YEL:=$'\e[33m'}" "${C_CYN:=$'\e[36m'}" "${C_PUR:=$'\e[35m'}" "${C_DIM:=$'\e[2m'}" "${C_OFF:=$'\e[0m'}"
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { read -rsn1 -p $'\nPress any key to continue…' _; echo; }
+
+wt_rows() {
+  git worktree list --porcelain 2>/dev/null | awk -v grn="$C_GRN" -v yel="$C_YEL" -v cyn="$C_CYN" -v pur="$C_PUR" -v dim="$C_DIM" -v off="$C_OFF" -v home="$HOME" '
+    /^worktree / { p = substr($0, 10); b = "(detached)"; sha = "" }
+    /^HEAD /     { sha = substr($0, 6, 7) }
+    /^branch /   { b = substr($0, 8); sub(/^refs\/heads\//, "", b) }
+    /^$/ {
+      if (p != "") {
+        disp = p; sub("^" home, "~", disp)
+        printf "%s\t%s\t%s%-26.26s%s %s%s%s  %s%s%s\n", p, b, pur, b, off, dim, sha, off, cyn, disp, off
+        p = ""
+      }
+    }
+    END {
+      if (p != "") {
+        disp = p; sub("^" home, "~", disp)
+        printf "%s\t%s\t%s%-26.26s%s %s%s%s  %s%s%s\n", p, b, pur, b, off, dim, sha, off, cyn, disp, off
+      }
+    }'
+}
+
+create_wt() {
+  local br slug target
+  read -rp "Branch name (existing or new): " br
+  [[ -n "$br" ]] || return 0
+  slug=${br//\//-}
+  target="$parent_dir/${repo_name}-wt-${slug}"
+  if git show-ref --verify --quiet "refs/heads/$br" 2>/dev/null; then
+    git worktree add "$target" "$br" || { pause; return 1; }
+  else
+    git worktree add -b "$br" "$target" || { pause; return 1; }
+  fi
+  echo "${C_GRN}✔ Worktree ready: $target ($br)${C_OFF}"
+  if [[ -n "${TMUX:-}" && -x "$BIN/tmux-dev" ]]; then
+    "$BIN/tmux-dev" "$target"
+  fi
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -l)        wt_rows | cut -f3; exit 0 ;;
+  --_list)   wt_rows; exit 0 ;;
+esac
+
+while true; do
+  out=$(wt_rows | fz -d $'\t' --with-nth 3 \
+    --prompt " 🌳 worktrees ($repo_name) ❯ " \
+    --header "Enter tmux-dev · C-g agy · C-k claude · C-o shell win · C-n new worktree · C-x remove · C-y copy path · Esc quit" \
+    --expect 'ctrl-g,ctrl-k,ctrl-o,ctrl-n,ctrl-x,ctrl-y' \
+    --bind "ctrl-u:reload('$self' --_list)" \
+    --preview 'p={1}; echo "Branch: {2}"; echo "Path:   $p"; echo; git -C "$p" -c color.status=always status -sb 2>/dev/null; echo; git -C "$p" -c color.ui=always log --oneline -12 2>/dev/null' \
+    --preview-window 'right,50%,border-left') || exit 0
+  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+  if [[ "$key" == ctrl-n ]]; then create_wt; continue; fi
+  [[ -n "$row" ]] || exit 0
+  IFS=$'\t' read -r wtpath wtbranch _ <<<"$row"
+  case "$key" in
+    ctrl-g) [[ -n "${TMUX:-}" ]] && "$BIN/tmux-dev" -g "$wtpath" && exit 0 || echo "$wtpath" ;;
+    ctrl-k) [[ -n "${TMUX:-}" ]] && "$BIN/tmux-dev" --claude "$wtpath" && exit 0 || echo "$wtpath" ;;
+    ctrl-o) [[ -n "${TMUX:-}" ]] && tmux new-window -n "🌳 ${wtbranch:0:20}" -c "$wtpath" && exit 0 || echo "$wtpath" ;;
+    ctrl-x)
+      read -rp "Remove worktree '$wtbranch' at $wtpath? [y/N] " yn
+      [[ $yn =~ ^[Yy]$ ]] && git worktree remove "$wtpath" && echo "${C_GRN}✔ Removed $wtpath${C_OFF}"
+      pause ;;
+    ctrl-y)
+      if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$wtpath"; tmux display-message "copied: $wtpath"
+      elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$wtpath" | pbcopy; else echo "$wtpath"; fi ;;
+    *)
+      if [[ -n "${TMUX:-}" && -x "$BIN/tmux-dev" ]]; then "$BIN/tmux-dev" "$wtpath"; exit 0
+      else echo "$wtpath"; exit 0; fi ;;
+  esac
+done

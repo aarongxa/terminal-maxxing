@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# ai-agents — unified overview of all active AI CLI sessions across tmux + Claude subagents.
+#
+#   ai-agents         interactive fzf switcher (agy, claude, codex, gemini + Claude subagents)
+#   ai-agents -l      print active AI sessions and exit
+#
+# Keys:
+#   Enter    jump to the pane / window (or open popup / tail Claude subagent)
+#   Ctrl-n   open a new AI window using @tm_ai (agy / claude / codex / gemini)
+#   Ctrl-k   kill the selected AI pane or popup session (asks y/N)
+#   Ctrl-u   refresh
+set -u
+
+self=$(readlink -f "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_PNK=$'\e[38;2;255;121;198m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+list_agents() {
+  local found=0
+  if tmux has-session 2>/dev/null; then
+    while IFS=$'\t' read -r sess win idx pid cmd path state kstate title; do
+      case "$cmd" in
+        claude|agy|gemini|codex) ;;
+        *)
+          # Also catch popup sessions even if process is node/python wrapper
+          case "$sess" in
+            claude-*|agy-*|gemini-*|codex-*) ;;
+            *) continue ;;
+          esac ;;
+      esac
+      found=1
+      local kind="$cmd" badge="${C_DIM}◌ idle${C_OFF}" icon="✦" color="$C_CYN"
+      case "$sess" in
+        claude-*) kind="claude(popup)" ;;
+        agy-*)    kind="agy(popup)" ;;
+        gemini-*) kind="gemini(popup)" ;;
+        codex-*)  kind="codex(popup)" ;;
+      esac
+      case "$kind" in
+        claude*) icon="✻"; color="$C_PUR" ;;
+        agy*)    icon="✦"; color="$C_CYN" ;;
+        gemini*) icon="✦"; color="$C_CYN" ;;
+        codex*)  icon="◈"; color="$C_GRN" ;;
+      esac
+      local st="${kstate:-$state}"
+      case "$st" in
+        running|working) badge="${C_ORG}● working${C_OFF}" ;;
+        waiting)         badge="${C_YEL}▲ waiting${C_OFF}" ;;
+        done)            badge="${C_GRN}✔ done${C_OFF}" ;;
+      esac
+      local short_path="${path/#$HOME/\~}"
+      local loc="${sess}:${idx}"
+      printf 'pane\t%s\t%s\t%s %s%-14s%s  %-18s  %s%-22s%s  %s%s%s\n' \
+        "$pid" "$sess" "$icon" "$color" "$kind" "$C_OFF" "$badge" "$C_BOLD" "$loc" "$C_OFF" "$C_DIM" "$short_path" "$C_OFF"
+    done < <(tmux list-panes -a -F $'#{session_name}\t#{window_id}\t#{window_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}\t#{@claude_state}\t#{@keeptabs_state}\t#{pane_title}' 2>/dev/null)
+  fi
+
+  # Active Claude subagents across projects (modified within last 30 min)
+  local cdir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects"
+  if [[ -d "$cdir" ]] && command -v jq >/dev/null 2>&1; then
+    local f meta atype desc finished
+    while IFS= read -r f; do
+      [[ -r "$f" ]] || continue
+      meta="${f%.jsonl}.meta.json"
+      IFS=$'\t' read -r atype desc finished < <(jq -r '[.agentType // "subagent", (.description // "" | gsub("[\t\n]"; " ")), (if .finished then "done" else "run" end)] | @tsv' "$meta" 2>/dev/null)
+      [[ "$finished" == "run" ]] || continue
+      found=1
+      printf 'subagent\t%s\t%s\t%s %s%-14s%s  %s%-18s%s  %s%-22s%s  %s%s%s\n' \
+        "$f" "" "↳" "$C_PNK" "subagent" "$C_OFF" "$C_ORG" "● working" "$C_OFF" "$C_BOLD" "${atype:0:22}" "$C_OFF" "$C_DIM" "${desc:0:60}" "$C_OFF"
+    done < <(find "$cdir" -path '*/subagents/agent-*.jsonl' -mmin -30 2>/dev/null | head -20)
+  fi
+  return 0
+}
+
+preview_item() {
+  local kind=$1 target=$2
+  if [[ "$kind" == pane ]]; then
+    tmux display-message -p -t "$target" "${C_PUR}${C_BOLD}#{session_name}:#{window_index} (#{pane_current_command})${C_OFF}  ${C_DIM}#{pane_current_path}${C_OFF}" 2>/dev/null || true
+    echo
+    tmux capture-pane -p -e -t "$target" -S -40 2>/dev/null | tail -n 35
+  elif [[ "$kind" == subagent ]]; then
+    local meta="${target%.jsonl}.meta.json"
+    printf '%sClaude Subagent%s\n' "$C_PNK$C_BOLD" "$C_OFF"
+    jq -r '"Type: " + (.agentType // "agent") + "\nDesc: " + (.description // "-") + "\nModel: " + (.model // "-")' "$meta" 2>/dev/null || true
+    echo
+    tail -n 30 "$target" 2>/dev/null | jq -r 'select(.type=="assistant") | .message.content[]? | if .type=="tool_use" then "▸ " + .name elif .type=="text" then .text else empty end' 2>/dev/null | tail -n 25
+  fi
+}
+
+jump_to() {
+  local kind=$1 target=$2 sess=$3
+  if [[ "$kind" == subagent ]]; then
+    if [[ -n "${TMUX:-}" ]] && command -v claude-agents >/dev/null 2>&1; then
+      tmux display-popup -E -w 92% -h 88% -T ' ✻ subagent ' "claude-agents tail '$target'"
+    else
+      claude-agents tail "$target"
+    fi
+    return
+  fi
+  # Popup session? Reopen as popup attached to that session
+  case "$sess" in
+    claude-*|agy-*|gemini-*|codex-*)
+      if [[ -n "${TMUX:-}" ]]; then
+        tmux display-popup -E -w 88% -h 86% -T " $sess " "env -u TMUX tmux attach-session -t '=$sess'"
+      else
+        exec tmux attach-session -t "=$sess"
+      fi
+      return ;;
+  esac
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "$sess" 2>/dev/null || true
+    tmux select-window -t "$target" 2>/dev/null || true
+    tmux select-pane -t "$target" 2>/dev/null || true
+  else
+    tmux select-window -t "$target" 2>/dev/null || true
+    exec tmux attach-session -t "=$sess"
+  fi
+}
+
+spawn_new() {
+  local ai dir
+  ai=$(tmux show -gqv @tm_ai 2>/dev/null || echo agy)
+  dir=$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || pwd)
+  case "$ai" in
+    claude) tmux new-window -c "$dir" -n "✻ claude" "claude; exec '${SHELL:-zsh}'" ;;
+    codex)  tmux new-window -c "$dir" -n "◈ codex"  "codex; exec '${SHELL:-zsh}'" ;;
+    gemini) tmux new-window -c "$dir" -n "✦ gemini" "gemini -m '${GEMINI_MODEL:-gemini-4-neon}'; exec '${SHELL:-zsh}'" ;;
+    *)      if command -v agy >/dev/null 2>&1; then
+              tmux new-window -c "$dir" -n "✦ agy" "agy --model '${AGY_MODEL:-gemini-4-neon-high}'; exec '${SHELL:-zsh}'"
+            else
+              tmux new-window -c "$dir" -n "✻ claude" "claude; exec '${SHELL:-zsh}'"
+            fi ;;
+  esac
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -l|--list)
+    out=$(list_agents)
+    if [[ -z "$out" ]]; then echo "No active AI agent panes or subagents."; else cut -f4 <<<"$out"; fi
+    exit 0 ;;
+  _preview) preview_item "${2:?}" "${3:?}"; exit 0 ;;
+esac
+
+while :; do
+  rows=$(list_agents)
+  if [[ -z "$rows" ]]; then
+    echo "${C_DIM}No active AI sessions (agy / claude / codex / gemini) found in tmux.${C_OFF}"
+    read -rp "Start a new AI window now? [y/N] " a </dev/tty
+    if [[ "${a,,}" == y || "${a,,}" == yes ]]; then spawn_new; fi
+    exit 0
+  fi
+  out=$(printf '%s\n' "$rows" |
+    fzf --ansi --reverse --no-sort -d $'\t' --with-nth 4 \
+        --color "$FZF_COLORS" \
+        --prompt ' ai-agents ❯ ' \
+        --header 'Enter jump · Ctrl-n new AI window · Ctrl-k kill pane · Ctrl-u refresh' \
+        --expect=ctrl-n,ctrl-k,ctrl-u \
+        --preview "'$self' _preview {1} {2}" \
+        --preview-window 'right,52%,wrap') || exit 0
+  key=$(head -1 <<<"$out")
+  line=$(sed -n 2p <<<"$out")
+  IFS=$'\t' read -r kind target sess _ <<<"$line"
+  case "$key" in
+    ctrl-u) continue ;;
+    ctrl-n) spawn_new; exit 0 ;;
+    ctrl-k)
+      [[ "$kind" == pane && -n "$target" ]] || continue
+      read -rp "Kill AI pane $target ($sess)? [y/N] " a </dev/tty
+      if [[ "${a,,}" == y || "${a,,}" == yes ]]; then
+        case "$sess" in
+          claude-*|agy-*|gemini-*|codex-*) tmux kill-session -t "=$sess" 2>/dev/null || true ;;
+          *) tmux kill-pane -t "$target" 2>/dev/null || true ;;
+        esac
+      fi
+      continue ;;
+    "")
+      [[ -n "$target" ]] || continue
+      jump_to "$kind" "$target" "$sess"
+      exit 0 ;;
+  esac
+done

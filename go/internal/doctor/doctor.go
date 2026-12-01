@@ -226,7 +226,7 @@ func chkPrograms() []result {
 	}
 
 	var missing []string
-	for _, c := range []string{"bat", "fd", "delta", "starship", "aws", "kubectl", "nvim", "lazygit", "k9s", "agy", "gemini", "claude", "cf", "wrangler", "cloudflared"} {
+	for _, c := range []string{"bat", "fd", "delta", "starship", "aws", "kubectl", "nvim", "lazygit", "k9s", "gh", "docker", "btop", "macmon", "agy", "gemini", "claude", "codex", "ollama", "cf", "wrangler", "cloudflared"} {
 		if _, err := exec.LookPath(c); err != nil {
 			missing = append(missing, c)
 		}
@@ -239,7 +239,7 @@ func chkPrograms() []result {
 
 func chkLogins(home, binDir string) []result {
 	tools := []string{"jira", "confluence", "jenkins", "zabbix", "incident"}
-	res := make([][]result, len(tools)+4)
+	res := make([][]result, len(tools)+6)
 	var wg sync.WaitGroup
 
 	for i, t := range tools {
@@ -275,11 +275,13 @@ func chkLogins(home, binDir string) []result {
 		}(i, t)
 	}
 
-	wg.Add(4)
+	wg.Add(6)
 	go func() { defer wg.Done(); res[len(tools)] = chkClaudeLogin(home) }()
 	go func() { defer wg.Done(); res[len(tools)+1] = chkAntigravityLogin(home) }()
 	go func() { defer wg.Done(); res[len(tools)+2] = chkGeminiLogin(home) }()
-	go func() { defer wg.Done(); res[len(tools)+3] = chkCloudflareLogin(home) }()
+	go func() { defer wg.Done(); res[len(tools)+3] = chkCodexLogin() }()
+	go func() { defer wg.Done(); res[len(tools)+4] = chkOllama() }()
+	go func() { defer wg.Done(); res[len(tools)+5] = chkCloudflareLogin(home) }()
 	wg.Wait()
 
 	var flat []result
@@ -388,6 +390,44 @@ func chkGeminiLogin(home string) []result {
 		return []result{{lvlOK, "gemini", fmt.Sprintf("%s · model=%s (OAuth)", ver, model), ""}}
 	}
 	return []result{{lvlInfo, "gemini", fmt.Sprintf("%s · model=%s (no credentials yet)", ver, model), "set GEMINI_API_KEY or run gemini"}}
+}
+
+func chkCodexLogin() []result {
+	if _, err := exec.LookPath("codex"); err != nil {
+		return []result{{lvlInfo, "codex", "not installed", "npm i -g @openai/codex"}}
+	}
+	ver := cmdLine("codex", "--version")
+	if ver == "" {
+		ver = "installed"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "codex", "login", "status").CombinedOutput()
+	if err == nil {
+		line := firstLine(string(out))
+		if line == "" {
+			line = "logged in"
+		}
+		return []result{{lvlOK, "codex", fmt.Sprintf("%s · %s", ver, line), ""}}
+	}
+	return []result{{lvlInfo, "codex", ver + " (not signed in)", "codex login"}}
+}
+
+func chkOllama() []result {
+	if _, err := exec.LookPath("ollama"); err != nil {
+		return []result{{lvlInfo, "ollama", "not installed", "brew install ollama"}}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	raw, err := exec.CommandContext(ctx, "ollama", "list").Output()
+	if err != nil {
+		return []result{{lvlInfo, "ollama", "installed (daemon stopped)", "ollama serve"}}
+	}
+	n := countNonEmptyLines(string(raw)) - 1
+	if n < 0 {
+		n = 0
+	}
+	return []result{{lvlOK, "ollama", fmt.Sprintf("%d local model(s)", n), ""}}
 }
 
 func chkCloudflareLogin(home string) []result {

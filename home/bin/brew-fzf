@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# brew-fzf — interactive macOS Homebrew manager (outdated packages, services, installed formulae/casks).
+#
+#   brew-fzf              top-level menu (outdated, services, installed)
+#   brew-fzf outdated     outdated formulae & casks (Enter upgrade selected · Alt-a upgrade all)
+#   brew-fzf services     brew services (Enter start/stop toggle · Ctrl-r restart)
+#   brew-fzf installed    installed packages (Enter info · Ctrl-x uninstall, asks y/N)
+#   brew-fzf -l           list outdated packages and exit
+set -u
+
+self=$(readlink -f "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+die() { echo "brew-fzf: $*" >&2; exit 1; }
+fz()  { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause(){ read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+
+command -v brew >/dev/null 2>&1 || die "Homebrew (brew) not installed"
+
+outdated_rows() {
+  brew outdated --verbose 2>/dev/null | awk -v cyn="$C_CYN" -v dim="$C_DIM" -v yel="$C_YEL" -v off="$C_OFF" '
+    NF {
+      pkg = $1
+      rest = substr($0, length(pkg) + 2)
+      printf "%s\t%s%-28s%s %s%s%s\n", pkg, cyn, pkg, off, yel, rest, off
+    }'
+}
+
+services_rows() {
+  brew services list 2>/dev/null | awk -v grn="$C_GRN" -v red="$C_RED" -v yel="$C_YEL" -v dim="$C_DIM" -v cyn="$C_CYN" -v off="$C_OFF" '
+    NR == 1 { next }
+    NF {
+      name = $1; st = $2; rest = ""
+      for (i = 3; i <= NF; i++) rest = (rest == "" ? $i : rest " " $i)
+      if (st == "started") badge = grn "● started " off
+      else if (st == "error") badge = red "✖ error   " off
+      else if (st == "none" || st == "stopped") badge = dim "○ stopped " off
+      else badge = yel "◐ " st " " off
+      printf "%s\t%s\t%s %s%-26s%s %s%s%s\n", name, st, badge, cyn, name, off, dim, rest, off
+    }'
+}
+
+installed_rows() {
+  { brew list --formula -1 2>/dev/null | sed 's/^/formula\t/'; brew list --cask -1 2>/dev/null | sed 's/^/cask\t/'; } |
+    awk -F'\t' -v cyn="$C_CYN" -v pur="$C_PUR" -v dim="$C_DIM" -v off="$C_OFF" '
+      {
+        col = ($1 == "cask" ? pur : cyn)
+        printf "%s\t%s\t%s%-8s%s %s%s%s\n", $2, $1, dim, $1, off, col, $2, off
+      }'
+}
+
+pick_outdated() {
+  while true; do
+    local rows out key pkgs
+    rows=$(outdated_rows)
+    if [[ -z "$rows" ]]; then
+      echo "${C_GRN}✔ All Homebrew packages are up to date.${C_OFF}"
+      pause; return 0
+    fi
+    out=$(printf '%s\n' "$rows" | fz -m -d $'\t' --with-nth 2 \
+      --prompt ' 🍺 outdated ❯ ' \
+      --header 'Tab mark · Enter upgrade selected · Alt-a upgrade ALL · Ctrl-u refresh · Esc back' \
+      --expect 'alt-a,ctrl-u' \
+      --preview 'brew info {1} 2>/dev/null | head -40' \
+      --preview-window 'right,52%,wrap') || return 0
+    key=$(sed -n 1p <<<"$out")
+    if [[ "$key" == ctrl-u ]]; then continue; fi
+    if [[ "$key" == alt-a ]]; then
+      clear; brew upgrade; pause; continue
+    fi
+    mapfile -t pkgs < <(sed 1d <<<"$out" | cut -f1)
+    (( ${#pkgs[@]} )) || continue
+    clear
+    brew upgrade "${pkgs[@]}"
+    pause
+  done
+}
+
+pick_services() {
+  while true; do
+    local rows out key row name st
+    rows=$(services_rows)
+    if [[ -z "$rows" ]]; then
+      echo "${C_DIM}No brew services installed.${C_OFF}"
+      pause; return 0
+    fi
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 3 \
+      --prompt ' 🍺 services ❯ ' \
+      --header 'Enter start/stop toggle · Ctrl-r restart · Ctrl-u refresh · Esc back' \
+      --expect 'ctrl-r,ctrl-u' \
+      --preview 'brew services info {1} 2>/dev/null' \
+      --preview-window 'right,48%,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ "$key" == ctrl-u ]] && continue
+    [[ -n "$row" ]] || continue
+    IFS=$'\t' read -r name st _ <<<"$row"
+    clear
+    if [[ "$key" == ctrl-r ]]; then
+      brew services restart "$name"
+    elif [[ "$st" == started ]]; then
+      brew services stop "$name"
+    else
+      brew services start "$name"
+    fi
+    pause
+  done
+}
+
+pick_installed() {
+  while true; do
+    local out key row name kind a
+    out=$(installed_rows | fz -d $'\t' --with-nth 3 \
+      --prompt ' 🍺 installed ❯ ' \
+      --header 'Enter full brew info · Ctrl-x uninstall (asks y/N) · Esc back' \
+      --expect 'ctrl-x' \
+      --preview 'brew info {1} 2>/dev/null | head -50' \
+      --preview-window 'right,52%,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r name kind _ <<<"$row"
+    if [[ "$key" == ctrl-x ]]; then
+      clear
+      read -rp "Uninstall $kind '$name'? [y/N] " a </dev/tty
+      if [[ "${a,,}" == y || "${a,,}" == yes ]]; then
+        brew uninstall "$name"
+        pause
+      fi
+    else
+      brew info "$name" | less -R
+    fi
+  done
+}
+
+main_menu() {
+  local items choice
+  items=$(printf '%s\n' \
+    "outdated	⬆  Outdated packages	Upgrade outdated Homebrew formulae & casks" \
+    "services	⚙  Brew services	Start, stop, and restart background services" \
+    "installed	📦 Installed packages	Search formulae & casks, inspect info, uninstall" \
+    "doctor	🩺 brew doctor	Check Homebrew environment health" \
+    "cleanup	🧹 brew cleanup	Remove stale lock files and old downloads")
+  while true; do
+    choice=$(printf '%s\n' "$items" | fz -d $'\t' --with-nth 2,3 \
+      --prompt ' 🍺 Homebrew ❯ ' \
+      --header 'Enter open · Esc quit' | cut -f1) || exit 0
+    [[ -n "$choice" ]] || exit 0
+    case "$choice" in
+      outdated)  pick_outdated ;;
+      services)  pick_services ;;
+      installed) pick_installed ;;
+      doctor)    clear; brew doctor || true; pause ;;
+      cleanup)   clear; brew cleanup --prune=all; pause ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  -h|--help) sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -l|--list) outdated_rows | cut -f2; exit 0 ;;
+  outdated|o)  pick_outdated ;;
+  services|s)  pick_services ;;
+  installed|i) pick_installed ;;
+  menu)        main_menu ;;
+  *)           die "unknown command: $1 (see: brew-fzf -h)" ;;
+esac

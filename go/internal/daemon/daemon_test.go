@@ -31,3 +31,22 @@ func TestFormatClaudeUsage(t *testing.T) {
 		t.Fatalf("expected stale marker ?, got: %s", staleGot)
 	}
 }
+
+func TestFormatCloudflarePill(t *testing.T) {
+	pal := palette.Default()
+	if got := FormatCloudflarePill(2, 2, 0, 3, pal); !strings.Contains(got, "☁ 2/2") || !strings.Contains(got, pal.Green) {
+		t.Fatalf("healthy tunnels = %q", got)
+	}
+	if got := FormatCloudflarePill(1, 2, 0, 3, pal); !strings.Contains(got, "☁ 1/2") || !strings.Contains(got, pal.Yellow) {
+		t.Fatalf("degraded tunnels = %q", got)
+	}
+	if got := FormatCloudflarePill(2, 2, 1, 3, pal); !strings.Contains(got, "☁ 1 fail") || !strings.Contains(got, pal.Red) {
+		t.Fatalf("failed pages = %q", got)
+	}
+	if got := FormatCloudflarePill(0, 0, 0, 4, pal); !strings.Contains(got, "☁ 4z") || !strings.Contains(got, pal.Cyan) {
+		t.Fatalf("zones only = %q", got)
+	}
+	if got := FormatCloudflarePill(0, 0, 0, 0, pal); got != "" {
+		t.Fatalf("empty = %q", got)
+	}
+}

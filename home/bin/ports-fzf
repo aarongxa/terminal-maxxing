@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# ports-fzf — local listening TCP ports & processes in fzf (macOS lsof / Linux ss).
+#
+#   ports-fzf           pick a listening port (Enter open in browser · C-x kill · A-x kill -9)
+#   ports-fzf -l        plain list and exit
+#
+# Keys:  Enter open http://localhost:PORT · C-x SIGTERM (y/N) · A-x SIGKILL (y/N)
+#        C-y copy http://localhost:PORT · C-u refresh · Esc quit
+set -u
+
+self=$(readlink -f "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_GRN:=$'\e[32m'}" "${C_YEL:=$'\e[33m'}" "${C_CYN:=$'\e[36m'}" "${C_DIM:=$'\e[2m'}" "${C_OFF:=$'\e[0m'}"
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { read -rsn1 -p $'\nPress any key to continue…' _; echo; }
+open_u(){ if [[ $(uname -s) == Darwin ]]; then open "$1" >/dev/null 2>&1 & elif command -v xdg-open >/dev/null 2>&1; then xdg-open "$1" >/dev/null 2>&1 & else echo "$1"; fi; }
+copy_v(){ if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied: $1"; elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; else echo "$1"; fi; }
+
+port_rows() {
+  if command -v lsof >/dev/null 2>&1; then
+    lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null |
+      awk -v grn="$C_GRN" -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '
+        NR > 1 {
+          cmd=$1; pid=$2; user=$3; addr=$9
+          port=addr; sub(/.*:/, "", port)
+          key=pid ":" port
+          if (seen[key]++) next
+          printf "%s\t%s\t%s\t%s:%-6s%s %s%-18.18s%s %spid:%-7s %-10s %s%s\n", port, pid, cmd, grn, port, off, cyn, cmd, off, dim, pid, user, addr, off
+        }' | sort -t$'\t' -k1,1n
+  elif command -v ss >/dev/null 2>&1; then
+    ss -tlnpH 2>/dev/null |
+      awk -v grn="$C_GRN" -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '
+        {
+          addr=$4; port=addr; sub(/.*:/, "", port)
+          pid="?"; cmd="?"
+          if (match($0, /"[^"]+"/)) cmd=substr($0, RSTART+1, RLENGTH-2)
+          if (match($0, /pid=[0-9]+/)) pid=substr($0, RSTART+4, RLENGTH-4)
+          printf "%s\t%s\t%s\t%s:%-6s%s %s%-18.18s%s %spid:%-7s %s%s\n", port, pid, cmd, grn, port, off, cyn, cmd, off, dim, pid, addr, off
+        }' | sort -t$'\t' -k1,1n
+  fi
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -l)        port_rows | cut -f4; exit 0 ;;
+  --_list)   port_rows; exit 0 ;;
+esac
+
+while true; do
+  out=$(port_rows | fz -d $'\t' --with-nth 4 \
+    --prompt ' 🔌 ports ❯ ' \
+    --header "Enter open http://localhost:PORT · C-x kill (SIGTERM) · A-x kill -9 · C-y copy URL · C-u refresh · Esc quit" \
+    --expect 'ctrl-x,alt-x,ctrl-y' \
+    --bind "ctrl-u:reload('$self' --_list)" \
+    --preview 'echo "Port: http://localhost:{1}"; echo "PID:  {2} ({3})"; echo; ps -p {2} -o pid,ppid,user,%cpu,%mem,etime,command 2>/dev/null' \
+    --preview-window 'right,50%,border-left,wrap') || exit 0
+  key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+  [[ -n "$row" ]] || exit 0
+  IFS=$'\t' read -r port pid cmd _ <<<"$row"
+  case "$key" in
+    ctrl-x)
+      read -rp "Send SIGTERM to $cmd (PID $pid on :$port)? [y/N] " yn
+      [[ $yn =~ ^[Yy]$ ]] && kill "$pid" && echo "${C_GRN}✔ Sent SIGTERM to $pid${C_OFF}"
+      pause ;;
+    alt-x)
+      read -rp "Send SIGKILL (-9) to $cmd (PID $pid on :$port)? [y/N] " yn
+      [[ $yn =~ ^[Yy]$ ]] && kill -9 "$pid" && echo "${C_YEL}✔ Sent SIGKILL to $pid${C_OFF}"
+      pause ;;
+    ctrl-y) copy_v "http://localhost:$port" ;;
+    *)      open_u "http://localhost:$port" ;;
+  esac
+done

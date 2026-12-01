@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# ollama-fzf — browse, run, stop, pull, and remove local Ollama models via fzf.
+#
+#   ollama-fzf                 interactive model picker (shows loaded ● vs idle ○)
+#   ollama-fzf -l              list models and exit
+#   ollama-fzf _draft [STYLE]  draft a git commit subject from stdin diff (local model)
+#
+# Keys:
+#   Enter    chat with model (ollama run <model> in a new tmux window, or inline)
+#   Ctrl-s   stop a loaded model from memory (ollama stop)
+#   Ctrl-p   pull a new model from the Ollama library
+#   Ctrl-x   remove a model (ollama rm, asks y/N)
+#   Ctrl-u   refresh list
+#
+# Env: OLLAMA_COMMIT_MODEL (preferred model for _draft; defaults to first installed model)
+set -u
+
+self=$(readlink -f "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+die() { echo "ollama-fzf: $*" >&2; exit 1; }
+command -v ollama >/dev/null 2>&1 || die "ollama not installed (https://ollama.com)"
+
+list_models() {
+  local ps_names
+  ps_names=$(ollama ps 2>/dev/null | awk 'NR>1 {print $1}')
+  ollama list 2>/dev/null | awk -v ps="$ps_names" -v grn="$C_GRN" -v dim="$C_DIM" -v cyn="$C_CYN" -v off="$C_OFF" '
+    BEGIN {
+      n = split(ps, arr, "\n")
+      for (i = 1; i <= n; i++) if (arr[i] != "") loaded[arr[i]] = 1
+    }
+    NR == 1 { next }
+    {
+      name = $1
+      id = $2
+      size = $3 " " $4
+      mod = ""
+      for (i = 5; i <= NF; i++) mod = (mod == "" ? $i : mod " " $i)
+      badge = (name in loaded) ? (grn "●" off) : (dim "○" off)
+      printf "%s\t%s %s%-34s%s %s%9s%s  %s%s%s\n", name, badge, cyn, name, off, dim, size, off, dim, mod, off
+    }
+  '
+}
+
+preview_model() {
+  local name=$1
+  printf '%s%s%s\n\n' "$C_PUR$C_BOLD" "$name" "$C_OFF"
+  local ps_line
+  ps_line=$(ollama ps 2>/dev/null | awk -v m="$name" 'NR==1 || $1==m')
+  if [[ $(wc -l <<<"$ps_line") -gt 1 ]]; then
+    printf '%sLoaded in memory:%s\n%s\n\n' "$C_GRN" "$C_OFF" "$ps_line"
+  else
+    printf '%sNot currently loaded%s\n\n' "$C_DIM" "$C_OFF"
+  fi
+  ollama show "$name" 2>/dev/null | head -60
+}
+
+pick_commit_model() {
+  if [[ -n "${OLLAMA_COMMIT_MODEL:-}" ]]; then
+    echo "$OLLAMA_COMMIT_MODEL"
+    return 0
+  fi
+  # Prefer a loaded model, otherwise a compact fast model, otherwise first installed
+  local m
+  m=$(ollama ps 2>/dev/null | awk 'NR==2 {print $1}')
+  if [[ -n "$m" ]]; then echo "$m"; return 0; fi
+  m=$(ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -iE 'qwen|llama3\.2|gemma|phi|mistral|deepseek' | head -1)
+  if [[ -n "$m" ]]; then echo "$m"; return 0; fi
+  ollama list 2>/dev/null | awk 'NR==2 {print $1}'
+}
+
+draft_commit() {
+  local style=${1:-} diff model prompt
+  diff=$(cat)
+  [[ -n "$diff" ]] || return 1
+  model=$(pick_commit_model)
+  [[ -n "$model" ]] || { echo "ollama-fzf: no local Ollama models installed (run ollama pull ...)" >&2; return 1; }
+  prompt="Write a git commit subject line for the staged diff below: imperative mood, at most 72 characters, no trailing period, no quotes, no markdown fences, no prefix like 'feat:' unless the repo history uses them. Recent subjects for style: ${style}. Reply with the subject line only."
+  printf '%s\n\n%s\n' "$prompt" "$diff" | timeout 60 ollama run "$model" 2>/dev/null |
+    sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' | awk 'NF {print; exit}' |
+    sed 's/^["`'"'"']//; s/["`'"'"']$//'
+}
+
+do_pull() {
+  local m
+  IFS= read -e -r -p "${C_BOLD}Model to pull (e.g. llama3.2, qwen2.5-coder:7b):${C_OFF} " m </dev/tty
+  [[ -n "$m" ]] || return 0
+  ollama pull "$m"
+  read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty
+}
+
+do_rm() {
+  local m=$1 a
+  read -rp "Remove Ollama model '$m'? [y/N] " a </dev/tty
+  [[ "${a,,}" == y || "${a,,}" == yes ]] || return 0
+  ollama rm "$m"
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -l|--list) list_models | cut -f2; exit 0 ;;
+  _list)     list_models; exit 0 ;;
+  _preview)  preview_model "${2:?}"; exit 0 ;;
+  _draft)    draft_commit "${2:-}"; exit $? ;;
+  _pull)     do_pull; exit 0 ;;
+  _rm)       do_rm "${2:?}"; exit 0 ;;
+  _stop)     ollama stop "${2:?}" >/dev/null 2>&1 || true; exit 0 ;;
+esac
+
+while :; do
+  rows=$(list_models)
+  if [[ -z "$rows" ]]; then
+    echo "${C_ORG}No local Ollama models installed.${C_OFF}"
+    do_pull || exit 0
+    rows=$(list_models)
+    [[ -n "$rows" ]] || exit 0
+  fi
+  out=$(printf '%s\n' "$rows" |
+    fzf --ansi --reverse --no-sort -d $'\t' --with-nth 2 \
+        --color "$FZF_COLORS" \
+        --prompt ' ollama ❯ ' \
+        --header '● loaded  ○ idle · Enter chat · Ctrl-s stop · Ctrl-p pull · Ctrl-x remove · Ctrl-u refresh' \
+        --expect=ctrl-s,ctrl-p,ctrl-x,ctrl-u \
+        --preview "'$self' _preview {1}" \
+        --preview-window 'right,52%,wrap') || exit 0
+  key=$(head -1 <<<"$out")
+  model=$(sed -n 2p <<<"$out" | cut -f1)
+  case "$key" in
+    ctrl-u) continue ;;
+    ctrl-p) clear; do_pull; continue ;;
+    ctrl-s) [[ -n "$model" ]] && ollama stop "$model" >/dev/null 2>&1 || true; continue ;;
+    ctrl-x) [[ -n "$model" ]] && { clear; do_rm "$model"; }; continue ;;
+    "")
+      [[ -n "$model" ]] || continue
+      if [[ -n "${TMUX:-}" ]]; then
+        tmux new-window -n "🦙 ${model%%:*}" "ollama run '$model'; exec '${SHELL:-zsh}'"
+        exit 0
+      else
+        exec ollama run "$model"
+      fi ;;
+  esac
+done

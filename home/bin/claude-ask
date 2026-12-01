@@ -19,7 +19,7 @@ set -u
 # Delegate to gemini-ask (agy / gemini) if @tm_ai / TM_AI is agy/gemini, or if claude is missing
 _tm_ai="${TM_AI:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}"
 if [[ "$_tm_ai" == agy || "$_tm_ai" == antigravity || "$_tm_ai" == gemini ]] || \
-   { [[ -z "${CLAUDE_BIN:-}" ]] && ! command -v claude >/dev/null 2>&1 && { command -v agy >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1; }; }; then
+   { [[ -z "${CLAUDE_BIN:-}" && "$_tm_ai" != codex ]] && ! command -v claude >/dev/null 2>&1 && { command -v agy >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1; }; }; then
   exec "$(dirname "$(readlink -f "$0")")/gemini-ask" "$@"
 fi
 
@@ -57,11 +57,24 @@ if [[ -n $ctx ]]; then
   fi
 fi
 
+[[ -d $dir ]] || dir=$HOME
+
+if [[ "$_tm_ai" == codex ]] && command -v codex >/dev/null 2>&1; then
+  codex_bin=${CODEX_BIN:-$(command -v codex)}
+  args=("$codex_bin" "$prompt")
+  if [[ -n "${TMUX:-}" ]]; then
+    win=$(tmux new-window -P -F '#{window_index}' -n "◈ ${name:0:24}" -c "$dir" -- "${args[@]}") &&
+      tmux display-message -d 4000 "◈ Codex is on it — window $win${saved:+ · context: ${saved/#$HOME/\~}}"
+  else
+    cd "$dir" && exec "${args[@]}"
+  fi
+  exit 0
+fi
+
 claude_bin=${CLAUDE_BIN:-$(command -v claude || echo "$HOME/.local/bin/claude")}   # CLAUDE_BIN: tests
 args=("$claude_bin" -n "$name")
 [[ -n $agent ]] && args+=(--agent "$agent")
 args+=("$prompt")
-[[ -d $dir ]] || dir=$HOME
 
 if [[ -n "${TMUX:-}" ]]; then
   win=$(tmux new-window -P -F '#{window_index}' -n "✻ ${name:0:24}" -c "$dir" -- "${args[@]}") &&

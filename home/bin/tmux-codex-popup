@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Persistent Codex CLI popup for tmux (bound to Alt+x / Alt+m).
+# One background tmux session per project directory ("codex-<dir>-<hash>"),
+# so closing the popup leaves Codex running; reopening reattaches.
+dir="${1:-$PWD}"
+root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && dir="$root"
+base=$(basename "$dir" | tr -c 'A-Za-z0-9_-\n' '_')
+if command -v md5sum >/dev/null 2>&1; then
+  hash=$(printf '%s' "$dir" | md5sum | cut -c1-6)
+else
+  hash=$(printf '%s' "$dir" | md5 -q | cut -c1-6)
+fi
+
+codex_bin=${CODEX_BIN:-$(command -v codex 2>/dev/null || echo "$HOME/.local/bin/codex")}
+if [[ ! -x "$codex_bin" ]]; then
+  echo "codex not found in PATH (install OpenAI Codex CLI first)"
+  read -rp "Press Enter to close..." _
+  exit 1
+fi
+
+name="codex-${base}-${hash}"
+if ! tmux has-session -t "=$name" 2>/dev/null; then
+  tmux new-session -d -s "$name" -c "$dir" "$codex_bin"
+  tmux set-option -t "$name" status off
+fi
+exec env -u TMUX tmux attach-session -t "=$name"
