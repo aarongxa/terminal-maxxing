@@ -16,8 +16,8 @@ func TestLoadTheme(t *testing.T) {
 	}
 	themeContent := `
 # Nord theme
-NAME="Nord" MODE="dark"
-RED="#bf616a" GREEN="#a3be8c" YELLOW="#ebcb8b"
+NAME="Nord"; MODE="dark"
+RED="#bf616a"; GREEN="#a3be8c"; YELLOW="#ebcb8b"
 COMMENT="#4c566a"
 `
 	if err := os.WriteFile(filepath.Join(dir, "themes", "nord.sh"), []byte(themeContent), 0o644); err != nil {

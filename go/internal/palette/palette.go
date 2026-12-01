@@ -94,7 +94,7 @@ func Load(dir string) Palette {
 			if !ok {
 				continue
 			}
-			v = strings.Trim(strings.TrimSpace(v), `"'`)
+			v = strings.Trim(strings.TrimSpace(v), `"' ;`)
 			switch k {
 			case "NAME":
 				p.Name = v
@@ -182,7 +182,7 @@ func splitAssignments(line string) []string {
 		if r == '#' && cur.Len() == 0 {
 			break
 		}
-		if r == ' ' || r == '\t' {
+		if r == ' ' || r == '\t' || r == ';' {
 			if cur.Len() > 0 {
 				out = append(out, cur.String())
 				cur.Reset()
