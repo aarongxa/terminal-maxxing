@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+# aws-opensearch — OpenSearch / Elasticsearch domains: version, instances,
+#                  storage, endpoint, encryption, health, pending updates.
+#
+# Usage:
+#   aws-opensearch [filter]   domain picker (preview: cluster config, storage,
+#                             network, security, health metrics, software update)
+#
+# Picker: enter full report · ctrl-y copy the endpoint
+# FREE = free space on the fullest data node (CloudWatch FreeStorageSpace min,
+# last 30 min); orange below 25%, red below 10%. HEALTH = ClusterStatus metric.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+PYPRE='
+import boto3, json, os, sys, datetime as dt
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+# All domains (describe in batches of 5) + health metrics in one get-metric-data
+fetch() {
+    pyaws '
+os_, cw = C("opensearch"), C("cloudwatch")
+names = [d["DomainName"] for d in os_.list_domain_names()["DomainNames"]]
+doms = []
+for i in range(0, len(names), 5): doms += os_.describe_domains(DomainNames=names[i:i+5])["DomainStatusList"]
+acct = C("sts").get_caller_identity()["Account"] if doms else ""
+mets = [("free", "FreeStorageSpace", "Minimum"), ("red", "ClusterStatus.red", "Maximum"), ("yellow", "ClusterStatus.yellow", "Maximum"),
+        ("jvm", "JVMMemoryPressure", "Maximum"), ("cpu", "CPUUtilization", "Maximum"), ("nodes", "Nodes", "Minimum")]
+q = []
+for i, d in enumerate(doms):
+    for k, m, s in mets:
+        q.append({"Id": "%s%d" % (k, i), "MetricStat": {"Metric": {"Namespace": "AWS/ES", "MetricName": m,
+                  "Dimensions": [{"Name": "ClientId", "Value": acct}, {"Name": "DomainName", "Value": d["DomainName"]}]}, "Period": 300, "Stat": s}})
+now = dt.datetime.utcnow(); vals = {}
+for j in range(0, len(q), 500):
+    r = safe(cw.get_metric_data, MetricDataQueries=q[j:j+500], StartTime=now - dt.timedelta(minutes=30), EndTime=now)
+    for x in r.get("MetricDataResults", []):
+        if x.get("Values"): vals[x["Id"]] = x["Values"][0]
+for i, d in enumerate(doms):
+    d["Metrics"] = {k: vals.get("%s%d" % (k, i)) for k, _, _ in mets}
+out(doms)
+' >"$AWSFZ_TMP/os.json"
+}
+
+src_domains() {
+    fetch || return 1
+    jqf -r '.[] | .ClusterConfig as $c | .Metrics as $m
+      | (if .EBSOptions.EBSEnabled then .EBSOptions.VolumeSize * 1024 else null end) as $cap
+      | [.DomainName, .DomainName, .EngineVersion,
+         "\($c.InstanceCount)x \($c.InstanceType | sub("\\.(search|elasticsearch)$"; ""))",
+         (if $c.DedicatedMasterEnabled then "\($c.DedicatedMasterCount)x \($c.DedicatedMasterType | sub("\\.(search|elasticsearch)$"; ""))" else "-" end),
+         (if .EBSOptions.EBSEnabled then "\(.EBSOptions.VolumeSize)G \(.EBSOptions.VolumeType)" else "instance" end),
+         (if $m.free == null then "-" elif $cap then ($m.free / $cap * 100 | floor) as $p | "\($p)%" | (if $p < 10 then red elif $p < 25 then orange else . end)
+          else ($m.free * 1048576 | hb) end),
+         (if $m.red == null then "-" elif $m.red > 0 then "red" | red elif ($m.yellow // 0) > 0 then "yellow" | orange else "green" | green end),
+         (if .VPCOptions.VPCId then "vpc" else "public" | orange end),
+         (if .EncryptionAtRestOptions.Enabled and .NodeToNodeEncryptionOptions.Enabled then "yes" else "partial" | orange end),
+         (if .ServiceSoftwareOptions.UpdateAvailable then "update" | orange else "-" end),
+         (if .Processing or .UpgradeProcessing then "processing" | orange elif .Deleted then "deleted" | red else "active" end)] | @tsv' "$AWSFZ_TMP/os.json" | sort -f
+}
+H_D=$'DOMAIN\tVERSION\tDATA_NODES\tMASTERS\tSTORAGE/NODE\tFREE\tHEALTH\tNETWORK\tENCRYPTED\tSOFTWARE\tSTATE'
+
+dom() { [ -s "$AWSFZ_TMP/os.json" ] || fetch; jq --arg n "$1" '.[] | select(.DomainName == $n)' "$AWSFZ_TMP/os.json"; }
+endpoint_of() { dom "$1" | jq -r '"https://" + (.Endpoints.vpc // .Endpoint // .Endpoints[]?)' | head -1; }
+
+prev_domain() {
+    dom "$1" | jqf -r '.ClusterConfig as $c | .Metrics as $m | {Domain: .DomainName, Version: .EngineVersion, ARN,
+        Endpoint: ("https://" + (.Endpoints.vpc // .Endpoint // ([.Endpoints[]?] | first) // "-")),
+        Dashboards: ("https://" + (.Endpoints.vpc // .Endpoint // "-") + "/_dashboards"),
+        "Data nodes": "\($c.InstanceCount) x \($c.InstanceType)", Masters: (if $c.DedicatedMasterEnabled then "\($c.DedicatedMasterCount) x \($c.DedicatedMasterType)" else "none (data nodes elect)" end),
+        Zones: (if $c.ZoneAwarenessEnabled then "\($c.ZoneAwarenessConfig.AvailabilityZoneCount // 2) AZs" else "single AZ" end), StandbyAZ: $c.MultiAZWithStandbyEnabled,
+        Warm: (if $c.WarmEnabled then "\($c.WarmCount) x \($c.WarmType)" else null end), UltraWarmCold: $c.ColdStorageOptions.Enabled,
+        Storage: (if .EBSOptions.EBSEnabled then "\(.EBSOptions.VolumeSize) GiB \(.EBSOptions.VolumeType)\(if .EBSOptions.Iops then " \(.EBSOptions.Iops) IOPS" else "" end) per node" else "instance store" end),
+        "Free (fullest node)": (if $m.free then ($m.free * 1048576 | hb) else null end), "Nodes (CloudWatch)": $m.nodes,
+        Health: (if $m.red == null then "no data" elif $m.red > 0 then "RED" | red elif ($m.yellow // 0) > 0 then "YELLOW" | orange else "green" | green end),
+        "JVM pressure max": (if $m.jvm then "\($m.jvm | floor)%" else null end), "CPU max": (if $m.cpu then "\($m.cpu | floor)%" else null end),
+        VPC: .VPCOptions.VPCId, Subnets: .VPCOptions.SubnetIds, SecurityGroups: .VPCOptions.SecurityGroupIds,
+        EncryptionAtRest: .EncryptionAtRestOptions.Enabled, NodeToNode: .NodeToNodeEncryptionOptions.Enabled,
+        HTTPS: "\(.DomainEndpointOptions.EnforceHTTPS) \(.DomainEndpointOptions.TLSSecurityPolicy)",
+        FineGrainedAccess: .AdvancedSecurityOptions.Enabled, Cognito: .CognitoOptions.Enabled,
+        AutoTune: .AutoTuneOptions.State, SnapshotHour: .SnapshotOptions.AutomatedSnapshotStartHour,
+        Software: "\(.ServiceSoftwareOptions.CurrentVersion)\(if .ServiceSoftwareOptions.UpdateAvailable then " -> \(.ServiceSoftwareOptions.NewVersion) available (\(.ServiceSoftwareOptions.UpdateStatus))" else " (current)" end)",
+        LastChange: (.ChangeProgressDetails | if .StartTime then "\(.ConfigChangeStatus // "") \(.StartTime | d)" else null end)} | kv'
+    section "Access policy"
+    dom "$1" | jqf -r '.AccessPolicies // "{}" | fromjson | .Statement[]? | "  \(.Effect) \(.Principal | if type == "object" then (to_entries | map("\(.key)=\(.value | if type == "array" then join(",") else . end)") | join(" ")) else tostring end) \(.Action | if type == "array" then join(",") else . end)\(if .Condition then "  (conditional)" else "" end)"
+        + (if .Effect == "Allow" and (.Principal == "*" or .Principal.AWS == "*") and .Condition == null then "  <- open to any principal" | red else "" end)'
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_D" src_domains; exit; fi
+    while awsfz_pick --source src_domains --header "$H_D" --title OpenSearch --preview prev_domain --copy endpoint_of \
+            --keys "enter: report · ctrl-y: copy endpoint"; do
+        prev_domain "$PICK_ID" | awsfz_page
+    done
+}
+awsfz_run "$@"

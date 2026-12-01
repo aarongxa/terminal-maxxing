@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# what-changed — one UTC timeline of everything that changed before (and just after) a moment.
+# Read-only.
+#
+#   what-changed [-s 2h] [-e WHEN] [-a 15m] [-q WORDS] [-f FOCUS] [-p]   (Alt+t, Alt+m H)
+#     -e WHEN    the moment (alert / incident start): `date -d` text or an epoch; default now
+#     -s 2h      how far back from it; -a 15m how far after it
+#     -q WORDS   start filtered to these words (host, service…); Jira is searched for them too
+#     -f FOCUS   mark rows mentioning it (★) but keep everything (zabbix-fzf passes the host)
+#     -p         print the timeline and exit (no fzf)
+#   From zabbix-fzf / incident-fzf: A-t on a problem or incident opens it at that start time.
+#
+# Sources, in parallel (each only when it has a login or answers):
+#   CloudTrail   write calls by people (and admin_role), repeats folded "×N"   (cloudtrail-mcp)
+#   Kubernetes   warning events and rollouts (ScalingReplicaSet), prod clusters (k8s-metrics)
+#   Jenkins      builds started (with ENV / VERSION / CLUSTER… parameters)        (jenkins-fzf)
+#   Jira         issues created or changing status                               (jira-fzf)
+#   Zabbix       problems, acks, recoveries                                      (zabbix-fzf)
+#   incident.io  incidents opened, status updates                                (incident-fzf)
+# Keys: Enter details · C-y copy link · A-c hand the whole timeline to Claude (observability)
+#       A-j Claude (jira-ops) drafts a brief Jira ticket for the row, or the rows marked with Tab;
+#           it shows the draft and creates it only after you say OK
+#       A-o AWS console for a CloudTrail row (aws-console) · type to filter (e.g. "jenkins prod")
+# Settings (env or ~/.config/what-changed/settings): WHAT_CHANGED_IGNORE (regex of CloudTrail
+# users to skip, added to the built-in automation list), WHAT_CHANGED_JQL (extra Jira filter,
+# e.g. project in (OPS, INFRA)).
+set -u
+self=$(readlink -f "$0")
+BIN=${self%/*}
+[[ -r $HOME/.config/what-changed/settings ]] && while IFS='=' read -r k v; do
+  v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+  case $k in WHAT_CHANGED_IGNORE|WHAT_CHANGED_JQL) [[ -n ${!k:-} ]] || export "$k=$v" ;; esac
+done < "$HOME/.config/what-changed/settings"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_YEL:=$'\e[33m'}" "${C_ORG:=$'\e[33m'}" "${C_GRN:=$'\e[32m'}" "${C_DIM:=$'\e[2m'}" "${C_CYN:=$'\e[36m'}" "${C_PUR:=$'\e[35m'}" "${C_PNK:=$'\e[35m'}" "${C_BOLD:=$'\e[1m'}" "${C_OFF:=$'\e[0m'}"
+
+die() { echo "what-changed: $*" >&2; exit 1; }
+dur() { case $1 in *m) echo $(( ${1%m} * 60 )) ;; *h) echo $(( ${1%h} * 3600 )) ;; *d) echo $(( ${1%d} * 86400 )) ;; *) die "duration like 30m, 2h, 1d" ;; esac; }
+mcp() { MCP_TIMEOUT=60 "$BIN/mcp-call" "$@"; }
+
+# CloudTrail users that are machines (service roles, nodes, bastions, controllers…)
+AUTOMATION='role$|Role|^AWS|bastion|-k8s-|external-dns|lambda|Lambda|instance|Instance|automation|datadog|Datadog|-cp$|asg|ssm|SSM|eks|EKS|ecs|ECS|autoscal|r53|-20[0-9]{6}|-default-|[0-9a-f]{24}|policy|Policy|service|Service|^i-|karpenter|node|loki|vpc|backup|connector|logstash|cloudwatch|terraform-state|-sa$|TaskRole|ExecutionRole'
+
+acct_names() {   # account id → profile name, from ~/.aws/config role_arn lines
+  awk '/^\[profile /{p=$2; sub(/\]$/, "", p)} /role_arn/ && match($0, /::[0-9]+:/) {a = substr($0, RSTART + 2, RLENGTH - 3); if (!(a in n)) {n[a] = p; print a "\t" p}}' \
+    "${AWS_CONFIG_FILE:-$HOME/.aws/config}" 2>/dev/null
+}
+
+cloudtrail() {   # since until   (the service wants RFC3339 when an end is given)
+  local users u a b
+  a=$(date -u -d "@$1" +%FT%TZ) b=$(date -u -d "@$2" +%FT%TZ); set -- "$a" "$b"
+  users=$(mcp cloudtrail-mcp list_users "$(jq -cn --arg a "$1" --arg b "$2" '{start:$a,end:$b}')") || return 1
+  users=$(awk 'NR > 2 && NF {print $1}' <<<"$users" | grep -v -E "${WHAT_CHANGED_IGNORE:+$WHAT_CHANGED_IGNORE|}$AUTOMATION" ; echo admin_role)
+  for u in $(sort -u <<<"$users"); do
+    mcp cloudtrail-mcp search_events "$(jq -cn --arg a "$1" --arg b "$2" --arg u "$u" '{start:$a,end:$b,user:$u,read_only:false,limit:200}')" 2>/dev/null &
+  done | awk -v names="$(acct_names)" '
+    BEGIN { n = split(names, l, "\n"); for (i = 1; i <= n; i++) { split(l[i], f, "\t"); nm[f[1]] = f[2] } }
+    /^  [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ { split($0, f, " [|] "); t = f[1]; sub(/^ +/, "", t); act = f[2]; res = f[3]; svc = f[4]; next }
+    /^    user: / { split($0, f, " [|] "); u = f[1]; sub(/.*user: /, "", u); a = f[2]; sub(/.*account: /, "", a); r = f[3]; sub(/.*region: /, "", r)
+      cmd = "date -u -d \"" t "\" +%s"; cmd | getline ep; close(cmd)
+      k = u SUBSEP act SUBSEP a SUBSEP res SUBSEP int(ep / 600)
+      if (!(k in cnt)) { first[k] = ep; ord[++m] = k; info[k] = u "\t" act "\t" a "\t" r "\t" res "\t" svc }
+      cnt[k]++ }
+    END { for (i = 1; i <= m; i++) { k = ord[i]; split(info[k], f, "\t")
+      printf "%s\tcloudtrail\t%s %s%s on %s (%s %s)%s\taws:%s:%s\n", first[k], f[1], f[2], (cnt[k] > 1 ? " ×" cnt[k] : ""),
+        (f[3] in nm ? nm[f[3]] : f[3]), f[4], f[6], (f[5] == "success" ? "" : " FAILED"), f[3], f[4] } }'
+}
+
+k8s_events() {   # since until  (the service gives HH:MM in UTC for the last N hours)
+  local h cl c now
+  now=$(date +%s); h=$(( (now - $1) / 3600 + 1 )); (( h > 24 )) && h=24
+  cl=$(mcp k8s-metrics list_clusters) || return 1
+  awk -F' *[|] *' 'NR > 2 && $2 != "" && $2 !~ /^-+$/ {print $2}' <<<"$cl" | while read -r c; do
+    ( mcp k8s-metrics get_events "$(jq -cn --arg c "$c" --argjson h "$h" '{cluster:$c,hours:$h}')" 2>/dev/null | sed "s/^/$c\t/" ) &
+  done | awk -F'\t' -v now="$now" -v a="$1" -v b="$2" -v day="$(date -u +%F)" '
+    { c = $1; split($2, f, / *[|] */); if (f[2] !~ /^[0-9]+:[0-9]+$/) next
+      if (f[3] != "Warning" && f[7] !~ /ScalingReplicaSet|Killing|BackOff|Evicted|OOM|Unhealthy|FailedScheduling/) next
+      cmd = "date -u -d \"" day " " f[2] "\" +%s"; cmd | getline ep; close(cmd)
+      if (ep > now + 60) ep -= 86400
+      if (ep < a || ep > b) next
+      printf "%s\tk8s\t%s %s/%s %s: %s ×%s\t\n", ep, c, f[4], f[6], f[7], substr(f[8], 1, 160), f[9] }'
+}
+
+gather() {   # since until words → sorted TSV in $W/all ; per-source status in $W/<src>.rc
+  local a=$1 b=$2 q=$3 s
+  run() { local n=$1; shift; { if declare -F "$1" >/dev/null; then "$@"; else timeout 90 "$@"; fi; } </dev/null >"$W/$n.out" 2>"$W/$n.err"; echo $? >"$W/$n.rc"; }
+  run cloudtrail cloudtrail "$a" "$b" &
+  run k8s        k8s_events "$a" "$b" &
+  run jenkins    "$BIN/jenkins-fzf" _events "$a" "$b" &
+  run jira       "$BIN/jira-fzf" _events "$a" "$b" "$q" &
+  run zabbix     "$BIN/zabbix-fzf" _events "$a" "$b" &
+  run incident   "$BIN/incident-fzf" _events "$a" "$b" &
+  wait
+  for s in cloudtrail k8s jenkins jira zabbix incident; do grep -P '^\d+\t' "$W/$s.out"; done | sort -t$'\t' -k1,1n -s >"$W/all"
+}
+
+status_line() {
+  local s out=""
+  for s in cloudtrail k8s jenkins jira zabbix incident; do
+    if [[ $(cat "$W/$s.rc") == 0 ]]; then out+="$s $(grep -cP '^\d+\t' "$W/$s.out") · "
+    else out+="${C_RED}$s ✗${C_OFF} · "; fi
+  done
+  printf '%s' "${out% · }"
+}
+
+rows() {   # → epoch<TAB>link<TAB>display, with the moment marked
+  awk -F'\t' -v OFS='\t' -v at="$AT" -v focus="$(tr '[:upper:]' '[:lower:]' <<<"$F")" -v red="$C_RED" -v yel="$C_YEL" -v org="$C_ORG" -v grn="$C_GRN" -v dim="$C_DIM" -v cyn="$C_CYN" -v pur="$C_PUR" -v pnk="$C_PNK" -v bold="$C_BOLD" -v off="$C_OFF" '
+    function hm(e,  c, r) { c = "date -u -d @" e " +%H:%M"; c | getline r; close(c); return r }
+    function lhm(e,  c, r) { c = "date -d @" e " +%H:%M"; c | getline r; close(c); return r }
+    BEGIN { col["cloudtrail"] = org; col["k8s"] = cyn; col["jenkins"] = pur; col["jira"] = grn; col["zabbix"] = red; col["incident"] = pnk }
+    !marked && $1 > at { print at, "", bold "━━━━ " hm(at) " UTC (" lhm(at) " local)  ⚑ the moment ━━━━" off; marked = 1 }
+    { t = $3; c = ""
+      if (t ~ /DISASTER|HIGH|FAIL|FAILURE|Warning|BackOff|OOM|Killing|Critical/) c = red
+      else if (t ~ /resolved|SUCCESS/) c = dim
+      star = (focus != "" && index(tolower(t), focus)) ? bold "★ " off : ""
+      printf "%s\t%s\t%s%s%s %s%-10s%s %s%s%s%s\n", $1, $4, dim, hm($1), off, col[$2], $2, off, star, c, t, off }
+    END { if (!marked) print at, "", bold "━━━━ " hm(at) " UTC (" lhm(at) " local)  ⚑ the moment ━━━━" off }' "$W/all"
+}
+
+plain() {
+  echo "# What changed $(date -u -d "@$A" '+%F %H:%M')–$(date -u -d "@$B" '+%H:%M') UTC (moment: $(date -u -d "@$AT" '+%H:%M') UTC)${Q:+  filter: $Q}${F:+  focus (★): $F}"
+  echo "# sources: $(status_line | sed 's/\x1b\[[0-9;]*m//g')"
+  rows | cut -f3- | sed 's/\x1b\[[0-9;]*m//g' | { [[ -n $Q ]] && grep -i -E "$(tr ' ' '|' <<<"$Q")|━━━━" || cat; }
+}
+
+detail() {   # epoch link → full row text
+  local e=$1 l=$2
+  awk -F'\t' -v e="$e" -v l="$l" '$1 == e && $4 == l' "$W/all" | while IFS=$'\t' read -r ep src text link; do
+    printf '%s UTC (%s local)  %s\n\n%s\n' "$(date -u -d "@$ep" '+%F %H:%M:%S')" "$(date -d "@$ep" '+%H:%M')" "$src" "$text" | fold -s -w "${FZF_PREVIEW_COLUMNS:-100}"
+    [[ $link == aws:* ]] && { IFS=: read -r _ acct region <<<"$link"; printf '\naccount %s · region %s   (A-o: open the AWS console there)\n' "$acct" "$region"; }
+    [[ $link == http* ]] && printf '\n%s\n' "$link"
+  done
+}
+
+ask_claude() {
+  plain >"$W/claude.txt"
+  "$BIN/claude-ask" -k obs -n "changed $(date -u -d "@$AT" +%H:%M)" -f "$W/claude.txt" \
+    "Below is a UTC timeline of changes around $(date -u -d "@$AT" '+%F %H:%M') UTC (CloudTrail writes, Kubernetes events, Jenkins builds, Jira, Zabbix, incident.io)${Q:+, about: $Q}${F:+; the problem is on $F (rows marked ★ mention it)}. Which changes could have caused what happened at that moment? Rank the suspects with the evidence for each, say what to check next (CloudTrail, Loki, k8s-metrics MCP tools), and what is only coincidence. Read-only: do not change anything."
+}
+
+ask_ticket() {   # rows (epoch<TAB>link<TAB>display…) → Claude (jira-ops) drafts a brief Jira ticket
+  local ep link rest
+  { echo "# Changes picked from the what-changed timeline $(date -u -d "@$A" '+%F %H:%M')–$(date -u -d "@$B" '+%H:%M') UTC${F:+ (problem on $F)}"
+    while IFS=$'\t' read -r ep link rest; do
+      [[ -n $ep ]] || continue
+      awk -F'\t' -v e="$ep" -v l="$link" '$1 == e && $4 == l { print }' "$W/all" | while IFS=$'\t' read -r e src text l; do
+        printf -- '- %s UTC  %s  %s%s\n' "$(date -u -d "@$e" '+%F %H:%M')" "$src" "$text" "${l:+  ($l)}"
+      done
+    done; } >"$W/ticket.txt"
+  grep -q '^- ' "$W/ticket.txt" || { tmux display-message "what-changed: pick a change row first (Tab marks several)"; return 1; }
+  "$BIN/claude-ask" -a jira-ops -n "ticket $(date -u -d "@$AT" +%H:%M)" -f "$W/ticket.txt" \
+    "Create a Jira ticket for the change(s) below. Be brief: a short summary line, and a description of 2 to 4 sentences saying what changed, when (UTC) and where, with the links. Use only the information given here; do not investigate. Ask me which project if it is not obvious, show me the draft and create it only after I say OK."
+}
+
+#--------------------------------------------------------------------------
+case "${1:-}" in
+  _detail) W=$2; detail "$3" "$4"; exit ;;
+esac
+BEFORE=2h AFTER=15m AT=$(date +%s) Q="" F="" PRINT=0
+while getopts 's:e:a:q:f:ph' o; do
+  case $o in
+    s) BEFORE=$OPTARG ;; a) AFTER=$OPTARG ;; q) Q=$OPTARG ;; f) F=$OPTARG ;; p) PRINT=1 ;;
+    e) if [[ $OPTARG =~ ^[0-9]{9,}$ ]]; then AT=$OPTARG; else AT=$(date -d "$OPTARG" +%s) || die "cannot read '$OPTARG'"; fi ;;
+    *) sed -n '2,26p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  esac
+done
+A=$(( AT - $(dur "$BEFORE") )) B=$(( AT + $(dur "$AFTER") )); (( B > $(date +%s) )) && B=$(date +%s)
+W=${XDG_RUNTIME_DIR:-$HOME/.cache}/what-changed.$$
+mkdir -p -m 700 "$W"
+trap 'find "$W" -mindepth 1 -delete 2>/dev/null; rmdir "$W" 2>/dev/null' EXIT
+
+[[ -t 2 ]] && printf '%sGathering changes %s → %s UTC…%s\n' "$C_BOLD" "$(date -u -d "@$A" '+%H:%M')" "$(date -u -d "@$B" '+%H:%M')" "$C_OFF" >&2
+gather "$A" "$B" "$Q"
+if (( PRINT )); then plain; exit 0; fi
+
+while :; do
+  out=$(rows | fzf --reverse --no-sort --tac --ansi --color "$FZF_COLORS" -d $'\t' --with-nth 3 --exact \
+    --query "$Q" --prompt " changed ❯ " \
+    --header "$(date -u -d "@$A" '+%a %H:%M')–$(date -u -d "@$B" '+%H:%M') UTC (newest on top)${F:+ · ★ $F} · $(status_line)
+Enter details · C-y copy link · A-o AWS console · A-c ✻ Claude: what caused it · A-j ✻ Jira ticket (Tab marks rows) · Esc quit" \
+    --multi --bind "ctrl-y:execute-silent(tmux set-buffer -w -- {2})" \
+    --preview "'$self' _detail '$W' {1} {2}" --preview-window 'down,30%,wrap' \
+    --print-query --expect=enter,alt-c,alt-o,alt-j) || exit 0
+  Q=$(sed -n 1p <<<"$out") key=$(sed -n 2p <<<"$out"); IFS=$'\t' read -r ep link _ < <(sed -n 3p <<<"$out")
+  case $key in
+    alt-c) ask_claude; exit 0 ;;
+    alt-j) sed -n '3,$p' <<<"$out" | ask_ticket && exit 0 ;;
+    alt-o) if [[ ${link:-} == aws:* ]]; then IFS=: read -r _ acct region <<<"$link"; "$BIN/aws-console" -A "$acct" -r "$region" cloudtrail; read -rsn1 -p 'Enter…' </dev/tty; fi ;;
+    *)     [[ -n ${ep:-} ]] && detail "$ep" "${link:-}" | less ;;
+  esac
+done

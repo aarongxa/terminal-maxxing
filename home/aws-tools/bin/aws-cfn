@@ -1,0 +1,142 @@
+#!/usr/bin/env bash
+# aws-cfn — CloudFormation stacks: status, drift, parameters, outputs, events.
+#
+# Usage:
+#   aws-cfn [filter]      every stack (not deleted) — preview: parameters, outputs,
+#                         last 15 events (failures red)
+#   aws-cfn failed        stacks in a FAILED / ROLLBACK state
+#   aws-cfn exports       exported outputs (Fn::ImportValue) and who imports them
+#   aws-cfn drift STACK   run drift detection (asks first), wait, show drifted
+#                         resources with the property differences
+#
+# Picker: enter full preview · ctrl-e events (100) · ctrl-s resources
+#         ctrl-o outputs (ctrl-y in there copies a value) · ctrl-d detect drift
+#         ctrl-y copy stack name
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+src_stacks() {
+    awsj cloudformation describe-stacks >"$AWSFZ_TMP/stacks.json" || return 1
+    jqf -r --arg flt "${CFN_FILTER:-}" '.Stacks[]
+      | select($flt != "failed" or (.StackStatus | test("FAILED|ROLLBACK")))
+      | (.StackStatus | test("FAILED|ROLLBACK")) as $bad
+      | [.StackName, .StackName,
+         (.StackStatus | if $bad then red elif test("IN_PROGRESS") then orange else green end),
+         (.DriftInformation.StackDriftStatus // "-" | if . == "DRIFTED" then red elif . == "IN_SYNC" then green elif . == "NOT_CHECKED" then "not checked" | dim else . end),
+         ((.LastUpdatedTime // .CreationTime) | day), ((.LastUpdatedTime // .CreationTime) | ago),
+         (if .EnableTerminationProtection then "yes" else "-" end),
+         (if .ParentId then "nested" | dim else "-" end),
+         (.Description // "" | cell | .[0:60])] | @tsv' "$AWSFZ_TMP/stacks.json" | sort -t$'\t' -k1,1f
+}
+H_STK=$'STACK\tSTATUS\tDRIFT\tUPDATED\tAGE\tPROTECTED\tNESTED\tDESCRIPTION'
+
+stack() { jq --arg n "$1" '.Stacks[] | select(.StackName == $n)' "$AWSFZ_TMP/stacks.json"; }
+
+events_of() {  # stack max
+    awsj cloudformation describe-stack-events --stack-name "$1" --max-items "${2:-15}" \
+      | jqf -r '.StackEvents[] | [(.Timestamp | d), (.ResourceStatus | if test("FAILED") then red elif test("ROLLBACK") then orange
+            elif test("COMPLETE") then green else . end), .LogicalResourceId, (.ResourceType | sub("^AWS::"; "")),
+            (.ResourceStatusReason // "" | cell | .[0:140])] | @tsv' | table $'TIME\tSTATUS\tRESOURCE\tTYPE\tREASON'
+}
+
+prev_stack() {
+    stack "$1" | jqf -r '{Stack: .StackName, Status: (.StackStatus | if test("FAILED|ROLLBACK") then red else st end),
+        Reason: .StackStatusReason, Description, Created: (.CreationTime | d), Updated: (.LastUpdatedTime | d),
+        Drift: "\(.DriftInformation.StackDriftStatus // "-") \(.DriftInformation.LastCheckTimestamp // "" | d)",
+        TerminationProtection: .EnableTerminationProtection, Role: .RoleARN, Parent: .ParentId, Root: .RootId,
+        Capabilities, Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv'
+    section "Parameters"
+    stack "$1" | jqf -r '.Parameters // [] | .[] | [.ParameterKey, ((.ResolvedValue // .ParameterValue) | cell | .[0:120])] | @tsv' | table $'KEY\tVALUE'
+    section "Outputs"
+    stack "$1" | jqf -r '.Outputs // [] | .[] | [.OutputKey, (.OutputValue | cell | .[0:120]), (.ExportName // "-")] | @tsv' | table $'KEY\tVALUE\tEXPORT'
+    section "Last 15 events"
+    cached "ev-$1" events_of "$1" 15
+}
+
+resources() {
+    awsj cloudformation list-stack-resources --stack-name "$1" \
+      | jqf -r '.StackResourceSummaries[] | [.LogicalResourceId, (.ResourceType | sub("^AWS::"; "")), (.PhysicalResourceId // "-" | cell),
+          (.ResourceStatus | if test("FAILED") then red else st end), (.DriftInformation.StackResourceDriftStatus // "-" | if . == "MODIFIED" or . == "DELETED" then red else . end),
+          (.LastUpdatedTimestamp | d)] | @tsv' | sort | table $'LOGICAL_ID\tTYPE\tPHYSICAL_ID\tSTATUS\tDRIFT\tUPDATED'
+}
+
+outputs() {
+    local sel
+    sel="$(stack "$1" | jq -r '.Outputs // [] | .[] | [.OutputValue, .OutputKey, .OutputValue, (.ExportName // "-")] | @tsv' \
+        | awsfz_align 1 \
+        | fzf --ansi --reverse --border=rounded --border-label=" outputs · $1 " --delimiter=$'\t' --with-nth=2.. \
+              --header="enter / ctrl-y: copy value · esc: back" \
+              --bind "ctrl-y:execute-silent('$SELF' --_call awsfz_copy {1})+abort")" || return 0
+    [ -n "$sel" ] && awsfz_copy "${sel%%$'\t'*}"
+}
+
+drift() {  # stack
+    local s="$1" id st
+    [ -n "$s" ] || die "usage: aws-cfn drift STACK"
+    awsfz_confirm "Run drift detection on '$s'? (read-only check; it can take a few minutes)" || return 0
+    id="$(awsj cloudformation detect-stack-drift --stack-name "$s" | jq -r .StackDriftDetectionId)" || return 1
+    info "detecting drift ($id)…"
+    while :; do
+        st="$(awsj cloudformation describe-stack-drift-detection-status --stack-drift-detection-id "$id")" || return 1
+        case "$(jq -r .DetectionStatus <<<"$st")" in DETECTION_IN_PROGRESS) sleep 5 ;; *) break ;; esac
+    done
+    {
+        jqf -r '{Stack: (.StackId | split("/")[1]), Detection: .DetectionStatus, Drift: (.StackDriftStatus | if . == "DRIFTED" then red else st end),
+            DriftedResources: .DriftedStackResourceCount, Reason: .DetectionStatusReason} | kv' <<<"$st"
+        section "Drifted resources"
+        awsj cloudformation describe-stack-resource-drifts --stack-name "$s" \
+            --stack-resource-drift-status-filters MODIFIED DELETED \
+          | jqf -r '.StackResourceDrifts | if length == 0 then "  none" | green else .[]
+              | "\(.StackResourceDriftStatus | red)  \(.LogicalResourceId)  \(.ResourceType)  \(.PhysicalResourceId // "")",
+                (.PropertyDifferences[]? | "    \(.DifferenceType | orange) \(.PropertyPath)\n      expected: \(.ExpectedValue | .[0:200])\n      actual:   \(.ActualValue | .[0:200])") end'
+    } | awsfz_page
+}
+
+stacks() {
+    export CFN_FILTER
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_STK" src_stacks; return; fi
+    while awsfz_pick --source src_stacks --header "$H_STK" --title "CloudFormation${CFN_FILTER:+ ($CFN_FILTER)}" --preview prev_stack \
+            --expect ctrl-e,ctrl-s,ctrl-o,ctrl-d \
+            --keys "enter: details · ctrl-e: events · ctrl-s: resources · ctrl-o: outputs · ctrl-d: drift"; do
+        case "$PICK_KEY" in
+            ctrl-e) events_of "$PICK_ID" 100 | awsfz_page ;;
+            ctrl-s) resources "$PICK_ID" | awsfz_page ;;
+            ctrl-o) outputs "$PICK_ID" ;;
+            ctrl-d) drift "$PICK_ID"; rm -f "$AWSFZ_TMP/rows.src_stacks" ;;
+            *) prev_stack "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Exports ----------------------------------------------------------------------------------
+src_exports() {
+    awsj cloudformation list-exports >"$AWSFZ_TMP/exports.json" || return 1
+    jqf -r '.Exports[] | [.Name, .Name, (.Value | cell | .[0:90]), (.ExportingStackId | split("/")[1])] | @tsv' "$AWSFZ_TMP/exports.json" | sort -f
+}
+H_EXP=$'EXPORT\tVALUE\tEXPORTED_BY'
+prev_export() {
+    jqf -r --arg n "$1" '.Exports[] | select(.Name == $n) | {Export: .Name, Value, ExportedBy: (.ExportingStackId | split("/")[1])} | kv' "$AWSFZ_TMP/exports.json"
+    section "Imported by"
+    aws cloudformation list-imports --export-name "$1" --output json 2>/dev/null | jq -r '.Imports[]? | "  " + .' | grep . || printf '  %snot imported by any stack%s\n' "$C_DIM" "$C_RST"
+}
+export_value() { jq -r --arg n "$1" '.Exports[] | select(.Name == $n) | .Value' "$AWSFZ_TMP/exports.json"; }
+exports() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_EXP" src_exports; return; fi
+    while awsfz_pick --source src_exports --header "$H_EXP" --title "CFN exports" --preview prev_export \
+            --copy export_value --keys "enter: details · ctrl-y: copy value"; do
+        prev_export "$PICK_ID" | awsfz_page
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        failed|fail|rollback) CFN_FILTER=failed; stacks ;;
+        exports|export) exports ;;
+        drift) shift; drift "${1:-}" ;;
+        *) stacks "$@" ;;
+    esac
+}
+awsfz_run "$@"

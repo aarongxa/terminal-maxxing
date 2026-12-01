@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# aws-backup — AWS Backup: jobs (backup, copy, restore), plans, vaults and
+#              recovery points.
+#
+# Usage:
+#   aws-backup [jobs [HOURS]]     backup jobs created in the last HOURS (default 24)
+#   aws-backup failed [HOURS]     only jobs that did not complete (default 168)
+#   aws-backup copy [HOURS]       copy jobs (cross-region / cross-account)
+#   aws-backup restore [HOURS]    restore jobs (default 168)
+#   aws-backup plans              plans: rules (schedule, retention, copies) and
+#                                 what they select
+#   aws-backup vaults             vaults: recovery points, lock, encryption key
+#   aws-backup points VAULT       recovery points in a vault
+#
+# Jobs: enter full job + status message · ctrl-y copy the resource ARN
+# FAILED / EXPIRED / ABORTED are red; PARTIAL and running jobs orange.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+PYPRE='
+import boto3, json, os, sys
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+JQ_STATE='def bst: (. // "-") as $s | if $s == "COMPLETED" then $s | green
+    elif ($s | test("FAILED|EXPIRED|ABORTED")) then $s | red
+    elif ($s | test("PARTIAL|RUNNING|CREATED|PENDING|ABORTING")) then $s | orange else $s end;
+  def rname: .ResourceName // ((.ResourceArn // .CreatedResourceArn // "-") | split(":")[-1] | split("/")[-1]);'
+
+# --- Jobs ---------------------------------------------------------------------------------
+# JOB_KIND = backup | copy | restore, JOB_HOURS, JOB_FAILED
+src_jobs() {
+    local since; since="$(date -u -d "-${JOB_HOURS} hour" +%FT%TZ)"
+    case "$JOB_KIND" in
+        backup) awsj backup list-backup-jobs --by-created-after "$since" | jq '.BackupJobs' ;;
+        copy) awsj backup list-copy-jobs --by-created-after "$since" | jq '.CopyJobs' ;;
+        restore) awsj backup list-restore-jobs --by-created-after "$since" | jq '.RestoreJobs' ;;
+    esac >"$AWSFZ_TMP/jobs.json" || return 1
+    jqf -r --arg f "${JOB_FAILED:-}" "$JQ_STATE"'
+      .[] | (.State // .Status) as $st | select($f == "" or ($st != "COMPLETED" and $st != "RUNNING" and $st != "CREATED" and $st != "PENDING"))
+      | [(.BackupJobId // .CopyJobId // .RestoreJobId), (rname | cell | .[0:50]), (.ResourceType // "-"), ($st | bst),
+         (.CreationDate | d), (.CompletionDate | d), ((.BackupSizeInBytes // 0) | hb),
+         ((.BackupVaultName // (.DestinationBackupVaultArn // "" | split(":")[-1]) // "-") | cell | .[0:40]),
+         (.StatusMessage // "" | cell | .[0:70] | if $st == "COMPLETED" then dim else . end), .CreationDate] | @tsv' "$AWSFZ_TMP/jobs.json" \
+      | sort -t$'\t' -k10,10r | cut -f1-9
+}
+H_J=$'RESOURCE\tTYPE\tSTATE\tCREATED\tCOMPLETED\tSIZE\tVAULT\tMESSAGE'
+job() { jq --arg id "$1" '.[] | select((.BackupJobId // .CopyJobId // .RestoreJobId) == $id)' "$AWSFZ_TMP/jobs.json"; }
+job_res() { job "$1" | jq -r '.ResourceArn // .CreatedResourceArn // empty'; }
+prev_job() { job "$1" | jqf -r "$JQ_STATE"'(.State // .Status) as $st | {Resource: rname, ResourceArn: (.ResourceArn // .CreatedResourceArn), Type: .ResourceType,
+    State: ($st | bst), Message: .StatusMessage, Created: (.CreationDate | d), Completed: (.CompletionDate | d), StartBy: (.StartBy | d),
+    Progress: (if .PercentDone then "\(.PercentDone)%" else null end), Size: (.BackupSizeInBytes // null | if . then hb else null end),
+    Vault: .BackupVaultName, Source: .SourceBackupVaultArn, Destination: .DestinationBackupVaultArn,
+    RecoveryPoint: (.RecoveryPointArn // .DestinationRecoveryPointArn), Plan: .CreatedBy.BackupPlanId, Rule: .CreatedBy.BackupRuleId,
+    Role: .IamRoleArn, Job: (.BackupJobId // .CopyJobId // .RestoreJobId)} | kv'; }
+
+jobs() {
+    export JOB_KIND="$1" JOB_HOURS="${2:-24}" JOB_FAILED="${3:-}"
+    [[ "$JOB_HOURS" =~ ^[0-9]+$ ]] || die "HOURS must be a number"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_J" src_jobs; return; fi
+    while awsfz_pick --source src_jobs --header "$H_J" --title "Backup ${JOB_FAILED:+failed }$JOB_KIND jobs ${JOB_HOURS}h" \
+            --preview prev_job --copy job_res --keys "enter: details · ctrl-y: copy resource ARN"; do
+        prev_job "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Plans ---------------------------------------------------------------------------------
+src_plans() {
+    awsj backup list-backup-plans >"$AWSFZ_TMP/plans.json" || return 1
+    jqf -r '.BackupPlansList[] | [.BackupPlanId, .BackupPlanName, (.LastExecutionDate | d), (.CreationDate | day)] | @tsv' "$AWSFZ_TMP/plans.json" | sort -t$'\t' -k2,2f
+}
+H_P=$'PLAN\tLAST_RUN\tCREATED'
+prev_plan() {
+    local x
+    x="$(cached "plan-$1" pyaws '
+b, pid = C("backup"), sys.argv[1]
+plan = safe(b.get_backup_plan, BackupPlanId=pid)
+sels = [safe(b.get_backup_selection, BackupPlanId=pid, SelectionId=s["SelectionId"]).get("BackupSelection", s)
+        for s in safe(b.list_backup_selections, BackupPlanId=pid).get("BackupSelectionsList", [])]
+out({"plan": plan.get("BackupPlan", plan), "sels": sels})
+' "$1")" || return
+    jqf -r '.plan | "\(.BackupPlanName | pink)", "", (.Rules[]? | "\(.RuleName | cyan)  \(.ScheduleExpression // "-")\(if .ScheduleExpressionTimezone then " " + .ScheduleExpressionTimezone else "" end)  -> vault \(.TargetBackupVaultName)",
+        "    keep: \(.Lifecycle.DeleteAfterDays // "forever") days\(if .Lifecycle.MoveToColdStorageAfterDays then ", cold after \(.Lifecycle.MoveToColdStorageAfterDays)d" else "" end)  window: start \(.StartWindowMinutes // "-")m, complete \(.CompletionWindowMinutes // "-")m  continuous: \(.EnableContinuousBackup // false)",
+        (.CopyActions[]? | "    copy -> \(.DestinationBackupVaultArn | split(":")[3:] | join(":")) keep \(.Lifecycle.DeleteAfterDays // "forever")d"))' <<<"$x"
+    section "Selections (what gets backed up)"
+    jqf -r '.sels | if length == 0 then "  none" else (.[] | "  \(.SelectionName | cyan)  role \(.IamRoleArn // "-" | split("/")[-1])",
+        (.Resources[]? | "    resource  \(.)"), (.NotResources[]? | "    except    \(.)"),
+        (.ListOfTags[]? | "    tag       \(.ConditionKey) \(.ConditionType) \(.ConditionValue)"),
+        (.Conditions // {} | to_entries[] | .key as $k | .value[]? | "    condition \($k) \(.ConditionKey)=\(.ConditionValue)")) end' <<<"$x"
+}
+plans() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_P" src_plans; return; fi
+    while awsfz_pick --source src_plans --header "$H_P" --title "Backup plans" --preview prev_plan --keys "enter: rules + selections"; do
+        prev_plan "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Vaults / recovery points -----------------------------------------------------------------
+src_vaults() {
+    awsj backup list-backup-vaults >"$AWSFZ_TMP/vaults.json" || return 1
+    jqf -r '.BackupVaultList[] | [.BackupVaultName, .BackupVaultName, (.NumberOfRecoveryPoints | tostring),
+        (if .Locked then "locked \(.MinRetentionDays // "-")-\(.MaxRetentionDays // "-")d" | green else "-" end),
+        (.VaultType // "BACKUP_VAULT" | sub("_?BACKUP_VAULT$"; "") | ascii_downcase | if . == "" then "standard" else . end), (.EncryptionKeyArn // "-" | split("/")[-1] | .[0:8]),
+        (.CreationDate | day)] | @tsv' "$AWSFZ_TMP/vaults.json" | sort -t$'\t' -k2,2f
+}
+H_V=$'VAULT\tRECOVERY_POINTS\tLOCK\tTYPE\tKMS_KEY\tCREATED'
+
+src_points() {
+    awsj backup list-recovery-points-by-backup-vault --backup-vault-name "$VAULT" >"$AWSFZ_TMP/rp.json" || return 1
+    jqf -r '.RecoveryPoints[] | [.RecoveryPointArn, (.ResourceName // (.ResourceArn | split(":")[-1] | split("/")[-1]) | cell | .[0:50]),
+        .ResourceType, (.Status | if . == "COMPLETED" then green elif . == "EXPIRED" or . == "DELETING" then red else orange end),
+        (.CreationDate | d), (.BackupSizeInBytes // 0 | hb), (.CalculatedLifecycle.DeleteAt // null | day),
+        (.StorageClass // "-" | ascii_downcase), (.CreatedBy.BackupPlanId // "manual" | .[0:13]), .CreationDate] | @tsv' "$AWSFZ_TMP/rp.json" \
+      | sort -t$'\t' -k10,10r | cut -f1-9
+}
+H_RP=$'RESOURCE\tTYPE\tSTATUS\tCREATED\tSIZE\tDELETE_AT\tSTORAGE\tPLAN'
+prev_point() { jq --arg a "$1" '.RecoveryPoints[] | select(.RecoveryPointArn == $a)' "$AWSFZ_TMP/rp.json" | kv; }
+points() {
+    export VAULT="$1"; rm -f "$AWSFZ_TMP/rows.src_points"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_RP" src_points; return; fi
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_points --header "$H_RP" --title "Recovery points $VAULT" --preview prev_point \
+            --keys "enter: JSON · ctrl-y: copy ARN"; do
+        jq --arg a "$PICK_ID" '.RecoveryPoints[] | select(.RecoveryPointArn == $a)' "$AWSFZ_TMP/rp.json" | awsfz_json
+    done
+    PICK_QUERY="$q"
+}
+prev_vault() {
+    jqf -r --arg v "$1" '.BackupVaultList[] | select(.BackupVaultName == $v) | {Vault: .BackupVaultName, ARN: .BackupVaultArn, Type: .VaultType,
+        RecoveryPoints: .NumberOfRecoveryPoints, Locked, LockDate: (.LockDate | d), MinRetentionDays, MaxRetentionDays,
+        EncryptionKey: .EncryptionKeyArn, Created: (.CreationDate | d)} | kv' "$AWSFZ_TMP/vaults.json"
+    printf '\n%senter: list its recovery points%s\n' "$C_DIM" "$C_RST"
+}
+vaults() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_V" src_vaults; return; fi
+    while awsfz_pick --source src_vaults --header "$H_V" --title "Backup vaults" --preview prev_vault --keys "enter: recovery points"; do
+        points "$PICK_ID"
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    local cmd="${1:-jobs}"; [ $# -gt 0 ] && shift
+    case "$cmd" in
+        [0-9]*) jobs backup "$cmd" ;;
+        job|jobs|backup|backups) jobs backup "${1:-24}" ;;
+        fail|failed|failures) jobs backup "${1:-168}" 1 ;;
+        copy|copies) jobs copy "${1:-24}" ;;
+        restore|restores) jobs restore "${1:-168}" ;;
+        plan|plans) plans ;;
+        vault|vaults) vaults ;;
+        points|rp) [ -n "${1:-}" ] || die "usage: aws-backup points VAULT"; points "$1" ;;
+        *) die "unknown command '$cmd' (jobs, failed, copy, restore, plans, vaults, points)" ;;
+    esac
+}
+awsfz_run "$@"

@@ -1,0 +1,12 @@
+# never commit these
+*.bak
+*.bak-*
+__pycache__/
+*.pyc
+*.pem
+*.key
+id_*
+.env
+dotfiles.tar.gz
+credentials
+.DS_Store

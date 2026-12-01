@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# aws-each — run any command once per AWS profile (multi-account reports).
+#
+# Usage:
+#   aws-each [-g GLOB] [-r REGION] [-j N] -- COMMAND [ARGS...]
+#     -g GLOB    profiles matching GLOB (e.g. '*-admin', 'prod_*'); default: pick
+#                with fzf (Tab marks several, ctrl-a selects all)
+#     -r REGION  force a region (default: each profile's configured region)
+#     -j N       run N profiles in parallel (default 1 = sequential, readable)
+#
+# Each run gets AWS_PROFILE/AWS_REGION set and its output under a header.
+# The aws-* tools print plain tables when piped, so for example:
+#   aws-each -g '*-admin' -- aws-cost sp
+#   aws-each -- aws-rds endpoints
+#   aws-each -- aws-elb unused
+#   aws-each -g 'prod*' -- aws ec2 describe-instances --query 'length(Reservations[].Instances[])'
+#-----------------------------------------------------------------------------
+set -o pipefail
+SELF="$(readlink -f "$0")"
+C_PINK=$'\e[38;2;255;121;198m' C_DIM=$'\e[38;2;98;114;164m' C_RST=$'\e[0m' C_B=$'\e[1m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme) override the Dracula defaults above
+usage() { awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); if ($0 !~ /^-+$/) print; next } { exit }' "$SELF"; }
+
+GLOB="" REGION="" JOBS=1
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -g) GLOB="$2"; shift 2 ;; -r) REGION="$2"; shift 2 ;; -j) JOBS="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;; --) shift; break ;; *) break ;;
+    esac
+done
+[ $# -gt 0 ] || { usage >&2; exit 2; }
+export PATH="$(dirname "$SELF"):$PATH"
+
+all="$(aws configure list-profiles 2>/dev/null | sort -u)"
+if [ -n "$GLOB" ]; then
+    # shellcheck disable=SC2254
+    profiles="$(while read -r p; do case "$p" in $GLOB) echo "$p" ;; esac; done <<<"$all")"
+else
+    profiles="$(fzf --multi --reverse --height=60% --border=rounded --border-label=" aws-each: $* " \
+        --header="tab: mark · ctrl-a: all · enter: run" --bind ctrl-a:select-all <<<"$all")" || exit 0
+fi
+[ -n "$profiles" ] || { echo "aws-each: no profiles match" >&2; exit 1; }
+
+run_one() {
+    local p="$1"; shift
+    local r="${REGION:-$(aws configure get region --profile "$p" 2>/dev/null)}"
+    {
+        printf '\n%s%s━━ %s%s %s%s%s\n' "$C_PINK" "$C_B" "$p" "$C_RST" "$C_DIM" "${r:-no-region}" "$C_RST"
+        AWS_PROFILE="$p" AWS_REGION="$r" AWS_DEFAULT_REGION="$r" TMUX="" "$@" </dev/null 2>&1 | cat
+    }
+}
+export -f run_one; export REGION C_PINK C_DIM C_RST C_B
+
+if [ "$JOBS" -gt 1 ]; then
+    # buffered per profile so outputs don't interleave
+    printf '%s\n' "$profiles" | xargs -P "$JOBS" -I{} bash -c 'out="$(run_one "$@")"; printf "%s\n" "$out"' _ {} "$@"
+else
+    while read -r p; do run_one "$p" "$@"; done <<<"$profiles"
+fi

@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# aws-sqs — SQS queues: depth, in-flight, delayed, age of the oldest message,
+#           dead-letter queues, FIFO, encryption.
+#
+# Usage:
+#   aws-sqs [filter]   queue picker (preview: all attributes, redrive policy,
+#                      which queues send their failures here)
+#   aws-sqs dlq        only dead-letter queues, fullest first; red = has messages
+#
+# Picker: enter details · ctrl-y copy queue URL · ctrl-x PURGE the queue
+#         (deletes every message; you type the queue name to confirm)
+# OLDEST comes from CloudWatch (ApproximateAgeOfOldestMessage, last 30 min).
+# DLQ column: "dlq" = other queues send failures here, "->x" = this queue's DLQ.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# boto3 for the per-queue fan-out (one process instead of one aws-cli per queue)
+PYPRE='
+import boto3, json, os, sys, datetime as dt
+from concurrent.futures import ThreadPoolExecutor
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def par(fn, items, n=16):
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(fn, items))
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+fetch_queues() {
+    pyaws '
+sqs, cw = C("sqs"), C("cloudwatch")
+urls = []
+for pg in sqs.get_paginator("list_queues").paginate(): urls += pg.get("QueueUrls", [])
+def attrs(u): return {"Url": u, "Name": u.rsplit("/", 1)[-1], "A": safe(sqs.get_queue_attributes, QueueUrl=u, AttributeNames=["All"]).get("Attributes", {})}
+def ages():
+    now = dt.datetime.utcnow(); res, tok = {}, None
+    q = [{"Id": "a", "Expression": "SEARCH(\x27{AWS/SQS,QueueName} MetricName=\"ApproximateAgeOfOldestMessage\"\x27, \x27Maximum\x27, 300)"}]
+    while True:
+        k = dict(MetricDataQueries=q, StartTime=now - dt.timedelta(minutes=30), EndTime=now)
+        if tok: k["NextToken"] = tok
+        r = safe(cw.get_metric_data, **k)
+        for m in r.get("MetricDataResults", []):
+            if m.get("Values"): res[m["Label"]] = m["Values"][0]
+        tok = r.get("NextToken")
+        if not tok: return res
+with ThreadPoolExecutor(2) as ex:
+    fa = ex.submit(ages); qs = par(attrs, urls)
+age = fa.result()
+for q in qs: q["Oldest"] = age.get(q["Name"])
+out(qs)
+'
+}
+
+src_queues() {
+    fetch_queues >"$AWSFZ_TMP/q.json" || return 1
+    jqf -r --arg only "${DLQ_ONLY:-}" '
+      def secs: if . == null then "-" elif . >= 86400 then "\(. / 86400 | floor)d" elif . >= 3600 then "\(. / 3600 | floor)h"
+                elif . >= 60 then "\(. / 60 | floor)m" else "\(. | floor)s" end;
+      ([.[] | .A.RedrivePolicy // empty | fromjson | .deadLetterTargetArn]) as $dlqs
+      | .[] | .A as $a | (.Oldest // 0) as $old | ($a.QueueArn as $arn | $dlqs | index($arn) != null) as $isdlq
+      | select($only == "" or $isdlq)
+      | ($a.ApproximateNumberOfMessages // "0" | tonumber) as $vis
+      | [.Url, .Name,
+         ($vis | tostring | if $isdlq and $vis > 0 then red elif $vis > 1000 then orange else . end),
+         ($a.ApproximateNumberOfMessagesNotVisible // "0"), ($a.ApproximateNumberOfMessagesDelayed // "0"),
+         (.Oldest | secs | if $old > 3600 then orange else . end),
+         (if $isdlq then "dlq" | purple elif $a.RedrivePolicy then "->" + ($a.RedrivePolicy | fromjson | .deadLetterTargetArn | split(":")[-1]) else "-" end),
+         (if $a.FifoQueue == "true" then "fifo" else "-" end),
+         (if $a.KmsMasterKeyId then "kms" elif $a.SqsManagedSseEnabled == "true" then "sse-sqs" else "none" | orange end),
+         ($a.MessageRetentionPeriod // "0" | tonumber | secs), $vis] | @tsv' "$AWSFZ_TMP/q.json" \
+      | if [ -n "${DLQ_ONLY:-}" ]; then sort -t$'\t' -k11,11nr -k2,2f; else sort -t$'\t' -k2,2f; fi | cut -f1-10
+}
+H_Q=$'QUEUE\tVISIBLE\tIN_FLIGHT\tDELAYED\tOLDEST\tDLQ\tFIFO\tENCRYPTION\tRETENTION'
+
+qjson() {
+    [ -s "$AWSFZ_TMP/q.json" ] || fetch_queues >"$AWSFZ_TMP/q.json"
+    jq --arg u "$1" '.[] | select(.Url == $u)' "$AWSFZ_TMP/q.json"
+}
+prev_queue() {
+    local j; j="$(qjson "$1")"
+    jqf -r '.A as $a | {Queue: .Name, URL: .Url, ARN: $a.QueueArn,
+        Visible: $a.ApproximateNumberOfMessages, InFlight: $a.ApproximateNumberOfMessagesNotVisible, Delayed: $a.ApproximateNumberOfMessagesDelayed,
+        "Oldest message (s)": .Oldest, FIFO: ($a.FifoQueue // "false"), ContentDedup: $a.ContentBasedDeduplication,
+        VisibilityTimeout: "\($a.VisibilityTimeout)s", Retention: "\($a.MessageRetentionPeriod | tonumber / 86400 * 10 | floor / 10) days",
+        Delay: "\($a.DelaySeconds)s", ReceiveWait: "\($a.ReceiveMessageWaitTimeSeconds)s", MaxMessage: (($a.MaximumMessageSize // "0") | tonumber | hb),
+        Encryption: (if $a.KmsMasterKeyId then "KMS \($a.KmsMasterKeyId)" elif $a.SqsManagedSseEnabled == "true" then "SSE-SQS" else "none" end),
+        RedrivePolicy: ($a.RedrivePolicy // null | if . then fromjson | "DLQ \(.deadLetterTargetArn | split(":")[-1]) after \(.maxReceiveCount) receives" else null end),
+        RedriveAllow: ($a.RedriveAllowPolicy // null), Created: ($a.CreatedTimestamp // "0" | tonumber | todate | d),
+        Modified: ($a.LastModifiedTimestamp // "0" | tonumber | todate | d)} | kv' <<<"$j"
+    local arn; arn="$(jq -r '.A.QueueArn' <<<"$j")"
+    local src; src="$(jq -r --arg a "$arn" '.[] | select((.A.RedrivePolicy // "{}" | fromjson | .deadLetterTargetArn) == $a) | "  " + .Name' "$AWSFZ_TMP/q.json")"
+    [ -n "$src" ] && { section "Dead-letter queue for"; printf '%s\n' "$src"; }
+    jq -e '.A.Policy' <<<"$j" >/dev/null 2>&1 && {
+        section "Access policy principals"
+        jq -r '.A.Policy | fromjson | .Statement[] | "  \(.Effect) \(.Principal | if type == "object" then (to_entries | map("\(.key)=\(.value | if type == "array" then join(",") else . end)") | join(" ")) else tostring end) \(.Action | if type == "array" then join(",") else . end)"' <<<"$j"
+    }
+}
+qurl() { printf '%s' "$1"; }
+
+purge() {
+    local name="${1##*/}" n
+    n="$(qjson "$1" | jq -r '.A.ApproximateNumberOfMessages')"
+    awsfz_confirm_typed "PURGE $name: deletes all ~$n visible messages (and in-flight ones). Cannot be undone." "$name" || { awsfz_pause; return; }
+    awsj sqs purge-queue --queue-url "$1" >/dev/null && ok "purge started for $name (takes up to 60s)"
+    awsfz_pause
+    rm -f "$AWSFZ_TMP/rows.src_queues"
+}
+
+queues() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_Q" src_queues; return; fi
+    while awsfz_pick --source src_queues --header "$H_Q" --title "SQS${DLQ_ONLY:+ DLQs}" --preview prev_queue --copy qurl \
+            --expect ctrl-x --keys "enter: details · ctrl-y: copy URL · ctrl-x: purge"; do
+        case "$PICK_KEY" in
+            ctrl-x) purge "$PICK_ID" ;;
+            *) prev_queue "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        dlq|dlqs) shift; export DLQ_ONLY=1; queues "$@" ;;
+        *) queues "$@" ;;
+    esac
+}
+awsfz_run "$@"

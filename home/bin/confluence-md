@@ -1,0 +1,746 @@
+#!/usr/bin/env python3
+"""confluence-md — Confluence storage format (XHTML) <-> Markdown, for confluence-fzf. stdlib only.
+
+  confluence-md to-md   PAGE.xml OUT.md MAP.json    page -> Markdown (+ a map used to save it back)
+  confluence-md to-xml  IN.md MAP.json              edited Markdown -> storage format on stdout
+  confluence-md to-xml  IN.md                       new page / comment (no map)
+  confluence-md check   PAGE.xml...                 how well each page survives an edit
+
+Saving is block-preserving: every block (paragraph, heading, table, list, macro…) you did not
+change goes back as its ORIGINAL XHTML, byte for byte. Only edited or new blocks are rebuilt
+from Markdown, so macros, colours and layout you never touched cannot be damaged.
+
+Markdown used:  # headings · **bold** *italic* ~~strike~~ `code` [text](url) · - / 1. lists
+  (nested by indent) · - [ ] / - [x] tasks · | pipe | tables | (<br> = line break in a cell)
+  ``` fences (```mermaid = Mermaid diagram macro) · > quotes · > [!info] / [!note] / [!warning]
+  / [!tip] panels · --- rule · a line ending in \\ = line break.
+Things Markdown cannot show are tokens:  ⟦3 status: HIGH⟧  ⟦7 link: Some page⟧  ⟦9 macro: children⟧
+  Keep, move or delete them; the text after the number is a label (for status and date you
+  may change it: ⟦3 status: DONE⟧ renames the lozenge).
+"""
+import sys, re, json, html, difflib
+from html.parser import HTMLParser
+
+PANELS = ("info", "note", "warning", "tip", "panel")
+FENCE_MACROS = {"code": None, "mermaiddiagram": "mermaid", "mermaid": "mermaid", "mermaid-cloud": "mermaid", "noformat": "text"}
+BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "table", "blockquote", "pre", "hr",
+              "div", "ac:layout", "ac:task-list", "ac:adf-extension", "section"}
+VOID = {"br", "hr", "img", "col", "input", "meta", "link"}
+TOKEN_RE = re.compile(r"⟦(\d+)(?: ([^⟧]*))?⟧")
+
+
+class CData(str):
+    pass
+
+
+class Node:
+    __slots__ = ("tag", "attrs", "kids", "start", "end", "parent")
+
+    def __init__(self, tag, attrs, start, parent):
+        self.tag, self.attrs, self.kids, self.start, self.end, self.parent = tag, attrs, [], start, None, parent
+
+    def attr(self, k, d=None):
+        for a, v in self.attrs:
+            if a == k:
+                return v
+        return d
+
+    def text(self):
+        return "".join(k if isinstance(k, str) else k.text() for k in self.kids)
+
+    def find(self, tag):
+        for k in self.kids:
+            if isinstance(k, Node):
+                if k.tag == tag:
+                    return k
+                f = k.find(tag)
+                if f is not None:
+                    return f
+        return None
+
+    def elems(self):
+        return [k for k in self.kids if isinstance(k, Node)]
+
+
+class Parser(HTMLParser):
+    def __init__(self, src):
+        super().__init__(convert_charrefs=True)
+        self.src = src
+        self.lines = [0] + [m.end() for m in re.finditer("\n", src)]
+        self.root = Node("#root", [], 0, None)
+        self.cur = self.root
+
+    def off(self):
+        l, c = self.getpos()
+        return self.lines[l - 1] + c
+
+    def handle_starttag(self, tag, attrs):
+        n = Node(tag, attrs, self.off(), self.cur)
+        self.cur.kids.append(n)
+        if tag in VOID:
+            n.end = n.start + len(self.get_starttag_text())
+        else:
+            self.cur = n
+
+    def handle_startendtag(self, tag, attrs):
+        n = Node(tag, attrs, self.off(), self.cur)
+        n.end = n.start + len(self.get_starttag_text())
+        self.cur.kids.append(n)
+
+    def handle_endtag(self, tag):
+        n = self.cur
+        while n is not self.root and n.tag != tag:
+            n = n.parent
+        if n is self.root:
+            return
+        here = self.off()
+        m = self.cur
+        while m is not n:
+            m.end = here
+            m = m.parent
+        n.end = self.src.index(">", here) + 1
+        self.cur = n.parent
+
+    def handle_data(self, d):
+        self.cur.kids.append(d)
+
+    def unknown_decl(self, d):
+        if d.startswith("CDATA["):
+            self.cur.kids.append(CData(d[6:]))
+
+
+def parse(src):
+    p = Parser(src)
+    p.feed(src)
+    p.close()
+    n = p.cur
+    while n is not None:
+        if n.end is None:
+            n.end = len(src)
+        n = n.parent
+    return p.root
+
+
+# ---------------------------------------------------------------- storage -> markdown
+class ToMd:
+    def __init__(self, src, raws=None):
+        self.src = src
+        self.raws = raws if raws is not None else []
+
+    def raw(self, n):
+        return self.src[n.start:n.end]
+
+    def token(self, n, label):
+        self.raws.append(self.raw(n))
+        label = re.sub(r"\s+", " ", label.replace("⟦", "[").replace("⟧", "]")).strip()[:60]
+        return "⟦%d %s⟧" % (len(self.raws) - 1, label) if label else "⟦%d⟧" % (len(self.raws) - 1)
+
+    @staticmethod
+    def esc(t, cell=False):
+        t = t.replace("\\", "\\\\").replace("`", "\\`").replace("*", "\\*").replace("⟦", "\\⟦")
+        t = t.replace("](", "\\](")
+        t = re.sub(r"~(?=~)|(?<=~)~", r"\\~", t)
+        t = re.sub(r"<(?=[A-Za-z/])", r"\\<", t)
+        t = re.sub(r"(?:(?<![A-Za-z0-9])_|_(?![A-Za-z0-9]))", r"\\_", t)
+        if cell:
+            t = t.replace("|", "\\|")
+        return t
+
+    def macro_label(self, n):
+        name = n.attr("ac:name", "?")
+        params = {p.attr("ac:name"): p.text() for p in n.elems() if p.tag == "ac:parameter"}
+        if name == "status":
+            return "status: " + params.get("title", "")
+        if name == "jira":
+            return "jira: " + params.get("key", params.get("jqlQuery", ""))
+        if name == "anchor":
+            return "anchor: " + params.get("", "")
+        return "macro: " + name
+
+    def link_label(self, n):
+        pg, us, at = n.find("ri:page"), n.find("ri:user"), n.find("ri:attachment")
+        body = n.find("ac:link-body") or n.find("ac:plain-text-link-body")
+        txt = body.text().strip() if body is not None else ""
+        if us is not None:
+            return "@" + (txt or "user")
+        if at is not None:
+            return "file: " + (txt or at.attr("ri:filename", ""))
+        if pg is not None:
+            return "link: " + (txt or pg.attr("ri:content-title", ""))
+        return "link: " + txt
+
+    def inline(self, kids, cell=False, pre=False):
+        out = []
+        for k in kids:
+            if isinstance(k, str):
+                t = k if pre else re.sub(r"\s+", " ", k)
+                out.append(self.esc(t, cell))
+                continue
+            t = k.tag
+            if t in ("strong", "b"):
+                out.append(self.wrap("**", self.inline(k.kids, cell)))
+            elif t in ("em", "i"):
+                out.append(self.wrap("*", self.inline(k.kids, cell)))
+            elif t in ("s", "del", "strike"):
+                out.append(self.wrap("~~", self.inline(k.kids, cell)))
+            elif t == "code":
+                c = re.sub(r"\s+", " ", k.text())
+                if c:
+                    ticks = "`" * (max([len(r) for r in re.findall("`+", c)] + [0]) + 1)
+                    pad = " " if c.startswith("`") or c.endswith("`") else ""
+                    out.append(ticks + pad + c + pad + ticks)
+            elif t == "a":
+                href, label = k.attr("href", ""), self.inline(k.kids, cell).strip()
+                if not href:
+                    out.append(label)
+                elif label in ("", href, self.esc(href, cell)):
+                    out.append("<%s>" % href)
+                else:
+                    out.append("[%s](%s)" % (label, href.replace(" ", "%20").replace(")", "%29")))
+            elif t == "br":
+                out.append("<br>" if cell else "\\\n")
+            elif t == "time":
+                out.append(self.token(k, "date: " + k.attr("datetime", "")))
+            elif t == "ac:structured-macro":
+                out.append(self.token(k, self.macro_label(k)))
+            elif t == "ac:link":
+                out.append(self.token(k, self.link_label(k)))
+            elif t == "ac:emoticon":
+                out.append(self.token(k, ":" + k.attr("ac:name", "") + ":"))
+            elif t == "ac:image":
+                at = k.find("ri:attachment")
+                out.append(self.token(k, "image: " + (at.attr("ri:filename", "") if at is not None else "")))
+            elif t in BLOCK_TAGS or ":" in t:
+                out.append(self.token(k, t.replace("ac:", "")))
+            else:   # span, u, sub, sup, font, ac:inline-comment-marker …
+                out.append(self.inline(k.kids, cell, pre))
+        return "".join(out)
+
+    @staticmethod
+    def wrap(m, s):
+        if not s.strip():
+            return s
+        lead, core, trail = re.match(r"^(\s*)(.*?)(\s*)$", s, re.S).groups()
+        return lead + m + core + m + trail
+
+    @staticmethod
+    def guard_lines(s):   # a paragraph line must not read as another block
+        return "\n".join(re.sub(r"^(\s*)(#{1,6}\s|[-+*]\s|\d+[.)]\s|>|\||```|~~~|---|___|\[!)", r"\1\\\2", l)
+                         for l in s.split("\n"))
+
+    def para(self, kids):
+        s = self.inline(kids).strip()
+        s = re.sub(r"[ \t]*\\\n[ \t]*", "\\\n", s)
+        s = re.sub(r"(\\\n)+$", "", s)
+        return self.guard_lines(s)
+
+    def fence(self, body, info):
+        n = max([len(r) for r in re.findall(r"^`{3,}", body, re.M)] + [2]) + 1
+        return "`" * n + info + "\n" + body.strip("\n") + "\n" + "`" * n
+
+    def block(self, n):
+        """markdown for one block element; "" for empty; a token when Markdown cannot show it"""
+        t = n.tag
+        if re.fullmatch(r"h[1-6]", t):
+            s = self.inline(n.kids).replace("\\\n", " ").strip()
+            return "#" * int(t[1]) + " " + s if s else ""
+        if t == "p":
+            return self.para(n.kids)
+        if t in ("ul", "ol"):
+            return self.list(n, "")
+        if t == "ac:task-list":
+            return self.tasks(n, "")
+        if t == "table":
+            return self.table(n) or self.token(n, "table (edit in the browser)")
+        if t == "blockquote":
+            return self.quote(self.blocks(n.kids))
+        if t == "hr":
+            return "---"
+        if t == "pre":
+            return self.fence(n.text(), "")
+        if t == "ac:structured-macro":
+            name = n.attr("ac:name", "")
+            body = n.find("ac:plain-text-body")
+            if name in FENCE_MACROS and body is not None:
+                lang = FENCE_MACROS[name]
+                if lang is None:
+                    lp = [p for p in n.elems() if p.tag == "ac:parameter" and p.attr("ac:name") == "language"]
+                    lang = lp[0].text() if lp else ""
+                return self.fence(body.text(), lang)
+            rich = n.find("ac:rich-text-body")
+            if name in PANELS and rich is not None:
+                title = [p.text() for p in n.elems() if p.tag == "ac:parameter" and p.attr("ac:name") == "title"]
+                inner = self.blocks(rich.kids)
+                return self.quote("[!%s]%s" % (name, (" " + title[0]) if title else "") + ("\n" + inner if inner else ""))
+            return self.token(n, self.macro_label(n))
+        if t in BLOCK_TAGS or ":" in t:
+            return self.token(n, t.replace("ac:", "") + " (edit in the browser)")
+        return self.para([n])
+
+    @staticmethod
+    def quote(s):
+        return "\n".join("> " + l if l else ">" for l in s.split("\n"))
+
+    def blocks(self, kids):
+        parts, run = [], []
+        for k in kids + [None]:
+            if k is None or (isinstance(k, Node) and (k.tag in BLOCK_TAGS or k.tag == "ac:structured-macro")):
+                if run:
+                    p = self.para(run)
+                    if p:
+                        parts.append(p)
+                    run = []
+                if k is not None:
+                    b = self.block(k)
+                    if b:
+                        parts.append(b)
+            else:
+                run.append(k)
+        return "\n>\n".join(parts) if False else "\n\n".join(parts)
+
+    def item_text(self, li, indent):
+        parts, run, subs = [], [], []
+        for c in li.kids + [None]:
+            if c is None or (isinstance(c, Node) and c.tag in ("p", "ul", "ol", "ac:task-list")):
+                if run:
+                    s = self.inline(run).strip()
+                    if s:
+                        parts.append(s)
+                    run = []
+                if c is None:
+                    break
+                if c.tag == "p":
+                    s = self.inline(c.kids).strip()
+                    if s:
+                        parts.append(s)
+                elif c.tag == "ac:task-list":
+                    subs.append(self.tasks(c, indent))
+                else:
+                    subs.append(self.list(c, indent))
+            else:
+                run.append(c)
+        txt = re.sub(r"[ \t]*\\\n[ \t]*", "\\\n", "\\\n".join(parts))
+        txt = re.sub(r"(\\\n)+$", "", txt)
+        return txt.replace("\n", "\n" + indent), subs
+
+    def list(self, n, indent):
+        lines, i = [], int(n.attr("start", "1") or 1)
+        for li in n.elems():
+            if li.tag != "li":
+                continue
+            marker = "- " if n.tag == "ul" else "%d. " % i
+            i += 1
+            txt, subs = self.item_text(li, indent + " " * len(marker))
+            if re.match(r"\[[ xX]\] ", txt):
+                txt = "\\" + txt
+            lines.append(indent + marker + txt)
+            lines += [s for s in subs if s]
+        return "\n".join(lines)
+
+    def tasks(self, n, indent):
+        lines = []
+        for task in n.elems():
+            if task.tag != "ac:task":
+                continue
+            st, body = task.find("ac:task-status"), task.find("ac:task-body")
+            done = st is not None and st.text().strip() == "complete"
+            txt, subs = self.item_text(body, indent + "      ") if body is not None else ("", [])
+            lines.append(indent + ("- [x] " if done else "- [ ] ") + txt)
+            lines += [s for s in subs if s]
+        return "\n".join(lines)
+
+    def table(self, t):
+        rows = []
+        def collect(n):
+            for k in n.elems():
+                if k.tag == "tr":
+                    rows.append(k)
+                elif k.tag in ("tbody", "thead", "tfoot"):
+                    collect(k)
+        collect(t)
+        if not rows:
+            return None
+        grid, heads = [], []
+        for r in rows:
+            cells = [c for c in r.elems() if c.tag in ("td", "th")]
+            if any(int(c.attr("colspan", "1") or 1) > 1 or int(c.attr("rowspan", "1") or 1) > 1 for c in cells):
+                return None
+            line = []
+            for c in cells:
+                parts = []
+                for k in c.kids:
+                    if isinstance(k, Node) and k.tag == "p":
+                        parts.append(self.inline(k.kids, cell=True).strip())
+                    else:
+                        s = self.inline([k], cell=True).strip()
+                        if s:
+                            parts.append(s)
+                line.append("<br>".join(p for p in parts if p) or "")
+            grid.append(line)
+            heads.append(bool(cells) and all(c.tag == "th" for c in cells))
+        w = max(len(r) for r in grid)
+        grid = [r + [""] * (w - len(r)) for r in grid]
+        if heads[0]:
+            head, body = grid[0], grid[1:]
+        else:
+            head, body = [""] * w, grid
+        row = lambda r: "| " + " | ".join(r) + " |"
+        return "\n".join([row(head), "|" + "|".join([" --- "] * w) + "|"] + [row(r) for r in body])
+
+    def document(self, root):
+        """top-level blocks: [[markdown, original xml], …]; empty blocks ride along with a neighbour"""
+        out, carry = [], ""
+        run = []
+        def flush_run():
+            nonlocal carry
+            if not run:
+                return
+            s, e = run[0].start if isinstance(run[0], Node) else None, None
+            md = self.para([k for k in run])
+            xml = "".join(self.raw(k) if isinstance(k, Node) else html.escape(k, quote=False) for k in run)
+            run.clear()
+            if md:
+                out.append([md, carry + xml, len(carry)]); carry = ""
+            else:
+                carry += xml
+        for k in root.kids:
+            if isinstance(k, str):
+                if k.strip():
+                    run.append(k)
+                elif run:
+                    run.append(k)
+                else:
+                    carry += k
+                continue
+            if k.tag not in BLOCK_TAGS and k.tag != "ac:structured-macro":
+                run.append(k)
+                continue
+            flush_run()
+            md = self.block(k)
+            if md.strip():
+                out.append([md, carry + self.raw(k), len(carry)]); carry = ""
+            else:
+                carry += self.raw(k)
+        flush_run()
+        if carry:
+            if out:
+                out[-1][1] += carry
+            else:
+                out.append(["", carry, 0])
+        return out
+
+
+# ---------------------------------------------------------------- markdown -> storage
+ESCAPABLE = "\\`*_{}[]()#+-.!|<>~⟦"
+PANEL_RE = re.compile(r"^\[!(%s)\]\s*(.*)$" % "|".join(PANELS), re.I)
+ITEM_RE = re.compile(r"^(\s*)([-+*]|\d+[.)])\s+(.*)$")
+
+
+class ToXml:
+    def __init__(self, raws, blocks=()):
+        self.raws = raws
+        ids = [int(x) for b in blocks for x in re.findall(r"<ac:task-id>(\d+)</ac:task-id>", b[1])]
+        self.task_id = max(ids + [0])
+
+    # inline ------------------------------------------------------------
+    def inl(self, s):
+        store = []
+        def keep(x):
+            store.append(x)
+            return "\x00%d\x00" % (len(store) - 1)
+        s = re.sub(r"\\([%s])" % re.escape(ESCAPABLE), lambda m: keep(html.escape(m.group(1), quote=False)), s)
+        s = re.sub(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)",
+                   lambda m: keep("<code>%s</code>" % html.escape(m.group(2)[1:-1] if m.group(2).startswith(" ") and m.group(2).endswith(" ") and m.group(2).strip() else m.group(2), quote=False)), s)
+        s = TOKEN_RE.sub(lambda m: keep(self.token(m)), s)
+        s = re.sub(r"<(https?://[^>\s]+)>", lambda m: keep('<a href="%s">%s</a>' % (html.escape(m.group(1)), html.escape(m.group(1), quote=False))), s)
+        s = re.sub(r"<br\s*/?>", lambda m: keep("<br />"), s, flags=re.I)
+        s = re.sub(r"\[((?:[^\[\]]|\x00\d+\x00)*)\]\(([^)\s]+)\)",
+                   lambda m: keep('<a href="%s">%s</a>' % (html.escape(self.unstore(m.group(2), store, plain=True)), self.unstore(self.emph(html.escape(m.group(1), quote=False)), store))), s)
+        s = re.sub(r"(?<![\w/\"'=])(https?://[^\s<>\x00]+[^\s<>\x00.,;:!?)\]'\"])", lambda m: keep('<a href="%s">%s</a>' % (html.escape(m.group(1)), html.escape(m.group(1), quote=False))), s)
+        s = self.emph(html.escape(s, quote=False))
+        return self.unstore(s, store)
+
+    @staticmethod
+    def emph(s):
+        s = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*", r"<strong>\1</strong>", s)
+        s = re.sub(r"(?<![\w])__(?=\S)(.+?)(?<=\S)__(?![\w])", r"<strong>\1</strong>", s)
+        s = re.sub(r"~~(?=\S)(.+?)(?<=\S)~~", r"<s>\1</s>", s)
+        s = re.sub(r"\*(?=\S)(.+?)(?<=\S)\*", r"<em>\1</em>", s)
+        s = re.sub(r"(?<![\w])_(?=\S)(.+?)(?<=\S)_(?![\w])", r"<em>\1</em>", s)
+        return s
+
+    @staticmethod
+    def unstore(s, store, plain=False):
+        for _ in range(6):
+            if "\x00" not in s:
+                break
+            s = re.sub(r"\x00(\d+)\x00", lambda m: store[int(m.group(1))], s)
+        return html.unescape(s) if plain else s
+
+    def token(self, m):
+        i, label = int(m.group(1)), (m.group(2) or "")
+        if i >= len(self.raws):
+            return html.escape(m.group(0), quote=False)
+        raw = self.raws[i]
+        if raw.startswith('<ac:structured-macro ac:name="status"') and label.startswith("status: "):
+            new = html.escape(label[8:].strip(), quote=False)
+            raw = re.sub(r'(<ac:parameter ac:name="title">)(.*?)(</ac:parameter>)', lambda x: x.group(1) + new + x.group(3), raw, count=1)
+        elif raw.startswith("<time") and label.startswith("date: "):
+            new = label[6:].strip()
+            if re.fullmatch(r"\d{4}-\d{2}-\d{2}", new):
+                raw = re.sub(r'datetime="[^"]*"', 'datetime="%s"' % new, raw, count=1)
+        return raw
+
+    # blocks ------------------------------------------------------------
+    @staticmethod
+    def split(md):
+        """markdown -> [(text, kind)], splitting exactly where to-md put blank lines"""
+        lines, out, i = md.split("\n"), [], 0
+        while i < len(lines):
+            l = lines[i]
+            if not l.strip():
+                i += 1
+                continue
+            f = re.match(r"^\s*(`{3,}|~{3,})", l)
+            if f:
+                j = i + 1
+                while j < len(lines) and not re.match(r"^\s*%s%s*\s*$" % (re.escape(f.group(1)), f.group(1)[0]), lines[j]):
+                    j += 1
+                out.append(("\n".join(lines[i:j + 1]), "fence"))
+                i = j + 1
+                continue
+            j = i
+            while j < len(lines) and lines[j].strip() and not (j > i and re.match(r"^\s*(`{3,}|~{3,})", lines[j])):
+                j += 1
+            group = lines[i:j]
+            i = j
+            while group:   # headings / rules typed straight before or after other text become their own blocks
+                k = next((n for n, g in enumerate(group) if re.match(r"^(#{1,6}\s|(---+|\*\*\*+|___+)\s*$)", g)), None)
+                if k is None:
+                    out.append(("\n".join(group), ToXml.kind(group[0])))
+                    break
+                if k > 0:
+                    out.append(("\n".join(group[:k]), ToXml.kind(group[0])))
+                out.append((group[k], "heading" if group[k].startswith("#") else "hr"))
+                group = group[k + 1:]
+        return out
+
+    @staticmethod
+    def kind(first):
+        if first.startswith(">"):
+            m = PANEL_RE.match(first.lstrip(">").strip())
+            return "panel:" + m.group(1).lower() if m else "quote"
+        if first.startswith("|"):
+            return "table"
+        if ITEM_RE.match(first):
+            return "list"
+        return "para"
+
+    def block(self, text, kind, inherit=None):
+        if kind == "heading":
+            m = re.match(r"^(#{1,6})\s+(.*?)\s*#*\s*$", text)
+            return "<h%d>%s</h%d>" % (len(m.group(1)), self.inl(m.group(2)), len(m.group(1)))
+        if kind == "hr":
+            return "<hr />"
+        if kind == "fence":
+            return self.fence(text, inherit)
+        if kind == "table":
+            return self.table(text, inherit)
+        if kind == "list":
+            return self.list(text.split("\n"))
+        if kind == "quote" or kind.startswith("panel:"):
+            body = "\n".join(re.sub(r"^> ?", "", l) for l in text.split("\n"))
+            if kind == "quote":
+                return "<blockquote>%s</blockquote>" % self.doc(body)
+            first, _, rest = body.partition("\n")
+            m = PANEL_RE.match(first.strip())
+            name, title = m.group(1).lower(), m.group(2).strip()
+            inner = self.doc(rest) or "<p />"
+            if inherit and inherit.startswith('<ac:structured-macro ac:name="%s"' % name) and "<ac:rich-text-body>" in inherit:
+                head = inherit[:inherit.index("<ac:rich-text-body>")]
+                head = re.sub(r'<ac:parameter ac:name="title">.*?</ac:parameter>', lambda x: '<ac:parameter ac:name="title">%s</ac:parameter>' % html.escape(title, quote=False) if title else "", head)
+                if title and 'ac:name="title"' not in head:
+                    head = head.replace(">", '><ac:parameter ac:name="title">%s</ac:parameter>' % html.escape(title, quote=False), 1)
+                return head + "<ac:rich-text-body>" + inner + "</ac:rich-text-body></ac:structured-macro>"
+            t = '<ac:parameter ac:name="title">%s</ac:parameter>' % html.escape(title, quote=False) if title else ""
+            return '<ac:structured-macro ac:name="%s" ac:schema-version="1">%s<ac:rich-text-body>%s</ac:rich-text-body></ac:structured-macro>' % (name, t, inner)
+        # paragraph; a token alone on its line that holds a block keeps its own element
+        m = TOKEN_RE.fullmatch(text.strip())
+        if m and int(m.group(1)) < len(self.raws):
+            raw = self.raws[int(m.group(1))]
+            tag = re.match(r"<([\w:-]+)", raw)
+            if tag and (tag.group(1) in BLOCK_TAGS or (tag.group(1) == "ac:structured-macro" and not re.match(r'<ac:structured-macro ac:name="(status|jira|anchor)"', raw))):
+                return self.token(m)
+        return "<p>%s</p>" % self.lines_inl(text.split("\n"))
+
+    def lines_inl(self, lines):
+        out = []
+        for n, l in enumerate(lines):
+            hard = l.endswith("\\") and not l.endswith("\\\\")
+            l = l[:-1] if hard else l
+            l = l.strip() if not hard else l.lstrip()
+            out.append(self.inl(l))
+            if n < len(lines) - 1:
+                out.append("<br />" if hard or l.endswith("  ") else " ")
+        return "".join(out).strip()
+
+    def fence(self, text, inherit):
+        lines = text.split("\n")
+        info = re.sub(r"^\s*[`~]+", "", lines[0]).strip()
+        body = "\n".join(lines[1:-1] if len(lines) > 1 and re.match(r"^\s*[`~]{3,}\s*$", lines[-1]) else lines[1:])
+        cdata = "<![CDATA[%s]]>" % body.replace("]]>", "]]]]><![CDATA[>")
+        lang = info.split()[0] if info else ""
+        if inherit and "<ac:plain-text-body>" in inherit:
+            name = re.match(r'<ac:structured-macro ac:name="([^"]*)"', inherit)
+            name = name.group(1) if name else ""
+            was = FENCE_MACROS.get(name, "?")
+            if was is None:
+                lp = re.search(r'<ac:parameter ac:name="language">(.*?)</ac:parameter>', inherit)
+                was = lp.group(1) if lp else ""
+            if was == lang:
+                return re.sub(r"<ac:plain-text-body>.*</ac:plain-text-body>", lambda x: "<ac:plain-text-body>%s</ac:plain-text-body>" % cdata, inherit, count=1, flags=re.S)
+        if lang == "mermaid":
+            return '<ac:structured-macro ac:name="mermaiddiagram" ac:schema-version="1"><ac:plain-text-body>%s</ac:plain-text-body></ac:structured-macro>' % cdata
+        p = '<ac:parameter ac:name="language">%s</ac:parameter>' % html.escape(lang, quote=False) if lang else ""
+        return '<ac:structured-macro ac:name="code" ac:schema-version="1">%s<ac:plain-text-body>%s</ac:plain-text-body></ac:structured-macro>' % (p, cdata)
+
+    def cells(self, line):
+        line = line.strip()
+        line = line[1:] if line.startswith("|") else line
+        line = line[:-1] if line.endswith("|") and not line.endswith("\\|") else line
+        return [c.strip() for c in re.split(r"(?<!\\)\|", line)]
+
+    def table(self, text, inherit):
+        rows = [self.cells(l) for l in text.split("\n") if l.strip()]
+        if len(rows) > 1 and all(re.fullmatch(r":?-{1,}:?", c) for c in rows[1] if c):
+            head, body = rows[0], rows[2:]
+        else:
+            head, body = None, rows
+        def cell(tag, c):
+            c = c.replace("\\|", "|")
+            parts = re.split(r"<br\s*/?>", c, flags=re.I)
+            return "<%s>%s</%s>" % (tag, "".join("<p>%s</p>" % self.inl(p.strip()) for p in parts) if c else "<p />", tag)
+        out = []
+        if head and any(head):
+            out.append("<tr>%s</tr>" % "".join(cell("th", c) for c in head))
+        for r in body:
+            out.append("<tr>%s</tr>" % "".join(cell("td", c) for c in r))
+        start = "<table>"
+        if inherit:
+            m = re.match(r"<table[^>]*>", inherit)
+            if m:
+                start = m.group(0)
+        return "%s<tbody>%s</tbody></table>" % (start, "".join(out))
+
+    def list(self, lines):
+        items = []   # [indent, marker, text]
+        for l in lines:
+            m = ITEM_RE.match(l)
+            if m:
+                items.append([len(m.group(1).expandtabs(4)), m.group(2), m.group(3)])
+            elif items:
+                items[-1][2] += "\n" + l.strip()
+            else:
+                items.append([0, "-", l.strip()])
+        out, i = self.build(items, 0)
+        return out
+
+    def build(self, items, i):
+        indent, ordered = items[i][0], items[i][1][0].isdigit()
+        tasks = all(re.match(r"\[[ xX]\]( |$)", it[2]) for it in items[i:] if it[0] == indent)
+        parts = []
+        while i < len(items) and items[i][0] >= indent:
+            if items[i][0] > indent:   # deeper: nested list in the previous item
+                sub, i = self.build(items, i)
+                parts[-1] = parts[-1][:-len("</li>") if not tasks else -len("</ac:task-body></ac:task>")] + sub + ("</li>" if not tasks else "</ac:task-body></ac:task>")
+                continue
+            if (items[i][1][0].isdigit()) != ordered and parts:
+                break
+            text = items[i][2]
+            if tasks:
+                self.task_id += 1
+                n = self.task_id
+                done = text[1] in "xX"
+                body = self.lines_inl(text[3:].strip().split("\n"))
+                parts.append("<ac:task><ac:task-id>%d</ac:task-id><ac:task-status>%s</ac:task-status><ac:task-body>%s</ac:task-body></ac:task>"
+                             % (n, "complete" if done else "incomplete", body))
+            else:
+                parts.append("<li><p>%s</p></li>" % self.lines_inl(text.split("\n")))
+            i += 1
+        if tasks:
+            return "<ac:task-list>%s</ac:task-list>" % "".join(parts), i
+        tag = "ol" if ordered else "ul"
+        return "<%s>%s</%s>" % (tag, "".join(parts), tag), i
+
+    def doc(self, md, blocks=None):
+        new = self.split(md)
+        if not blocks:
+            return "".join(self.block(t, k) for t, k in new)
+        old_md = [b[0] for b in blocks]
+        old_kinds = [self.split(b[0])[0][1] if b[0] else "" for b in blocks]
+        out = []
+        sm = difflib.SequenceMatcher(None, old_md, [t for t, _ in new], autojunk=False)
+        for op, i1, i2, j1, j2 in sm.get_opcodes():
+            if op == "equal":
+                out += [blocks[i][1] for i in range(i1, i2)]
+            elif op == "delete":
+                out += [re.sub(r"(?s)^.*$", "", "") for _ in range(i1, i2)]
+            else:
+                pool = list(range(i1, i2)) if op == "replace" else []
+                for j in range(j1, j2):
+                    t, k = new[j]
+                    match = next((i for i in pool if old_kinds[i] == k), None)
+                    if match is not None:
+                        pool.remove(match)
+                    if match is None:
+                        out.append(self.block(t, k))
+                    else:
+                        b = blocks[match]
+                        cut = b[2] if len(b) > 2 else 0
+                        out.append(b[1][:cut] + self.block(t, k, b[1][cut:]))
+        return "".join(out)
+
+
+# ---------------------------------------------------------------- cli
+def to_md(xml):
+    c = ToMd(xml)
+    blocks = c.document(parse(xml))
+    md = "\n\n".join(b[0] for b in blocks if b[0])
+    return (md + "\n" if md else ""), {"blocks": blocks, "raws": c.raws}
+
+
+def main(a):
+    if len(a) >= 4 and a[0] == "to-md":
+        xml = open(a[1], encoding="utf-8").read()
+        md, m = to_md(xml)
+        open(a[2], "w", encoding="utf-8").write(md)
+        json.dump(m, open(a[3], "w", encoding="utf-8"))
+    elif len(a) >= 2 and a[0] == "to-xml":
+        md = open(a[1], encoding="utf-8").read()
+        m = json.load(open(a[2], encoding="utf-8")) if len(a) > 2 else {"blocks": [], "raws": []}
+        blocks = [b for b in m["blocks"] if b[0]]
+        lead = "".join(b[1] for b in m["blocks"] if not b[0])
+        sys.stdout.write(lead + ToXml(m["raws"], m["blocks"]).doc(md, blocks))
+    elif len(a) >= 2 and a[0] == "check":
+        bad = 0
+        for f in a[1:]:
+            xml = open(f, encoding="utf-8").read()
+            md, m = to_md(xml)
+            same = ToXml(m["raws"]).doc(md, [b for b in m["blocks"] if b[0]])
+            same = "".join(b[1] for b in m["blocks"] if not b[0]) + same
+            rebuilt = ToXml(m["raws"]).doc(md)          # every block regenerated
+            md2, _ = to_md(rebuilt)
+            md2 = TOKEN_RE.sub("⟦⟧", md2); md1 = TOKEN_RE.sub("⟦⟧", md)
+            diff = [l for l in difflib.unified_diff(md1.split("\n"), md2.split("\n"), lineterm="", n=0) if l[:1] in "+-" and l[:3] not in ("+++", "---")]
+            print("%-40s unchanged→identical:%s  rebuilt→same markdown:%s%s" % (
+                f.rsplit("/", 1)[-1][:40], "yes" if same == xml else "NO", "yes" if not diff else "NO (%d lines)" % len(diff),
+                "" if not diff else "\n    " + "\n    ".join(diff[:6])))
+            bad += (same != xml) + bool(diff)
+        sys.exit(1 if bad else 0)
+    else:
+        sys.stdout.write(__doc__)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# claude-agents — watch the sub-agents a Claude Code session launches, inside tmux.
+#
+#   claude-agents toggle [PANE]   open / close the agents sidebar next to that Claude pane (prefix A)
+#   claude-agents grid   [PANE]   one tiled pane per agent in a new window, each a live stream
+#   claude-agents list   [PANE]   print the agents and exit
+#   claude-agents view DIR        the sidebar itself        claude-agents tail FILE   one stream
+#   claude-agents hook            Claude Code PreToolUse hook (Agent / Task / Workflow): opens the
+#                                 sidebar by itself when Claude launches agents
+#
+# Sidebar:  ● working · ✔ finished · ◌ quiet for 10 min   type, running time, tool calls, and
+#           what it is doing now. Below: the live activity of the selected agent.
+#   j/k or ↑/↓ select · Enter its full stream in a popup · g grid of all agents (new window)
+#   f only working agents · K keep open · q close
+# It closes by itself 20 s after the last agent finishes (not after you pressed a key in it).
+# Tmux option @tm_agents (Alt+m → O): auto (default) · keep (never closes itself) · off.
+#
+# Read-only: it shows the transcripts Claude writes to
+# ~/.claude/projects/<project>/<session>/subagents/ (agent-ID.jsonl + agent-ID.meta.json).
+# Agents run inside Claude; these panes are views, typing in them does not reach an agent.
+set -u
+self=$(readlink -f "$0")
+CDIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+rgb() { local h=${1#\#}; printf '\e[38;2;%d;%d;%dm' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+C_PUR=$(rgb "${TM_PURPLE:-#bd93f9}") C_GRN=$(rgb "${TM_GREEN:-#50fa7b}") C_ORG=$(rgb "${TM_ORANGE:-#ffb86c}")
+C_CYN=$(rgb "${TM_CYAN:-#8be9fd}") C_RED=$(rgb "${TM_RED:-#ff5555}") C_DIM=$(rgb "${TM_COMMENT:-#6272a4}")
+C_BOLD=$'\e[1m' C_REV=$'\e[7m' C_OFF=$'\e[0m'
+STALE=${CLAUDE_AGENTS_STALE:-600}
+
+die() { echo "claude-agents: $*" >&2; exit 1; }
+opt() { tmux show -gqv "$1" 2>/dev/null; }
+dur() { local s=$1; if (( s < 60 )); then printf '%ds' "$s"; elif (( s < 3600 )); then printf '%dm%02ds' $((s / 60)) $((s % 60)); else printf '%dh%02dm' $((s / 3600)) $((s % 3600 / 60)); fi; }
+
+# --- where a pane's Claude keeps its agents ------------------------------------
+pane_dir() {   # pane id → subagents dir of the Claude session running in it ("" if none)
+  local pane=$1 j
+  for j in "$CDIR"/sessions/*.json; do
+    [[ -r $j ]] || continue
+    jq -er --arg p "$pane" 'select((.tmux // "") | endswith("." + $p)) | select(.sessionId and .cwd)
+      | "\(.cwd | gsub("[^A-Za-z0-9]"; "-"))/\(.sessionId)"' "$j" 2>/dev/null | head -1 |
+      { read -r rel && [[ -n $rel ]] && { echo "$CDIR/projects/$rel/subagents"; exit 0; }; exit 1; } && return 0
+  done
+  return 1
+}
+
+# --- one agent → one row -------------------------------------------------------
+# id <TAB> state <TAB> depth <TAB> type <TAB> seconds <TAB> tools <TAB> description <TAB> doing now
+JQ_NOW='
+  def clip(n): if length > n then .[0:n] + "…" else . end;
+  def brief: (.input // {}) as $i
+    | ($i.command // $i.file_path // $i.pattern // $i.query // $i.url // $i.description // $i.prompt // $i.message // $i.skill // ($i | tostring))
+    | tostring | gsub("\\s+"; " ") | clip(160);
+  [inputs | select(.type == "assistant") | .message.content[]?
+    | if .type == "tool_use" then "\(.name): \(brief)" elif .type == "text" and (.text | test("\\S")) then (.text | gsub("\\s+"; " ") | clip(160)) else empty end]
+  | last // ""'
+rows() {   # dir
+  local dir=$1 f id meta state type desc depth start now mt secs tools doing
+  now=$(date +%s)
+  for f in "$dir"/agent-*.jsonl; do
+    [[ -r $f ]] || continue
+    id=${f##*/agent-}; id=${id%.jsonl}; meta="$dir/agent-$id.meta.json"
+    IFS=$'\t' read -r type desc depth state < <(jq -r '[.agentType // "agent", (.description // "" | gsub("[\t\n]"; " ")), (.spawnDepth // 1), (if .finished then "done" else "run" end)] | @tsv' "$meta" 2>/dev/null)
+    type=${type:-agent} depth=${depth:-1} state=${state:-run}
+    start=$(head -c 2000 "$f" | grep -o '"timestamp":"[^"]*"' | head -1 | cut -d'"' -f4)
+    start=$(date -d "${start:-now}" +%s 2>/dev/null || echo "$now")
+    mt=$(stat -c %Y "$f" 2>/dev/null || echo "$now")
+    if [[ $state == "done" ]]; then secs=$((mt - start))
+    else secs=$((now - start)); (( now - mt > STALE )) && state=stale; fi
+    (( secs < 0 )) && secs=0
+    tools=$(grep -c '"type":"tool_use"' "$f" 2>/dev/null); tools=${tools:-0}
+    doing=$(tail -c 150000 "$f" | sed 1d | jq -rn "$JQ_NOW" 2>/dev/null | tr '\t' ' ')
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$id" "$state" "$depth" "$type" "$secs" "$tools" "$desc" "$doing"
+  done | sort -t$'\t' -k1,1n | cut -f2-
+}
+
+# --- one agent's activity as text ------------------------------------------------
+JQ_STREAM='
+  def clip(n): if length > n then .[0:n] + "…" else . end;
+  def brief: (.input // {}) as $i
+    | ($i.command // $i.file_path // $i.pattern // $i.query // $i.url // $i.description // $i.prompt // $i.message // $i.skill // ($i | tostring))
+    | tostring | gsub("\\s+"; " ") | clip(300);
+  select(.type == "assistant" or .type == "user") | (.timestamp // "" | .[11:19]) as $t
+  | if .type == "assistant" then
+      (.message.content[]? |
+        if .type == "tool_use" then "\($dim)\($t)\($off) \($cyn)▸ \(.name)\($off) \(brief)"
+        elif .type == "text" and (.text | test("\\S")) then "\($dim)\($t)\($off) \(.text | sub("\\s+$"; ""))"
+        else empty end)
+    elif (.message.content | type) == "array" then
+      (.message.content[]? | select(.type == "tool_result") |
+        (.content | if type == "array" then map(.text // "") | join("\n") else (. // "") | tostring end) as $r
+        | "         \(if .is_error then $red + "✖ " else $dim + "↳ " end)\($r | split("\n") | length) line(s)\(if .is_error then ": " + ($r | gsub("\\s+"; " ") | clip(200)) else "" end)\($off)")
+    elif (.message.content | type) == "string" and (.message.content | startswith("<system-reminder>") | not) then
+      "\($dim)\($t)\($off) \($pur)task\($off) \(.message.content | gsub("\\s+"; " ") | clip(600))"
+    else empty end'
+JQ_COMPACT='
+  def clip(n): if length > n then .[0:n] + "…" else . end;
+  def brief: (.input // {}) as $i
+    | ($i.command // $i.file_path // $i.pattern // $i.query // $i.url // $i.description // $i.prompt // $i.message // $i.skill // ($i | tostring))
+    | tostring | gsub("\\s+"; " ") | clip(400);
+  select(.type == "assistant" or .type == "user")
+  | if .type == "assistant" then
+      (.message.content[]? |
+        if .type == "tool_use" then "T\t\(.name) \(brief)"
+        elif .type == "text" and (.text | test("\\S")) then "X\t\(.text | gsub("\\s+"; " ") | clip(900))"
+        else empty end)
+    elif (.message.content | type) == "array" then
+      (.message.content[]? | select(.type == "tool_result" and .is_error) |
+        "E\t\(.content | if type == "array" then map(.text // "") | join(" ") else (. // "") | tostring end | gsub("\\s+"; " ") | clip(200))")
+    else empty end'
+compact() {   # width: jsonl on stdin → lines that fit a narrow pane (tools on one line, text wrapped)
+  local w=$1 k t
+  jq -r "$JQ_COMPACT" 2>/dev/null | while IFS=$'\t' read -r k t; do
+    case $k in
+      T) (( ${#t} > w - 2 )) && t="${t:0:w-3}…"; printf '%s▸ %s%s %s\n' "$C_CYN" "${t%% *}" "$C_OFF" "$( [[ $t == *' '* ]] && echo "${t#* }" )" ;;
+      E) t="✖ $t"; (( ${#t} > w )) && t="${t:0:w-1}…"; printf '%s%s%s\n' "$C_RED" "$t" "$C_OFF" ;;
+      X) fold -s -w "$w" <<<"$t" ;;
+    esac
+  done
+}
+stream() {   # jq over stdin (jsonl) → readable lines
+  jq --unbuffered -r --arg dim "$C_DIM" --arg off "$C_OFF" --arg cyn "$C_CYN" --arg red "$C_RED" --arg pur "$C_PUR" "$JQ_STREAM" 2>/dev/null
+}
+
+tail_agent() {   # file: header, everything so far, then follow
+  local f=$1 meta=${1%.jsonl}.meta.json
+  [[ -r $f ]] || die "no such transcript: $f"
+  printf '%s✻ %s%s  %s\n\n' "$C_PUR$C_BOLD" "$(jq -r '.agentType // "agent"' "$meta" 2>/dev/null)" "$C_OFF" \
+    "$(jq -r '[.description // "", .model // ""] | map(select(. != "")) | join(" · ")' "$meta" 2>/dev/null)"
+  tail -n +1 -F "$f" 2>/dev/null | stream &
+  local tp=$!
+  trap 'kill $tp 2>/dev/null; pkill -P $$ 2>/dev/null' EXIT
+  # stop following a while after the agent finished
+  while kill -0 $tp 2>/dev/null; do
+    sleep 2
+    if [[ $(jq -r '.finished // false' "$meta" 2>/dev/null) == true ]]; then
+      sleep 2; printf '\n%s✔ finished%s  %s(q or Enter closes)%s\n' "$C_GRN" "$C_OFF" "$C_DIM" "$C_OFF"; break
+    fi
+  done
+  pkill -P $$ tail 2>/dev/null; kill $tp 2>/dev/null
+  local k; while read -rsn1 k; do [[ -z $k || $k == q ]] && break; done
+}
+
+# --- sidebar ---------------------------------------------------------------------
+view() {   # dir [the Claude pane it belongs to: closes when that pane is gone]
+  local dir=$1 owner=${2:-} sel=0 keep="" only="" idle=0 n=0 k k2 W H i line id state depth type secs tools desc doing
+  local -a R=()
+  [[ $(opt @tm_agents) == keep ]] && keep=1
+  printf '\e[?25l\e[?1049h'; stty -echo 2>/dev/null
+  trap 'printf "\e[?25h\e[?1049l"; stty echo 2>/dev/null' EXIT
+  while :; do
+    [[ -n $owner ]] && ! tmux display -p -t "$owner" '#{pane_id}' >/dev/null 2>&1 && break
+    mapfile -t R < <(rows "$dir" | { [[ -n $only ]] && awk -F'\t' '$2 == "run"' || cat; })
+    n=${#R[@]}; (( sel >= n )) && sel=$(( n ? n - 1 : 0 ))
+    W=$(tput cols 2>/dev/null || echo 44); H=$(tput lines 2>/dev/null || echo 30)
+    local run=0 fin=0 out="" used=0 listmax
+    for line in "${R[@]}"; do [[ $(cut -f2 <<<"$line") == "done" ]] && fin=$((fin + 1)) || run=$((run + 1)); done
+    out+="${C_PUR}${C_BOLD}✻ Agents${C_OFF}  "
+    (( run )) && out+="${C_ORG}● $run working${C_OFF}  "
+    (( fin )) && out+="${C_GRN}✔ $fin done${C_OFF}"
+    (( n )) || out+="${C_DIM}waiting for the first agent…${C_OFF}"
+    out+=$'\e[K\n\e[K\n'; used=2
+    listmax=$(( (H - 8) / 2 )); (( listmax < 1 )) && listmax=1
+    local first=0; (( sel >= listmax )) && first=$(( sel - listmax + 1 ))
+    for (( i = first; i < n && i < first + listmax; i++ )); do
+      IFS=$'\t' read -r id state depth type secs tools desc doing <<<"${R[i]}"
+      local icon pad="" row
+      case $state in run) icon="${C_ORG}●${C_OFF}" ;; done) icon="${C_GRN}✔${C_OFF}" ;; *) icon="${C_DIM}◌${C_OFF}" ;; esac
+      (( depth > 1 )) && pad=$(printf '%*s' $(( (depth - 1) * 2 )) '')
+      row="$pad$type"; local right; right="$(dur "$secs") · $tools"
+      local room=$(( W - 4 - ${#right} )); (( room < 6 )) && room=6
+      if (( i == sel )); then out+=" $icon ${C_REV}${C_BOLD}$(printf '%-*s' "$room" "${row:0:room}")${C_OFF} ${C_DIM}$right${C_OFF}"
+      else out+=" $icon ${C_BOLD}$(printf '%-*s' "$room" "${row:0:room}")${C_OFF} ${C_DIM}$right${C_OFF}"; fi
+      out+=$'\e[K\n'
+      local sub=${desc:-$doing}; [[ $state == run && -n $doing ]] && sub=$doing
+      out+="   $pad${C_DIM}${sub:0:$(( W - 4 - ${#pad} ))}${C_OFF}"$'\e[K\n'
+      used=$((used + 2))
+    done
+    (( n > first + listmax )) && { out+="   ${C_DIM}… $(( n - first - listmax )) more below${C_OFF}"$'\e[K\n'; used=$((used + 1)); }
+    # activity of the selected agent
+    if (( n )); then
+      IFS=$'\t' read -r id state depth type secs tools desc doing <<<"${R[sel]}"
+      out+=$'\e[K\n'"${C_DIM}── ${C_OFF}${C_BOLD}${type:0:$(( W - 8 ))}${C_OFF}${C_DIM} ──${C_OFF}"$'\e[K\n'; used=$((used + 2))
+      [[ -n $desc ]] && { out+="${C_DIM}${desc:0:W}${C_OFF}"$'\e[K\n'; used=$((used + 1)); }
+      local room=$(( H - used - 2 ))
+      if (( room > 0 )); then
+        while IFS= read -r line; do out+="$line"$'\e[0m\e[K\n'; used=$((used + 1)); done < <(
+          tail -c 120000 "$dir/agent-$id.jsonl" 2>/dev/null | sed 1d | compact "$W" | tail -n "$room")
+      fi
+    fi
+    for (( i = used; i < H - 1; i++ )); do out+=$'\e[K\n'; done
+    local foot="j/k · Enter stream · g grid · f ${only:+all}${only:-working} · q"
+    [[ -z $keep && $run -eq 0 && $n -gt 0 ]] && foot="closing in $(( 20 - idle ))s · K keeps it · q"
+    out+="${C_DIM}${foot:0:W}${C_OFF}"$'\e[K'
+    printf '\e[H%s' "$out"
+    # all finished: count down, unless kept
+    if [[ -z $keep && $n -gt 0 && $run -eq 0 ]]; then idle=$((idle + 1)); (( idle >= 20 )) && break; else idle=0; fi
+    k=""; IFS= read -rsn1 -t 1 k || continue
+    if [[ $k == $'\e' ]]; then read -rsn2 -t 0.05 k2 || k2=""; case $k2 in '[A') k=k ;; '[B') k=j ;; *) k="" ;; esac; fi
+    case $k in
+      j) (( sel < n - 1 )) && sel=$((sel + 1)) ;;
+      k) (( sel > 0 )) && sel=$((sel - 1)) ;;
+      K) keep=1 ;;
+      f) [[ -n $only ]] && only="" || only=1; sel=0 ;;
+      g) keep=1; "$self" grid_dir "$dir" ;;
+      q) break ;;
+      "") (( n )) && { keep=1; IFS=$'\t' read -r id _ <<<"${R[sel]}"
+            tmux display-popup -E -w 92% -h 88% -T " ✻ $(cut -f4 <<<"${R[sel]}") " "'$self' tail '$dir/agent-$id.jsonl'" 2>/dev/null ||
+              tmux new-window -n "✻ agent" "'$self' tail '$dir/agent-$id.jsonl'" 2>/dev/null; } ;;
+    esac
+  done
+}
+
+# --- tmux glue ---------------------------------------------------------------------
+sidebar_of() {   # claude pane → live sidebar pane id ("" if none)
+  local p; p=$(tmux show -wqv -t "$1" @claude_agents_pane 2>/dev/null)
+  [[ -n $p ]] && tmux display -p -t "$p" '#{pane_id}' 2>/dev/null | grep -qx "$p" && echo "$p"
+}
+open_sidebar() {   # claude-pane dir
+  local pane=$1 dir=$2 w p
+  [[ -n $(sidebar_of "$pane") ]] && return 0
+  w=$(tmux display -p -t "$pane" '#{pane_width}' 2>/dev/null); w=${w:-0}
+  if (( w >= 110 )); then p=$(tmux split-window -d -h -l "${CLAUDE_AGENTS_WIDTH:-46}" -t "$pane" -P -F '#{pane_id}' "'$self' view '$dir' '$pane'")
+  else p=$(tmux split-window -d -v -l 35% -t "$pane" -P -F '#{pane_id}' "'$self' view '$dir' '$pane'"); fi
+  [[ -n $p ]] && tmux set -w -t "$pane" @claude_agents_pane "$p" \; select-pane -t "$p" -T "✻ agents"
+}
+grid() {   # dir: a window of tiled live streams, working agents first (at most 9)
+  local dir=$1 win="" p id state type rest n=0
+  while IFS=$'\t' read -r id state _ type rest; do
+    (( n >= ${CLAUDE_AGENTS_GRID_MAX:-9} )) && break
+    if [[ -z $win ]]; then
+      p=$(tmux new-window -P -F '#{pane_id}' -n "✻ agents" "'$self' tail '$dir/agent-$id.jsonl'")
+      win=$(tmux display -p -t "$p" '#{window_id}')
+    else
+      p=$(tmux split-window -d -t "$win" -P -F '#{pane_id}' "'$self' tail '$dir/agent-$id.jsonl'") || break
+      tmux select-layout -t "$win" tiled >/dev/null
+    fi
+    tmux select-pane -t "$p" -T "$type"; n=$((n + 1))
+  done < <(rows "$dir" | awk -F'\t' '{print ($2 == "run" ? 0 : 1) "\t" $0}' | sort -s -t$'\t' -k1,1n | cut -f2-)
+  [[ -n $win ]] || { tmux display-message "claude-agents: this session has launched no agents"; return 1; }
+  tmux select-layout -t "$win" tiled \; set -w -t "$win" pane-border-status top \; \
+       set -w -t "$win" pane-border-format ' #{?pane_active,#[bold],}✻ #{pane_title} ' >/dev/null
+}
+
+case ${1:-} in
+  hook)   # PreToolUse for Agent / Task / Workflow. Never blocks Claude: no output, exit 0.
+    input=$(cat 2>/dev/null)
+    [[ -n ${TMUX:-} && -n ${TMUX_PANE:-} ]] || exit 0
+    [[ $(opt @tm_agents) == off ]] && exit 0
+    tp=$(jq -r '.transcript_path // empty' <<<"$input" 2>/dev/null)
+    [[ -n $tp ]] && open_sidebar "$TMUX_PANE" "${tp%.jsonl}/subagents" >/dev/null 2>&1
+    exit 0 ;;
+  toggle) pane=${2:-${TMUX_PANE:?pane}}
+    sb=$(sidebar_of "$pane"); [[ -n $sb ]] && { tmux kill-pane -t "$sb"; tmux set -wu -t "$pane" @claude_agents_pane; exit 0; }
+    dir=$(pane_dir "$pane") || { tmux display-message "claude-agents: no Claude session is running in this pane"; exit 1; }
+    open_sidebar "$pane" "$dir" ;;
+  grid)   pane=${2:-${TMUX_PANE:?pane}}
+    dir=$(pane_dir "$pane") || { tmux display-message "claude-agents: no Claude session is running in this pane"; exit 1; }
+    grid "$dir" ;;
+  grid_dir) grid "${2:?dir}" ;;
+  list)   pane=${2:-${TMUX_PANE:?pane}}; dir=$(pane_dir "$pane") || die "no Claude session is running in pane $pane"
+    rows "$dir" | awk -F'\t' '{printf "%-5s %-24s %6ss %4s tools  %s\n", $2, $4, $5, $6, ($7 != "" ? $7 : $8)}' ;;
+  _rows)  rows "${2:?dir}" ;;
+  view)   view "${2:?dir}" "${3:-}" ;;
+  tail)   tail_agent "${2:?file}" ;;
+  *)      sed -n '2,21p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

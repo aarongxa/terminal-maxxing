@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+# tm-doctor — check that terminal-maxxing's tools can do their job: logins, services, keys, files.
+#
+#   tm-doctor        full check (a few seconds: everything runs at the same time)   (Alt+m → !)
+#   tm-doctor -q     problems only, one line each, nothing when all is well (morning-brief uses it)
+#   tm-doctor -n     no network: programs, files and permissions only
+#
+# Marks: ✔ fine · ⚠ needs attention soon · ✖ broken (the fix is on the next line) · ℹ for your information
+# Checks: programs and versions · logins (Jira, Confluence, Jenkins, Zabbix, incident.io, Claude) ·
+#   the MCP services · AWS (keys, key age) · who can read your credential and key files ·
+#   bastion keys · tmux (clickable links, status pills refreshing) · the repo (unpushed, not installed).
+# Read-only: it changes nothing; it prints the fix for you to run.
+# Exit status: 0 all fine, 1 warnings, 2 something broken.
+# Settings: TM_REPO (default ~/terminal-maxxing) · TM_DOCTOR_PERSONAL (files meant to differ from
+#   the repo; default "myhelp .tmux.conf .bashrc clssh.sh") · AWS_KEY_MAX_DAYS (default 90).
+set -u
+self=$(readlink -f "$0")
+BIN=${self%/*}
+REPO=${TM_REPO:-$HOME/terminal-maxxing}
+PERSONAL=" ${TM_DOCTOR_PERSONAL:-myhelp .tmux.conf .bashrc clssh.sh} "
+KEY_DAYS=${AWS_KEY_MAX_DAYS:-90}
+QUIET=0 OFFLINE=0
+while getopts 'qnh' o; do
+  case $o in q) QUIET=1 ;; n) OFFLINE=1 ;; *) sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+done
+
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+: "${C_RED:=$'\e[31m'}" "${C_YEL:=$'\e[33m'}" "${C_GRN:=$'\e[32m'}" "${C_DIM:=$'\e[2m'}" "${C_CYN:=$'\e[36m'}" "${C_BOLD:=$'\e[1m'}" "${C_OFF:=$'\e[0m'}"
+[[ -t 1 ]] || { C_RED="" C_YEL="" C_GRN="" C_DIM="" C_CYN="" C_BOLD="" C_OFF=""; }
+
+W=$(mktemp -d "${TMPDIR:-/tmp}/tm-doctor.XXXXXX") || exit 2
+trap 'rm -rf "$W"' EXIT
+
+# one result: mark name detail [fix]   (mark: ok warn bad info)
+r() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "${3:-}" "${4:-}"; }
+mode_of() { stat -c %a "$1" 2>/dev/null; }
+others_can_read() { local m; m=$(mode_of "$1") || return 1; (( (8#$m & 8#004) != 0 )); }
+group_can_read()  { local m; m=$(mode_of "$1") || return 1; (( (8#$m & 8#040) != 0 )); }
+vge() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1) == "$2" ]]; }   # version $1 >= $2
+
+#--------------------------------------------------------------------------
+chk_programs() {
+  local c v pkg_hint="sudo apt install"
+  [[ $(uname -s) == Darwin ]] && pkg_hint="brew install"
+  for c in fzf jq curl tmux git ssh awk perl python3 flock setsid; do
+    command -v "$c" >/dev/null || r bad "$c" "not installed (needed)" "$pkg_hint $c"
+  done
+  v=$(fzf --version 2>/dev/null | awk '{print $1}')
+  if [[ -n $v ]]; then vge "$v" 0.48 && r ok fzf "$v" || r bad fzf "$v is too old (needs 0.48+ for the shell keys)" "install a newer fzf from github.com/junegunn/fzf"; fi
+  v=$(tmux -V 2>/dev/null | awk '{print $2}')
+  if [[ -n $v ]]; then vge "${v%%[a-z]*}" 3.4 && r ok tmux "$v" || r warn tmux "$v (3.4+ for clickable links and popups)"; fi
+  vge "${BASH_VERSION%%(*}" 5 && r ok bash "${BASH_VERSION%%(*}" || r bad bash "${BASH_VERSION%%(*} (needs 5+)"
+  v=$(jq --version 2>/dev/null); v=${v#jq-}
+  if [[ -n $v ]]; then vge "$v" 1.7 && r ok jq "$v ($(command -v jq))" ||
+    r warn jq "$v starts ~10× slower than 1.7+, and the pickers run it often" "README → \"jq 1.7 or newer\" (a static build in ~/.local/bin)"; fi
+  local missing=()
+  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude; do command -v "$c" >/dev/null || missing+=("$c"); done
+  (( ${#missing[@]} )) && r info "optional" "not installed: ${missing[*]}"
+  return 0
+}
+
+chk_logins() {
+  local t s out rc
+  for t in jira confluence jenkins zabbix incident; do
+    ( out=$(timeout 25 "$BIN/$t-fzf" _check 2>&1); rc=$?
+      s=$(grep -v '^\s*$' <<<"$out" | tail -1); s=${s#*-fzf: }
+      if (( rc == 0 )); then r ok "$t" "$s"
+      elif (( rc == 124 )); then r bad "$t" "no answer in 25 s" "on the VPN? try: $t-fzf"
+      else
+        case $s in
+          *credentials*|*CREDENTIALS*|*"not set"*|*missing*) r bad "$t" "$s" "set it up: $t-fzf --help" ;;
+          *rejected*|*401*|*403*) r bad "$t" "$s" "make a new API token and put it in ~/.config/$t-fzf/credentials" ;;
+          *) r bad "$t" "${s:-failed}" "on the VPN? try: $t-fzf" ;;
+        esac
+      fi ) >"$W/login-$t" &
+  done
+  wait
+  cat "$W"/login-{jira,confluence,jenkins,zabbix,incident} 2>/dev/null
+  chk_claude
+  chk_gemini
+}
+
+chk_gemini() {
+  if ! command -v gemini >/dev/null 2>&1; then
+    r info gemini "not installed" "brew install gemini-cli (or npm i -g @google/gemini-cli)"
+    return 0
+  fi
+  local gv m="${GEMINI_MODEL:-gemini-4-neon}"
+  gv=$(gemini --version 2>/dev/null | head -1)
+  if [[ -n "${GEMINI_API_KEY:-}" ]]; then
+    r ok gemini "${gv:-installed} · model=$m (API key)"
+  elif [[ -r "$HOME/.gemini/oauth_creds.json" ]]; then
+    r ok gemini "${gv:-installed} · model=$m (OAuth)"
+  else
+    r info gemini "${gv:-installed} · model=$m (no credentials yet)" "set GEMINI_API_KEY or run gemini to sign in"
+  fi
+  return 0
+}
+
+chk_claude() {
+  local f=${CLAUDE_CREDENTIALS:-$HOME/.claude/.credentials.json} exp days err
+  if [[ ! -r $f ]]; then r warn claude "no login in $f" "run claude and log in"; return; fi
+  exp=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // .claudeAiOauth.expiresAt // empty' "$f" 2>/dev/null)
+  if [[ -n $exp ]]; then
+    days=$(( (exp / 1000 - EPOCHSECONDS) / 86400 ))
+    if (( exp / 1000 < EPOCHSECONDS )); then r bad claude "login expired" "run claude and log in again (/login)"
+    elif (( days < 7 )); then r warn claude "login expires in $days days" "run /login in claude before then"
+    else r ok claude "logged in ($(jq -r '.claudeAiOauth.subscriptionType // "?"' "$f") plan)"; fi
+  fi
+  err=${XDG_RUNTIME_DIR:-$HOME/.cache}/claude-usage/err
+  [[ -s $err ]] && r warn "claude usage" "$(head -1 "$err")" "start claude once; the ✻ pill refreshes by itself"
+  return 0
+}
+
+chk_services() {
+  local s
+  while read -r s; do
+    ( out=$(MCP_TIMEOUT=20 timeout 25 "$BIN/mcp-call" "$s" 2>&1); rc=$?
+      if (( rc == 0 )); then r ok "$s" "$(grep -c . <<<"$out") tools"
+      elif grep -qiE '401|unauthori|oauth|invalid_token' <<<"$out"; then r info "$s" "needs Claude's own login (OAuth); used by Claude only"
+      else r bad "$s" "$(grep -v '^\s*$' <<<"$out" | tail -1 | cut -c1-100)" "on the VPN? Claude's tools for $s fail the same way"; fi
+    ) >"$W/mcp-$s" &
+  done < <(jq -r '.mcpServers // {} | to_entries[] | select((.value.type // "") == "http") | .key' "$HOME/.claude.json" 2>/dev/null)
+  wait
+  cat "$W"/mcp-* 2>/dev/null
+}
+
+chk_aws() {
+  command -v aws >/dev/null || { r info aws "not installed"; return; }
+  local id arn keys k created age n
+  n=$(grep -c '^\[profile ' "${AWS_CONFIG_FILE:-$HOME/.aws/config}" 2>/dev/null)
+  id=$(timeout 20 aws sts get-caller-identity --output json 2>&1) ||
+    { r bad aws "$(grep -m1 . <<<"$id" | cut -c1-100)" "check ~/.aws/credentials (aws configure)"; return; }
+  arn=$(jq -r '.Arn' <<<"$id")
+  r ok aws "${arn##*:} · ${n:-0} profiles"
+  [[ $arn == *:user/* ]] || return 0
+  keys=$(timeout 20 aws iam list-access-keys --output json 2>/dev/null) || { r info "aws key age" "can't read (no iam:ListAccessKeys)"; return; }
+  k=$(aws configure get aws_access_key_id 2>/dev/null)
+  created=$(jq -r --arg k "$k" '.AccessKeyMetadata[] | select(.AccessKeyId == $k) | .CreateDate' <<<"$keys")
+  [[ -n $created ]] || return 0
+  age=$(( (EPOCHSECONDS - $(date -d "$created" +%s)) / 86400 ))
+  if (( age > KEY_DAYS )); then r warn "aws key age" "access key …${k: -4} is $age days old (over $KEY_DAYS)" "make a new key in IAM, aws configure, then delete the old one"
+  else r ok "aws key age" "$age days"; fi
+  (( $(jq '.AccessKeyMetadata | length' <<<"$keys") > 1 )) && r info "aws keys" "you have 2 access keys; delete the one you don't use"
+  return 0
+}
+
+chk_files() {
+  local f good=() csv k ssh=() own
+  for f in "$HOME"/.config/{jira,confluence,jenkins,zabbix,incident}-fzf/credentials "$HOME/.aws/credentials" \
+           "$HOME/.claude/.credentials.json"; do
+    [[ -e $f ]] || continue
+    own=$(stat -c %U "$f")
+    if [[ $own != "$(id -un)" ]]; then r bad "${f/#$HOME/\~}" "owned by $own" "sudo chown $(id -un) '$f'"
+    elif others_can_read "$f" || group_can_read "$f"; then r bad "${f/#$HOME/\~}" "readable by others (mode $(mode_of "$f")): it holds a token" "chmod 600 ${f/#$HOME/\~}"
+    else good+=("$f"); fi
+  done
+  (( ${#good[@]} )) && r ok "credential files" "${#good[@]} private (mode 600)"
+  for f in "$HOME"/.ssh/*; do
+    [[ -f $f && $f != *.pub && $f != */known_hosts* && $f != */config && $f != */authorized_keys ]] || continue
+    grep -q 'PRIVATE KEY' "$f" 2>/dev/null || continue
+    others_can_read "$f" || group_can_read "$f" && ssh+=("${f##*/} ($(mode_of "$f"))")
+  done
+  (( ${#ssh[@]} )) && r bad "~/.ssh keys" "readable by others, ssh refuses them: ${ssh[*]}" "chmod 600 ~/.ssh/<each key>"
+  [[ -e $HOME/.ssh ]] && (( (8#$(mode_of "$HOME/.ssh") & 8#077) != 0 )) && r warn "~/.ssh" "mode $(mode_of "$HOME/.ssh")" "chmod 700 ~/.ssh"
+  # bastion keys (bconn): shared with the shared ops group on purpose; others must not read them
+  csv=${BCONN_CSV:-/opt/shared/bconn/bastions.csv}
+  if [[ -r $csv ]]; then
+    local n=0 missing=() open=()
+    while IFS=, read -r name _ _ k; do
+      k=${k%$'\r'}; k=${k/#\~/$HOME}; [[ -n $k ]] || continue; n=$((n + 1))
+      if [[ ! -r $k ]]; then missing+=("$name")
+      elif others_can_read "$k"; then open+=("${k##*/}"); fi
+    done < <(tail -n +2 "$csv")
+    (( ${#missing[@]} )) && r bad "bastion keys" "can't read the key for: ${missing[*]}" "ask for the shared ops group (id -Gn) or fix the path in $csv"
+    (( ${#open[@]} )) && r bad "bastion keys" "readable by every user: ${open[*]}" "ask the owner to chmod 640 them"
+    (( ${#missing[@]} + ${#open[@]} )) || r ok "bastion keys" "$n readable, shared with the ops group only"
+  fi
+  # incident recordings: everything on screen, so private
+  local L=${TMUX_RECORD_DIR:-$HOME/incident-logs}
+  if [[ -d $L ]]; then
+    (( (8#$(mode_of "$L") & 8#077) != 0 )) && r bad "${L/#$HOME/\~}" "readable by others (mode $(mode_of "$L")): recordings hold everything on screen" "chmod 700 ${L/#$HOME/\~}" ||
+      r ok "${L/#$HOME/\~}" "private · $(du -sh "$L" 2>/dev/null | cut -f1)"
+  fi
+  local free; free=$(df -Pk "$HOME" | awk 'NR == 2 {print int($4 / 1048576)}')
+  (( free < 2 )) && r warn disk "only ${free} GB free in $HOME"
+  return 0
+}
+
+chk_tmux() {
+  [[ -n ${TMUX:-} ]] || { r info tmux "not inside tmux: bar and link checks skipped"; return; }
+  local feat c st t
+  feat=$(tmux display -p '#{client_termfeatures}' 2>/dev/null)
+  [[ $feat == *hyperlinks* ]] && r ok "clickable links" "on" ||
+    r warn "clickable links" "off in this tmux client" "detach and reattach once: prefix d, then tmux a"
+  for c in alerts-status:60 claude-usage:120 k8s-health:120; do
+    t=0; st=${XDG_RUNTIME_DIR:-$HOME/.cache}/${c%%:*}/stamp
+    [[ -r $st ]] && read -r t <"$st"; [[ $t =~ ^[0-9]+$ ]] || t=0
+    if (( t == 0 )); then r info "${c%%:*}" "has not run yet (pill off?)"
+    elif (( EPOCHSECONDS - t > 5 * ${c##*:} )); then r warn "${c%%:*}" "last refresh $(( (EPOCHSECONDS - t) / 60 )) min ago" "check the status bar is on: Alt+m → Options"
+    fi
+  done
+  local sv cv; sv=$(tmux display -p '#{version}' 2>/dev/null); cv=$(tmux -V 2>/dev/null | awk '{print $2}')
+  [[ -n $sv && -n $cv && $sv != "$cv" ]] && r warn "tmux server" "running $sv, installed $cv (menus use the old one until a restart)" \
+    "save your work, then: tmux kill-server, and start tmux again"
+  # clipboard history: on or not; collector running
+  if [[ -s ${XDG_DATA_HOME:-$HOME/.local/share}/terminal-maxxing/clip/fpr ]]; then
+    local cl=${XDG_RUNTIME_DIR:-}/tm-clip/daemon.lock
+    if [[ -n ${XDG_RUNTIME_DIR:-} ]] && ! flock -n "$cl" true 2>/dev/null; then r ok "clipboard history" "on, collecting"
+    elif [[ $(tmux show -gqv @tm_clip) == off ]]; then r info "clipboard history" "paused" "Alt+y then A-s resumes"
+    else r warn "clipboard history" "collector not running" "prefix r (reloads tmux, which starts it)"; fi
+  else r info "clipboard history" "off" "tm-setup clipboard (encrypted, Alt+y)"; fi
+  [[ -e $HOME/.config/terminal-maxxing/setup-done ]] || r info setup "first-time setup not run" "tm-setup (Alt+m F)"
+  local k=${XDG_RUNTIME_DIR:-$HOME/.cache}/k8s-health
+  [[ $(cat "$k/state" 2>/dev/null) == fail ]] && r warn "k8s pill" "last refresh failed: $(tail -1 "$k/err" 2>/dev/null | cut -c1-80)" "on the VPN? k8s-health refresh"
+  return 0
+}
+
+chk_repo() {
+  [[ -d $REPO/.git ]] || { r info repo "no repo at $REPO (set TM_REPO)"; return; }
+  local n ahead diff=() f b
+  n=$(git -C "$REPO" status --porcelain 2>/dev/null | grep -c .)
+  (( n )) && r info repo "$n changed files not committed"
+  ahead=$(git -C "$REPO" rev-list --count '@{u}..HEAD' 2>/dev/null || echo 0)
+  (( ahead )) && r info repo "$ahead commits not pushed" "git -C ${REPO/#$HOME/\~} push"
+  for f in "$REPO"/home/bin/*; do
+    b=${f##*/}; [[ $PERSONAL == *" $b "* ]] && continue
+    [[ -e $HOME/bin/$b ]] || { diff+=("$b (not installed)"); continue; }
+    cmp -s "$f" "$HOME/bin/$b" || diff+=("$b")
+  done
+  if (( ${#diff[@]} )); then r info installed "~/bin differs from the repo: ${diff[*]}" "copy them: cp ${REPO/#$HOME/\~}/home/bin/<name> ~/bin/"
+  else r ok installed "~/bin matches the repo"; fi
+  return 0
+}
+
+#--------------------------------------------------------------------------
+CHECKS=(programs files tmux repo)
+(( OFFLINE )) || CHECKS=(programs logins services aws files tmux repo)
+declare -A TITLE=([programs]="Programs" [logins]="Logins" [services]="MCP services (Claude's and the pickers' data)"
+  [aws]="AWS" [files]="Files and keys" [tmux]="tmux" [repo]="terminal-maxxing repo")
+start=$EPOCHREALTIME
+(( QUIET )) || [[ ! -t 1 ]] || printf '%schecking…%s\r' "$C_DIM" "$C_OFF"
+for g in "${CHECKS[@]}"; do ( "chk_$g" >"$W/$g.out" 2>/dev/null ) & done
+wait
+(( QUIET )) || [[ ! -t 1 ]] || printf '\r\e[K'
+
+worst=0
+for g in "${CHECKS[@]}"; do
+  out=$(cat "$W/$g.out" 2>/dev/null)
+  (( QUIET )) || { [[ -n $out ]] && printf '%s%s%s\n' "$C_BOLD" "${TITLE[$g]}" "$C_OFF"; }
+  while IFS=$'\t' read -r mark name detail fix; do
+    [[ -n $mark ]] || continue
+    case $mark in
+      ok)   ic="${C_GRN}✔${C_OFF}" ;;
+      warn) ic="${C_YEL}⚠${C_OFF}"; (( worst < 1 )) && worst=1 ;;
+      bad)  ic="${C_RED}✖${C_OFF}"; worst=2 ;;
+      *)    ic="${C_CYN}ℹ${C_OFF}" ;;
+    esac
+    if (( QUIET )); then
+      [[ $mark == warn || $mark == bad ]] && printf '%s %s: %s%s\n' "$ic" "$name" "$detail" "${fix:+ → $fix}"
+    else
+      if (( ${#name} > 22 )); then printf '  %s %s\n  %25s %s\n' "$ic" "$name" "" "$detail"   # long name: detail below it
+      else printf '  %s %-22s %s\n' "$ic" "$name" "$detail"; fi
+      [[ -n $fix && $mark != ok ]] && printf '    %s→ %s%s\n' "$C_DIM" "$fix" "$C_OFF"
+    fi
+  done <<<"$out"
+done
+if (( ! QUIET )); then
+  el=$(awk -v a="$start" -v b="$EPOCHREALTIME" 'BEGIN {printf "%.1f", b - a}')
+  case $worst in
+    0) printf '\n%sAll fine%s  %s(%s s)%s\n' "$C_GRN" "$C_OFF" "$C_DIM" "$el" "$C_OFF" ;;
+    1) printf '\n%sSome things need attention%s  %s(%s s)%s\n' "$C_YEL" "$C_OFF" "$C_DIM" "$el" "$C_OFF" ;;
+    2) printf '\n%sSomething is broken: see ✖ above%s  %s(%s s)%s\n' "$C_RED" "$C_OFF" "$C_DIM" "$el" "$C_OFF" ;;
+  esac
+fi
+exit "$worst"

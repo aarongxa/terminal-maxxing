@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# aws-s3 — S3 buckets: region, size, monthly storage cost, security settings.
+#
+# Usage:
+#   aws-s3 [filter]          bucket picker (preview: size, ~cost, versioning,
+#                            encryption, public access, lifecycle)
+#   aws-s3 sizes             every bucket's size and estimated monthly cost
+#   aws-s3 -f                refresh the cached sizes
+#   aws-s3 expire BUCKET [DAYS]
+#                            add a lifecycle rule that DELETES every object after
+#                            DAYS (default 1) — the old set-s3-lifecycle-policy
+#
+# Picker: enter full report · ctrl-o browse objects · ctrl-y copy s3:// URI
+# Sizes come from CloudWatch daily storage metrics (one batched query per region,
+# cached 6 h; ctrl-r or -f refreshes). Cost = list price per storage class,
+# storage only (no requests/transfer).
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- Inventory: every bucket's region, size and object count ---------------------------------------
+# One list-buckets call (with --max-buckets, which makes S3 return each bucket's
+# region) plus ONE CloudWatch get-metric-data SEARCH per region, run in parallel.
+# The old way (3 calls per bucket, one after another) took minutes.
+# Cached 6 h per profile in ~/.cache/aws-tools (CloudWatch S3 metrics are daily).
+S3_TTL_MIN=360
+inventory() {  # → TSV: bucket region created bytes objects usd classes
+    local f="$AWSFZ_CACHE/s3inv-${AWS_PROFILE:-env}.tsv"
+    if [ -z "${AWSFZ_RELOAD:-}${S3_FRESH:-}" ] && [ -n "$(find "$f" -mmin -"$S3_TTL_MIN" 2>/dev/null)" ]; then cat "$f"; return; fi
+    awsj s3api list-buckets --max-buckets 1000 >"$AWSFZ_TMP/buckets.json" || return 1
+    local s e r q="$AWSFZ_TMP/cwq.json" pids=()
+    s="$(date -u -d '-3 day' +%FT00:00:00Z)" e="$(date -u +%FT%TZ)"
+    cat >"$q" <<'EOF'
+[{"Id":"s","Expression":"SEARCH('{AWS/S3,BucketName,StorageType} MetricName=\"BucketSizeBytes\"', 'Average', 86400)"},
+ {"Id":"o","Expression":"SEARCH('{AWS/S3,BucketName,StorageType} MetricName=\"NumberOfObjects\"', 'Average', 86400)"}]
+EOF
+    for r in $(jq -r '[.Buckets[] | .BucketRegion // "us-east-1"] | unique[]' "$AWSFZ_TMP/buckets.json"); do
+        aws cloudwatch get-metric-data --region "$r" --metric-data-queries "file://$q" --start-time "$s" --end-time "$e" \
+            --output json 2>/dev/null >"$AWSFZ_TMP/cw-$r.json" || echo '{}' >"$AWSFZ_TMP/cw-$r.json" &
+        pids+=($!)
+    done
+    wait "${pids[@]}"   # not a bare wait: that also waits for the plain-mode output filter
+    # $/GB-month, us-east-1 first tier — close enough to rank buckets
+    jq -r -s '
+      def price: if test("DeepArchive|IntelligentTieringDAA") then 0.00099
+        elif test("GlacierInstant|IntelligentTieringAIA|IntelligentTieringAA") then 0.004
+        elif test("Glacier") then 0.0036
+        elif test("OneZone") then 0.01
+        elif test("StandardIA|IntelligentTieringIA") then 0.0125
+        elif test("ReducedRedundancy") then 0.024 else 0.023 end;
+      def short: sub("Storage$"; "") | sub("IntelligentTiering"; "IT-") | sub("Standard"; "Std")
+        | sub("GlacierInstantRetrieval"; "GlacierIR") | sub("ReducedRedundancy"; "RRS");
+      .[0] as $b
+      | [.[1:][] | .MetricDataResults[]? | select((.Values | length) > 0)
+         | (.Label | split(" ")) as $l | {b: $l[0], c: $l[1], id: .Id, v: .Values[0]}] as $m
+      | $b.Buckets[] | .Name as $n
+      | ($m | map(select(.b == $n and .id == "s" and .v > 0))) as $sz
+      | ($m | map(select(.b == $n and .id == "o")) | .[0].v // null) as $obj
+      | ($sz | map(.v) | add // null) as $bytes
+      | [$n, (.BucketRegion // "us-east-1"), (.CreationDate[0:10]),
+         ($bytes // -1 | tostring), ($obj // -1 | floor | tostring),
+         ($sz | map(.v / 1073741824 * (.c | price)) | add // 0 | tostring),
+         ($sz | sort_by(-.v) | map("\(.c | short) \(.v / $bytes * 100 | floor)%") | join(", ") | if . == "" then "-" else . end)] | @tsv' \
+        "$AWSFZ_TMP/buckets.json" "$AWSFZ_TMP"/cw-*.json >"$f.part" && mv "$f.part" "$f" && cat "$f"
+}
+inv_row() { inventory | awk -F'\t' -v b="$1" '$1 == b'; }
+
+src_buckets() {
+    inventory | jqf -R -r 'split("\t") | [.[0], .[0], .[1],
+        (.[3] | tonumber | if . < 0 then "-" else hb end), (.[4] | tonumber | if . < 0 then "-" else tostring end),
+        (.[5] | tonumber | if . < 0.005 then "-" else "$" + money end), .[6], .[2], .[3]] | @tsv' \
+      | sort -t$'\t' -k9,9gr | cut -f1-8
+}
+H_B=$'BUCKET\tREGION\tSIZE\tOBJECTS\t~$/MONTH\tSTORAGE_CLASSES\tCREATED'
+
+bucket_region() {
+    local r
+    r="$(inv_row "$1" | cut -f2)"
+    [ -n "$r" ] || r="$(aws s3api get-bucket-location --bucket "$1" --query LocationConstraint --output text 2>/dev/null)"
+    case "$r" in ""|None|null) r=us-east-1 ;; EU) r=eu-west-1 ;; esac
+    printf '%s' "$r"
+}
+
+sec_info() {  # bucket region → JSON (5 S3 calls in parallel)
+    local b="$1" r="$2" d="$AWSFZ_TMP/sec-$1" pids=() x
+    mkdir -p "$d"
+    aws s3api get-bucket-versioning --bucket "$b" --region "$r" --output json >"$d/ver" 2>/dev/null & pids+=($!)
+    aws s3api get-bucket-encryption --bucket "$b" --region "$r" --output json >"$d/enc" 2>/dev/null & pids+=($!)
+    aws s3api get-public-access-block --bucket "$b" --region "$r" --output json >"$d/pab" 2>/dev/null & pids+=($!)
+    aws s3api get-bucket-lifecycle-configuration --bucket "$b" --region "$r" --output json >"$d/lc" 2>/dev/null & pids+=($!)
+    aws s3api get-bucket-policy-status --bucket "$b" --region "$r" --output json >"$d/pol" 2>/dev/null & pids+=($!)
+    aws s3api get-bucket-logging --bucket "$b" --region "$r" --output json >"$d/log" 2>/dev/null & pids+=($!)
+    wait "${pids[@]}"
+    for x in ver enc pab lc pol log; do [ -s "$d/$x" ] || echo 'null' >"$d/$x"; done
+    jq -n --slurpfile v "$d/ver" --slurpfile e "$d/enc" --slurpfile p "$d/pab" --slurpfile l "$d/lc" --slurpfile o "$d/pol" --slurpfile g "$d/log" \
+        '{Versioning: ($v[0].Status // "off"),
+          Encryption: ($e[0].ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault.SSEAlgorithm // "none"),
+          PAB: ($p[0].PublicAccessBlockConfiguration // null | if . == null then "NOT SET" elif ([.[]] | all) then "all blocked" else "PARTIAL" end),
+          PolicyPublic: ($o[0].PolicyStatus.IsPublic // null | if . == null then "no policy" elif . then "YES" else "no" end),
+          Lifecycle: ($l[0].Rules // [] | map("\(.ID // "rule") (\(.Status))\(if .Expiration.Days then " expire \(.Expiration.Days)d" else "" end)\(if .Transitions then " -> " + ([.Transitions[] | "\(.StorageClass)@\(.Days)d"] | join(",")) else "" end)") | if length == 0 then "none" else join(", ") end),
+          Logging: ($g[0].LoggingEnabled.TargetBucket // "off")}'
+}
+
+prev_bucket() {
+    local b="$1" row r
+    row="$(inv_row "$b")"; r="$(bucket_region "$b")"
+    jqf -R -r 'split("\t") | {Bucket: .[0], Region: .[1], Created: .[2],
+        Size: (.[3] | tonumber | if . < 0 then "no CloudWatch data yet (empty or new bucket)" else hb end),
+        Objects: (.[4] | tonumber | if . < 0 then "-" else . end),
+        "~Monthly storage": (.[5] | tonumber | "$" + money + " (list price by storage class, excludes requests/transfer)"),
+        "Storage classes": .[6]} | kv' <<<"${row:-$b	$r	-	-1	-1	0	-}"
+    cached "sec-$b" sec_info "$b" "$r" | jqf -r '
+      {Versioning: .Versioning, Encryption: (.Encryption | if . == "none" then red else . end),
+       "Public access block": (.PAB | if . == "all blocked" then green else red end),
+       "Policy is public": (.PolicyPublic | if . == "YES" then red else . end),
+       "Access logging": .Logging, Lifecycle: .Lifecycle} | kv'
+    printf '\n%ssizes are CloudWatch daily metrics, cached %s · ctrl-r refreshes%s\n' "$C_DIM" "$(inv_age)" "$C_RST"
+}
+inv_age() { local f="$AWSFZ_CACHE/s3inv-${AWS_PROFILE:-env}.tsv"; [ -f "$f" ] && echo "$(( ($(date +%s) - $(stat -c %Y "$f")) / 60 ))m ago"; }
+
+browse() {  # bucket — walk prefixes with fzf
+    local b="$1" p="" sel r
+    r="$(bucket_region "$b")"
+    while :; do
+        sel="$( { [ -n "$p" ] && echo "../"; aws s3 ls "s3://$b/$p" --region "$r" 2>/dev/null \
+                  | awk '/ PRE / { print $2; next } { sz = $3; $1 = $2 = $3 = ""; sub(/^ +/, ""); printf "%s\t%s\n", $0, sz }'; } \
+            | fzf --reverse --border=rounded --border-label=" s3://$b/$p " --delimiter=$'\t' \
+                  --header="enter: open prefix · ctrl-y: copy s3:// URI · esc: back" \
+                  --bind "ctrl-y:execute-silent('$SELF' --_call awsfz_copy 's3://$b/$p'{1})")" || return
+        sel="${sel%%$'\t'*}"
+        case "$sel" in
+            ../) p="${p%/}"; p="${p%/*}"; [ -n "$p" ] && p="$p/" ;;
+            */) p="$p$sel" ;;
+            *) aws s3api head-object --bucket "$b" --key "$p$sel" --region "$r" --output json | awsfz_json ;;
+        esac
+    done
+}
+
+buckets() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_B" src_buckets; return; fi
+    while awsfz_pick --source src_buckets --header "$H_B" --title "S3" --preview prev_bucket \
+            --copy s3uri --expect ctrl-o --keys "enter: report · ctrl-o: browse · ctrl-y: copy s3:// URI"; do
+        case "$PICK_KEY" in
+            ctrl-o) browse "$PICK_ID" ;;
+            *) prev_bucket "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+s3uri() { printf 's3://%s' "$1"; }
+
+sizes() {
+    inventory >"$AWSFZ_TMP/inv.tsv" || exit 1
+    {
+        printf '%sS3 storage · %s · %s buckets · list price by storage class%s\n\n' "$C_PINK$C_B" "${AWS_PROFILE:-env}" "$(wc -l <"$AWSFZ_TMP/inv.tsv")" "$C_RST"
+        AWSFZ_PLAIN=1 awsfz_plain "$H_B" src_buckets
+        awk -F'\t' '$4 > 0 { s += $4 } { c += $6 } END { printf "\nTotal: %.1f GB  ~ $%.2f / month (storage only)\n", s / 1073741824, c }' "$AWSFZ_TMP/inv.tsv"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+expire() {
+    local b="${1:-}" days="${2:-1}" r
+    [ -n "$b" ] || die "usage: aws-s3 expire BUCKET [DAYS]"
+    [[ "$days" =~ ^[0-9]+$ ]] && [ "$days" -ge 1 ] || die "DAYS must be a positive number"
+    r="$(bucket_region "$b")"
+    info "current lifecycle of $b:"
+    aws s3api get-bucket-lifecycle-configuration --bucket "$b" --region "$r" --output json 2>/dev/null | jq -C .Rules || echo "  (none)"
+    awsfz_confirm_typed "This REPLACES the lifecycle config of s3://$b and DELETES EVERY OBJECT older than $days day(s), continuously." "$b" || exit 1
+    jq -n --argjson d "$days" '{Rules: [{ID: "DeleteOldFiles", Filter: {Prefix: ""}, Status: "Enabled",
+        Expiration: {Days: $d}, NoncurrentVersionExpiration: {NoncurrentDays: $d},
+        AbortIncompleteMultipartUpload: {DaysAfterInitiation: 1}}]}' >"$AWSFZ_TMP/lc.json"
+    awsj s3api put-bucket-lifecycle-configuration --bucket "$b" --region "$r" \
+        --lifecycle-configuration "file://$AWSFZ_TMP/lc.json" >/dev/null && ok "lifecycle applied to $b"
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init global
+    [ "${1:-}" = -f ] && { export S3_FRESH=1; shift; }
+    case "${1:-}" in
+        sizes|size|cost) sizes ;;
+        expire|lifecycle) shift; expire "$@" ;;
+        *) buckets "$@" ;;
+    esac
+}
+awsfz_run "$@"

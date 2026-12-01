@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# aws-lambda — Lambda functions: runtime (and its end-of-support date), memory,
+#              timeout, size, triggers, errors, logs.
+#
+# Usage:
+#   aws-lambda [filter]      function picker (preview: config, env var names,
+#                            layers, VPC, triggers, 24h invocations/errors/p95)
+#   aws-lambda runtimes      functions per runtime, with deprecation dates
+#   aws-lambda errors        functions with errors or throttles in the last 24h
+#   aws-lambda logs FN [-f] [-s 1h]
+#                            tail /aws/lambda/FN (-f follow, -s since)
+#
+# Picker: enter full report · ctrl-l follow logs in a new tmux window
+#         ctrl-v reveal environment values (asks first) · ctrl-e event sources
+#         ctrl-y copy ARN
+# Runtime dates: red = past deprecation, orange = within 180 days (table below,
+# from the AWS Lambda runtimes page — update RUNTIME_EOL when AWS adds dates).
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# runtime → deprecation date (AWS "Deprecation date" column)
+RUNTIME_EOL='{
+  "nodejs": "2016-10-31", "nodejs4.3": "2020-03-05", "nodejs6.10": "2019-08-12", "nodejs8.10": "2020-03-06",
+  "nodejs10.x": "2021-07-30", "nodejs12.x": "2023-03-31", "nodejs14.x": "2023-12-04", "nodejs16.x": "2024-06-12",
+  "nodejs18.x": "2025-09-01", "nodejs20.x": "2026-04-30", "nodejs22.x": "2027-04-30", "nodejs24.x": "2028-04-30",
+  "python2.7": "2021-07-15", "python3.6": "2022-07-18", "python3.7": "2023-12-04", "python3.8": "2024-10-14",
+  "python3.9": "2025-12-15", "python3.10": "2026-06-30", "python3.11": "2026-06-30", "python3.12": "2028-10-31",
+  "python3.13": "2029-06-30", "python3.14": "2029-06-30",
+  "java8": "2024-01-08", "java8.al2": "2026-06-30", "java11": "2026-06-30", "java17": "2026-06-30", "java21": "2029-06-30",
+  "dotnetcore1.0": "2019-07-30", "dotnetcore2.0": "2019-05-30", "dotnetcore2.1": "2022-01-05", "dotnetcore3.1": "2023-04-03",
+  "dotnet5.0": "2022-05-10", "dotnet6": "2024-12-20", "dotnet7": "2024-05-14", "dotnet8": "2026-11-10", "dotnet10": "2028-11-14",
+  "ruby2.5": "2021-07-30", "ruby2.7": "2023-12-07", "ruby3.2": "2026-03-31", "ruby3.3": "2027-03-31", "ruby3.4": "2028-03-31",
+  "go1.x": "2024-01-08", "provided": "2024-01-08", "provided.al2": "2026-06-30", "provided.al2023": "2029-06-30"
+}'
+RT_JQ='def eol($t): (.Runtime // "") as $r | $t[$r] // null;
+  def rt($t): (.Runtime // "image") as $r | (eol($t)) as $e
+    | if $e == null then $r
+      elif ($e + "T00:00:00" | until_days) < 0 then "\($r) EOL" | red
+      elif ($e + "T00:00:00" | until_days) < 180 then "\($r) \($e[0:7])" | orange
+      else $r end;'
+
+src_functions() {
+    awsj lambda list-functions >"$AWSFZ_TMP/fn.json" || return 1
+    jqf -r --argjson t "$RUNTIME_EOL" "$RT_JQ"'
+      .Functions[] | [.FunctionName, .FunctionName, rt($t), "\(.MemorySize)M", "\(.Timeout)s",
+        ((.Architectures // ["x86_64"]) | join(",")), (.CodeSize | hb), (.PackageType // "Zip"),
+        (if .VpcConfig.VpcId then "vpc" else "-" end), (.LastModified | day)] | @tsv' "$AWSFZ_TMP/fn.json" | sort -f
+}
+H_F=$'FUNCTION\tRUNTIME\tMEMORY\tTIMEOUT\tARCH\tCODE\tPACKAGE\tVPC\tMODIFIED'
+
+fn() { jq --arg n "$1" '.Functions[] | select(.FunctionName == $n)' "$AWSFZ_TMP/fn.json"; }
+fn_arn() { fn "$1" | jq -r .FunctionArn; }
+
+metrics_24h() {  # FN → one get-metric-data call, 4 numbers
+    local q
+    q="$(jq -nc --arg f "$1" '[["inv","Invocations","Sum"],["err","Errors","Sum"],["thr","Throttles","Sum"],["p95","Duration","p95"]]
+        | map({Id: .[0], MetricStat: {Metric: {Namespace: "AWS/Lambda", MetricName: .[1],
+               Dimensions: [{Name: "FunctionName", Value: $f}]}, Period: 86400, Stat: .[2]}, ReturnData: true})')"
+    aws cloudwatch get-metric-data --metric-data-queries "$q" --start-time "$(date -u -d '-24 hour' +%FT%TZ)" \
+        --end-time "$(date -u +%FT%TZ)" --output json 2>/dev/null
+}
+
+prev_fn() {
+    local f="$1" m
+    m="$(cached "m-$f" metrics_24h "$f")"; [ -n "$m" ] || m='{}'
+    fn "$f" | jqf -r --argjson t "$RUNTIME_EOL" --argjson m "$m" "$RT_JQ"'
+      ($m.MetricDataResults // [] | map({key: .Id, value: ([.Values[]] | add // 0)}) | from_entries) as $x
+      | {Function: .FunctionName, Runtime: rt($t), "Runtime deprecation": (eol($t) // "-"), Handler: .Handler,
+         Memory: "\(.MemorySize) MB", Timeout: "\(.Timeout) s", Architecture: ((.Architectures // ["x86_64"]) | join(",")),
+         "Ephemeral storage": "\(.EphemeralStorage.Size // 512) MB", "Code size": (.CodeSize | hb), Package: (.PackageType // "Zip"),
+         Role: (.Role | split("/")[-1]), "Last modified": (.LastModified | d), State: ((.State // "Active") | st),
+         "Last update": (.LastUpdateStatus // "-"), Description: (.Description | cell),
+         "24h invocations": ($x.inv // 0 | floor), "24h errors": ($x.err // 0 | floor | if . > 0 then tostring | red else . end),
+         "24h throttles": ($x.thr // 0 | floor | if . > 0 then tostring | orange else . end),
+         "24h p95 duration": (if ($x.p95 // 0) > 0 then "\($x.p95 | floor) ms" else "-" end),
+         "Env vars (names)": ((.Environment.Variables // {}) | keys | if length == 0 then "-" else join(", ") end),
+         Layers: ([(.Layers // [])[] | .Arn | split(":") | "\(.[-2]):\(.[-1])"] | if length == 0 then "-" else . end),
+         VPC: (if .VpcConfig.VpcId then "\(.VpcConfig.VpcId) subnets=\(.VpcConfig.SubnetIds | length) sgs=\(.VpcConfig.SecurityGroupIds | join(","))" else "-" end),
+         "Dead-letter": (.DeadLetterConfig.TargetArn // "-"), Tracing: (.TracingConfig.Mode // "-"),
+         "Log group": (.LoggingConfig.LogGroup // "/aws/lambda/\(.FunctionName)")} | kv'
+    section "Triggers"
+    triggers "$f"
+}
+
+triggers() {  # event source mappings, resource-policy principals, EventBridge rules
+    local f="$1" esm pol rules out
+    esm="$(cached "esm-$f" aws lambda list-event-source-mappings --function-name "$f" --output json 2>/dev/null)"
+    pol="$(cached "pol-$f" aws lambda get-policy --function-name "$f" --query Policy --output text 2>/dev/null)"
+    rules="$(cached "rules-$f" aws events list-rule-names-by-target --target-arn "$(fn_arn "$f")" --query RuleNames --output text 2>/dev/null)"
+    out="$(
+      [ -n "$esm" ] && jqf -r '.EventSourceMappings[]? | "  \("mapping" | purple)  \(.EventSourceArn // "-" | split(":") | "\(.[2]):\(.[-1])")  \(.State | st)  batch=\(.BatchSize // "-")"' <<<"$esm"
+      [ -n "$pol" ] && [ "$pol" != None ] && jqf -r '.Statement[]? | "  \("invoke" | purple)  \(.Principal.Service // .Principal.AWS // .Principal | flat)  \(.Condition.ArnLike["AWS:SourceArn"] // .Condition.StringEquals["AWS:SourceAccount"] // "" | split(":") | .[2:] | join(":"))"' <<<"$pol"
+      for r in $rules; do [ "$r" != None ] && printf '  %srule%s     %s (EventBridge)\n' "$C_PUR" "$C_RST" "$r"; done
+    )"
+    printf '%s\n' "${out:-  none found (EventBridge Scheduler targets are not listed here: aws-events schedules)}"
+}
+
+esm_page() {
+    { section "Event source mappings · $1"
+      aws lambda list-event-source-mappings --function-name "$1" --output json | jq -C '.EventSourceMappings'; } | awsfz_page
+}
+
+reveal_env() {
+    awsfz_confirm "Show environment VALUES of $1 (may contain secrets)?" || return
+    fn "$1" | jqf -r '(.Environment.Variables // {}) | to_entries[] | "\(.key | pad(30) | cyan) \(.value)"' | awsfz_page
+}
+
+functions() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_F" src_functions; return; fi
+    while awsfz_pick --source src_functions --header "$H_F" --title Lambda --preview prev_fn --copy fn_arn \
+            --expect ctrl-l,ctrl-v,ctrl-e \
+            --keys "enter: report · ctrl-l: follow logs · ctrl-v: env values · ctrl-e: event sources · ctrl-y: ARN"; do
+        case "$PICK_KEY" in
+            ctrl-l) awsfz_window "logs:$PICK_ID" aws logs tail "$(log_group "$PICK_ID")" --follow --since 10m --format short ;;
+            ctrl-v) reveal_env "$PICK_ID" ;;
+            ctrl-e) esm_page "$PICK_ID" ;;
+            *) prev_fn "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+log_group() { local g; g="$(fn "$1" | jq -r '.LoggingConfig.LogGroup // empty' 2>/dev/null)"; printf '%s' "${g:-/aws/lambda/$1}"; }
+
+runtimes() {
+    awsj lambda list-functions >"$AWSFZ_TMP/fn.json" || exit 1
+    {
+        printf '%sLambda runtimes · %s%s\n\n' "$C_PINK$C_B" "$(awsfz_where)" "$C_RST"
+        jqf -r --argjson t "$RUNTIME_EOL" "$RT_JQ"'
+          .Functions | group_by(.Runtime // "image")[] | . as $g | .[0] | eol($t) as $e
+          | [rt($t), ($g | length | tostring), ($e // "-"),
+             (if $e == null then "-" else ($e + "T00:00:00" | until_days) as $d | if $d < 0 then "\(-$d)d ago" | red elif $d < 180 then "in \($d)d" | orange else "in \($d)d" end end),
+             ($g | map(.FunctionName) | .[0:4] | join(" ") + (if ($g | length) > 4 then " ..." else "" end))] | @tsv' "$AWSFZ_TMP/fn.json" \
+          | table $'RUNTIME\tFUNCTIONS\tDEPRECATION\tWHEN\tEXAMPLES'
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+errors() {
+    local q
+    q='[{"Id":"e","Expression":"SEARCH('"'"'{AWS/Lambda,FunctionName} MetricName=\"Errors\"'"'"', '"'"'Sum'"'"', 86400)","ReturnData":true},
+        {"Id":"t","Expression":"SEARCH('"'"'{AWS/Lambda,FunctionName} MetricName=\"Throttles\"'"'"', '"'"'Sum'"'"', 86400)","ReturnData":true},
+        {"Id":"i","Expression":"SEARCH('"'"'{AWS/Lambda,FunctionName} MetricName=\"Invocations\"'"'"', '"'"'Sum'"'"', 86400)","ReturnData":true}]'
+    awsj cloudwatch get-metric-data --metric-data-queries "$q" --start-time "$(date -u -d '-24 hour' +%FT%TZ)" \
+        --end-time "$(date -u +%FT%TZ)" >"$AWSFZ_TMP/err.json" || exit 1
+    {
+        printf '%sLambda errors and throttles, last 24h · %s%s\n\n' "$C_PINK$C_B" "$(awsfz_where)" "$C_RST"
+        jqf -r '[.MetricDataResults[] | {f: (.Label | split(" ")[0]), id: .Id, v: ([.Values[]] | add // 0)}]
+          | group_by(.f)[] | (map({key: .id, value: .v}) | from_entries) as $x
+          | select(($x.e // 0) > 0 or ($x.t // 0) > 0)
+          | [.[0].f, ($x.i // 0 | floor | tostring), ($x.e // 0 | floor | tostring | red),
+             (if ($x.i // 0) > 0 then "\(($x.e // 0) / $x.i * 1000 | floor / 10)%" else "-" end),
+             ($x.t // 0 | floor | if . > 0 then tostring | orange else tostring end), ($x.e // 0)] | @tsv' "$AWSFZ_TMP/err.json" \
+          | sort -t$'\t' -k6,6gr | cut -f1-5 | table $'FUNCTION\tINVOCATIONS\tERRORS\tERROR_RATE\tTHROTTLES'
+        printf '\n%s(no rows = no errors or throttles)  ·  aws-lambda logs FN for details%s\n' "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+logs() {
+    local f="${1:-}" since=1h follow=()
+    [ -n "$f" ] || die "usage: aws-lambda logs FUNCTION [-f] [-s 1h]"
+    shift
+    while [ $# -gt 0 ]; do
+        case "$1" in -f) follow=(--follow); shift ;; -s) since="$2"; shift 2 ;; *) die "unknown option $1" ;; esac
+    done
+    local g; g="$(aws lambda get-function-configuration --function-name "$f" --query 'LoggingConfig.LogGroup' --output text 2>/dev/null)"
+    case "$g" in ""|None) g="/aws/lambda/$f" ;; esac
+    info "aws logs tail $g --since $since ${follow[*]}"
+    if [ ${#follow[@]} -gt 0 ]; then aws logs tail "$g" --since "$since" --follow --format short
+    else aws logs tail "$g" --since "$since" --format short | awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        runtimes|runtime) runtimes ;;
+        errors|err) errors ;;
+        logs|log|tail) shift; logs "$@" ;;
+        *) functions "$@" ;;
+    esac
+}
+awsfz_run "$@"

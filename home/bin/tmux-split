@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# tmux-split — split a pane; if it is logged in somewhere, the new pane goes there too.
+#
+#   tmux-split h|v PANE [DIR]     (prefix | and prefix - in ~/.tmux.conf)
+#
+# Looks at the pane's foreground process. When it is ssh (or gotoaws / aws ssm
+# start-session), the new pane runs the exact same command line, read from /proc so
+# quoting survives. ~/.ssh/config has ControlMaster on, so ssh rides the existing
+# connection: no second login, no new key prompt. When that session ends the new pane
+# drops back to a local shell instead of closing. Otherwise: a normal split in DIR.
+set -u
+dir=${1:-h} pane=${2:?pane} path=${3:-$HOME}
+flag=-h; [[ $dir == v ]] && flag=-v
+
+tty=$(tmux display -p -t "$pane" '#{pane_tty}')
+cmd=""
+# foreground processes on the pane's tty (stat has "+"), newest first
+if [[ -d /proc ]]; then
+  while read -r pid stat comm; do
+    [[ $stat == *+* ]] || continue
+    args=()
+    while IFS= read -r -d '' a; do args+=("$a"); done < "/proc/$pid/cmdline" 2>/dev/null
+    (( ${#args[@]} )) || continue
+    case $comm in
+      ssh|gotoaws) ;;
+      aws) [[ " ${args[*]} " == *" ssm start-session "* ]] || continue ;;
+      *) continue ;;
+    esac
+    printf -v cmd '%q ' "${args[@]}"
+    break
+  done < <(ps -t "${tty#/dev/}" -o pid=,stat=,comm= --sort=-start_time 2>/dev/null)
+else
+  while read -r pid stat comm raw_args; do
+    comm=${comm##*/}
+    [[ $stat == *+* ]] || continue
+    read -r -a args <<<"$raw_args"
+    (( ${#args[@]} )) || continue
+    case $comm in
+      ssh|gotoaws) ;;
+      aws) [[ " ${args[*]} " == *" ssm start-session "* ]] || continue ;;
+      *) continue ;;
+    esac
+    printf -v cmd '%q ' "${args[@]}"
+    break
+  done < <(ps -t "${tty#/dev/}" -o pid=,stat=,comm=,args= 2>/dev/null | tail -r)
+fi
+
+if [[ -n $cmd ]]; then
+  tmux split-window "$flag" -t "$pane" -c "$path" "$cmd; exec \${SHELL:-bash} -l"
+else
+  tmux split-window "$flag" -t "$pane" -c "$path"
+fi

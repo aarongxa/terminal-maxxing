@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# shift-summary — gather what happened on your shift and have Claude write the handoff note.
+#
+#   shift-summary [-s SINCE] [-p] [-y]      (Alt+m E)
+#     -s SINCE   start of the shift: 8h, 90m, today, 07:00, "yesterday 22:00" (any `date -d`);
+#                default 9h, or SHIFT_SUMMARY_SINCE
+#     -p         print the gathered activity and stop (no Claude)
+#     -y         don't ask, hand it to Claude straight away
+#
+# Gathers, each only when that tool has a login (read-only, in parallel):
+#   Jira          issues you changed + your comments            (jira-fzf _shift)
+#   Confluence    pages you edited                              (confluence-fzf _shift)
+#   Zabbix        problems that started, acks / comments, open now (zabbix-fzf _shift)
+#   incident.io   incidents active or updated, with updates      (incident-fzf _shift)
+#   recordings    ~/incident-logs files from the shift (paths; Claude reads them)
+#   git           your commits in repos open in tmux panes or Claude sessions
+#   Claude        conversation titles from the shift              (claude-fzf _since)
+# Then shows a summary: Enter hands it to Claude (docs-scribe; claude-ask -k shift), which
+# writes ~/shift-notes/YYYY-MM-DD-HHMM.md · v view it · e edit it first · q quit.
+# Nothing is posted anywhere; the note stays on this machine.
+set -u
+self=$(readlink -f "$0")
+BIN=${self%/*}
+since_arg=${SHIFT_SUMMARY_SINCE:-9h} print=0 yes=0
+while getopts 's:pyh' o; do
+  case $o in s) since_arg=$OPTARG ;; p) print=1 ;; y) yes=1 ;;
+    *) sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+done
+
+case $since_arg in
+  *[0-9]h) since=$(date -d "-${since_arg%h} hours" +%s) ;;
+  *[0-9]m) since=$(date -d "-${since_arg%m} minutes" +%s) ;;
+  *)       since=$(date -d "$since_arg" +%s 2>/dev/null) || { echo "shift-summary: cannot read the time '$since_arg'" >&2; exit 1; } ;;
+esac
+now=$(date +%s)
+(( since < now )) || { echo "shift-summary: '$since_arg' is in the future" >&2; exit 1; }
+
+C_DIM=$'\e[2m' C_GRN=$'\e[32m' C_RED=$'\e[31m' C_BLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+rgb() { local h=${1#\#}; printf '\e[38;2;%d;%d;%dm' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+[[ -n ${TM_GREEN:-} ]] && C_GRN=$(rgb "$TM_GREEN") C_RED=$(rgb "$TM_RED") C_DIM=$(rgb "$TM_COMMENT")
+
+work=${XDG_RUNTIME_DIR:-$HOME/.cache}/shift-summary.$$
+mkdir -p -m 700 "$work"
+trap 'find "$work" -mindepth 1 -delete 2>/dev/null; rmdir "$work" 2>/dev/null' EXIT
+
+#--------------------------------------------------------------------------
+# sources: each writes $work/<name>.out (text) and .err; exit status = ok / failed
+#--------------------------------------------------------------------------
+recordings() {
+  local root=${TMUX_RECORD_DIR:-$HOME/incident-logs} f live
+  [[ -d $root ]] || return 0
+  find "$root" -name '*.log' -newermt "@$since" -printf '%T@\t%p\n' | sort -n | cut -f2 | while read -r f; do
+    live=""; tmux list-panes -a -F '#{@recording_file}' 2>/dev/null | grep -qxF "$f" && live=" (still recording)"
+    printf -- '- %s  %s lines%s\n' "$f" "$(wc -l < "$f")" "$live"
+    sed -n '2,3p' "$f" | sed 's/^# /    /'
+  done
+}
+
+git_commits() {
+  local d r email seen=" "
+  { tmux list-panes -a -F '#{pane_current_path}' 2>/dev/null
+    "$BIN/claude-fzf" _since "$since" 2>/dev/null | cut -f2; } | sort -u | while read -r d; do
+    [[ -d $d ]] || continue
+    r=$(git -C "$d" rev-parse --show-toplevel 2>/dev/null) || continue
+    [[ $seen == *" $r "* ]] && continue; seen+="$r "
+    email=$(git -C "$r" config user.email) || continue
+    git -C "$r" log --all --since="@$since" --author="$email" --date=format:%H:%M \
+        --format="    %ad %h %s" 2>/dev/null | sed "1i - ${r/#$HOME/\~}"
+  done
+}
+
+claude_sessions() {
+  "$BIN/claude-fzf" _since "$since" | while IFS=$'\t' read -r t cwd title; do
+    printf -- '- %s  %s  %s\n' "$t" "${cwd/#$HOME/\~}" "$title"
+  done
+}
+
+declare -A TITLE=([jira]="Jira — issues I changed, with my comments" [zabbix]="Zabbix"
+  [incident]="incident.io — incidents active or updated" [rec]="Terminal recordings (read these files for detail)"
+  [git]="Git — my commits" [claude]="Claude Code conversations" [wiki]="Confluence — pages I edited")
+ORDER=(incident zabbix jira wiki rec git claude)
+
+run() {   # name cmd...
+  local n=$1; shift
+  if declare -F "$1" >/dev/null; then "$@"; else timeout 90 "$@"; fi </dev/null >"$work/$n.out" 2>"$work/$n.err"
+  echo $? >"$work/$n.rc"
+}
+printf '%sGathering activity since %s…%s\n' "$C_BLD" "$(date -d "@$since" '+%a %H:%M')" "$C_OFF"
+run jira     "$BIN/jira-fzf" _shift "$since" &
+run wiki     "$BIN/confluence-fzf" _shift "$since" &
+run zabbix   "$BIN/zabbix-fzf" _shift "$since" &
+run incident "$BIN/incident-fzf" _shift "$since" &
+run rec      recordings &
+run git      git_commits &
+run claude   claude_sessions &
+wait
+
+#--------------------------------------------------------------------------
+# report
+#--------------------------------------------------------------------------
+ctx=$work/activity.md
+tz=$(date +%Z)
+{
+  echo "# Shift activity — $(hostname -s), $(date -d "@$since" '+%a %d %b %H:%M') → $(date -d "@$now" '+%H:%M') $tz"
+  echo "(UTC: $(date -u -d "@$since" '+%d %b %H:%M') → $(date -u -d "@$now" '+%H:%M'))"
+  for n in "${ORDER[@]}"; do
+    echo; echo "## ${TITLE[$n]}"
+    if [[ $(cat "$work/$n.rc") != 0 ]]; then
+      echo "(not available: $(sed 's/^[a-z-]*: //' "$work/$n.err" | grep -m1 . || echo 'no login or no answer'))"
+    elif [[ -s $work/$n.out ]]; then sed 's/\x1b\[[0-9;]*m//g' "$work/$n.out"
+    else echo "(nothing)"; fi
+  done
+} > "$ctx"
+
+if (( print )); then cat "$ctx"; exit 0; fi
+
+for n in "${ORDER[@]}"; do
+  rc=$(cat "$work/$n.rc"); lines=$(grep '^- ' "$work/$n.out" | grep -vc '^- none$')
+  if [[ $rc != 0 ]]; then printf '  %s–%s %-12s %sskipped: %s%s\n' "$C_DIM" "$C_OFF" "$n" "$C_DIM" \
+      "$(sed 's/^[a-z-]*: //' "$work/$n.err" | grep -m1 . | cut -c1-80 || echo 'no login')" "$C_OFF"
+  else printf '  %s✓%s %-12s %s\n' "$C_GRN" "$C_OFF" "$n" "$lines item(s)"; fi
+done
+
+notes=$HOME/shift-notes
+out=$notes/$(date +%Y-%m-%d-%H%M).md
+prompt="Write my end-of-shift handoff note for $(date -d "@$since" '+%a %d %b %H:%M')–$(date -d "@$now" '+%H:%M') $tz from the activity below. The reader is the next on-call engineer.
+Sections: 1) TL;DR (three bullets). 2) Incidents and alerts: what fired, what was done, where each stands now. 3) Tickets and docs: what moved and what is next. 4) Changes made: commits, and commands from the terminal recordings (read the recording files listed when they matter). 5) Open items and what to watch next shift.
+Use only the activity and the files it points to; write \"unknown\" rather than guess. Local times, with UTC in brackets. Save the note to $out and show it to me. Do not post anything to Jira, Slack, incident.io or anywhere else."
+
+if (( ! yes )); then
+  while :; do
+    printf '\n%sEnter%s hand to Claude · %sv%s view · %se%s edit first · %sq%s quit ' "$C_BLD" "$C_OFF" "$C_BLD" "$C_OFF" "$C_BLD" "$C_OFF" "$C_BLD" "$C_OFF"
+    read -rsn1 k </dev/tty; echo
+    case $k in
+      v) less -R "$ctx" ;;
+      e) ${EDITOR:-nvim} "$ctx" ;;
+      q|$'\e') exit 0 ;;
+      "") break ;;
+    esac
+  done
+fi
+
+mkdir -p -m 700 "$notes"
+"$BIN/claude-ask" -k shift -n "shift $(date +%a\ %d)" -d "$notes" -f "$ctx" "$prompt"

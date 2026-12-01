@@ -1,0 +1,203 @@
+#!/usr/bin/env bash
+# aws-health — scheduled maintenance, AWS Health events, service quotas and
+#              Trusted Advisor.
+#
+# Usage:
+#   aws-health [-A]       open + upcoming AWS Health events (EC2 retirements, RDS
+#                         maintenance, service issues) with affected resources.
+#                         The Health API needs a Business/Enterprise support plan;
+#                         without one this shows EC2 scheduled events + RDS
+#                         pending maintenance instead (-A = every enabled region)
+#   aws-health quotas     key service quotas vs. current usage (red > 80%)
+#   aws-health advisor    Trusted Advisor checks in warning/error
+#                         (needs Business/Enterprise support)
+#
+# Picker: enter details + affected resources · ctrl-y copy id
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+support_note() {  # what
+    printf '%s%s needs a Business or Enterprise support plan, which %s does not have.%s\n' \
+        "$C_ORA" "$1" "${AWS_PROFILE:-this account}" "$C_RST" >&2
+}
+
+# --- Events -------------------------------------------------------------------------------------
+health_api() {  # → 0 when the Health API answered (events in health.json)
+    [ -f "$AWSFZ_TMP/health.mode" ] && { [ "$(cat "$AWSFZ_TMP/health.mode")" = api ]; return; }
+    if aws health describe-events --region us-east-1 --output json \
+           --filter eventStatusCodes=open,upcoming >"$AWSFZ_TMP/health.json" 2>"$AWSFZ_TMP/health.err"; then
+        echo api >"$AWSFZ_TMP/health.mode"; return 0
+    fi
+    echo fallback >"$AWSFZ_TMP/health.mode"; return 1
+}
+
+fallback_region() {  # region → JSON lines {id, source, ...}
+    local r="$1"
+    aws ec2 describe-instance-status --region "$r" --include-all-instances --output json \
+        --filters Name=event.code,Values=instance-reboot,system-reboot,system-maintenance,instance-retirement,instance-stop 2>/dev/null \
+      | jq -c --arg r "$r" '.InstanceStatuses[]? | . as $i | .Events[]? | select((.Description // "") | test("^\\[Completed\\]|^\\[Canceled\\]") | not)
+          | {id: "\($i.InstanceId):\(.InstanceEventId // .Code)", source: "EC2", service: "EC2", event: .Code, status: "scheduled",
+             region: $r, resource: $i.InstanceId, start: .NotBefore, end: .NotAfter, detail: .Description, raw: .}'
+    aws rds describe-pending-maintenance-actions --region "$r" --output json 2>/dev/null \
+      | jq -c --arg r "$r" '.PendingMaintenanceActions[]? | .ResourceIdentifier as $res | .PendingMaintenanceActionDetails[]
+          | {id: "\($res | split(":") | .[-1]):\(.Action)", source: "RDS", service: "RDS", event: .Action, status: (if .AutoAppliedAfterDate or .ForcedApplyDate then "scheduled" else "available" end),
+             region: $r, resource: ($res | split(":") | .[-2:] | join(":")), start: (.CurrentApplyDate // .AutoAppliedAfterDate // .ForcedApplyDate),
+             end: .ForcedApplyDate, detail: .Description, raw: .}'
+}
+
+src_events() {
+    if health_api; then
+        jqf -r '.events[] | [.arn, (.service | cell), (.eventTypeCode | sub("^AWS_[A-Z0-9]+_"; "") | cell), (.statusCode | if . == "open" then orange else . end),
+            (.region | cell), (.eventTypeCategory | if . == "issue" then red elif . == "scheduledChange" then yellow else . end),
+            (.startTime | d), (.endTime | d), (.lastUpdatedTime | ago)] | @tsv' "$AWSFZ_TMP/health.json" \
+          | sort -t$'\t' -k7,7
+        return
+    fi
+    local regions="$AWS_REGION" r
+    [ -n "${HEALTH_ALL:-}" ] && regions="$(awsfz_regions)"
+    for r in $regions; do fallback_region "$r" >"$AWSFZ_TMP/fb.$r.jsonl" & done; wait
+    cat "$AWSFZ_TMP"/fb.*.jsonl 2>/dev/null >"$AWSFZ_TMP/fallback.jsonl"
+    jqf -r '[.id, .service, (.event | cell), (.status | if . == "scheduled" then orange else . end), .region, (.resource | cell),
+        (.start | d), (.end | d), (.detail | cell | .[0:70])] | @tsv' "$AWSFZ_TMP/fallback.jsonl" | sort -t$'\t' -k7,7
+}
+H_API=$'SERVICE\tEVENT\tSTATUS\tREGION\tCATEGORY\tSTART\tEND\tUPDATED'
+H_FB=$'SERVICE\tEVENT\tSTATUS\tREGION\tRESOURCE\tSTART/APPLY\tDEADLINE\tDESCRIPTION'
+
+prev_event() {
+    if [ "$(cat "$AWSFZ_TMP/health.mode" 2>/dev/null)" = api ]; then
+        cached "ed-$1" awsj health describe-event-details --region us-east-1 --event-arns "$1" \
+          | jqf -r '.successfulSet[0] | {Service: .event.service, Event: .event.eventTypeCode, Status: .event.statusCode, Region: .event.region,
+              Start: (.event.startTime | d), End: (.event.endTime | d)} | kv, "", (.eventDescription.latestDescription // "")'
+        section "Affected resources"
+        cached "ae-$1" awsj health describe-affected-entities --region us-east-1 --filter "eventArns=$1" \
+          | jqf -r '.entities | if length == 0 then "  (none listed)" else .[] | "  \(.entityValue)  \(.statusCode // "" | st)  \(.lastUpdatedTime // "" | d)" end'
+    else
+        jqf -r --arg id "$1" 'select(.id == $id) | {Service: .service, Event: .event, Status: .status, Region: .region, Resource: .resource,
+            Start: (.start | d), Deadline: (.end | d), Description: .detail, Details: .raw} | kv' "$AWSFZ_TMP/fallback.jsonl"
+    fi
+}
+
+events() {
+    local h=$H_API
+    health_api || { support_note "The AWS Health API"
+                    local where="$AWS_REGION"; [ -n "${HEALTH_ALL:-}" ] && where="all regions"
+                    info "showing EC2 scheduled events + RDS pending maintenance ($where) instead"; h=$H_FB; }
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$h" src_events; return; fi
+    while awsfz_pick --source src_events --header "$h" --title "Health${HEALTH_ALL:+ (all regions)}" --preview prev_event \
+            --keys "enter: details + affected resources"; do
+        prev_event "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Service quotas -----------------------------------------------------------------------------
+# service:code:fallback-counter
+QUOTAS="ec2:L-1216C47A:
+ec2:L-34B43A08:
+ec2:L-0263D0A3:count_eips
+vpc:L-F678F1CE:count_vpcs
+vpc:L-FE5A380F:count_nat_per_az
+vpc:L-DF5E4CA3:count_enis
+elasticloadbalancing:L-53DA6B97:
+elasticloadbalancing:L-69A177A2:
+rds:L-7B6409FD:
+lambda:L-B99A9384:
+eks:L-1194D53C:count_eks"
+
+count_eips() { aws ec2 describe-addresses --output json | jq '.Addresses | length'; }
+count_enis() { aws ec2 describe-network-interfaces --query 'length(NetworkInterfaces)' --output text; }
+count_vpcs() { aws ec2 describe-vpcs --query 'length(Vpcs)' --output text; }
+count_eks()  { aws eks list-clusters --output json | jq '.clusters | length'; }
+count_nat_per_az() {
+    local n s
+    n="$(aws ec2 describe-nat-gateways --filter Name=state,Values=available,pending --output json)" || return 1
+    s="$(aws ec2 describe-subnets --output json)" || return 1
+    jq -n --argjson n "$n" --argjson s "$s" '($s.Subnets | map({key: .SubnetId, value: .AvailabilityZone}) | from_entries) as $az
+        | [$n.NatGateways[] | $az[.SubnetId]] | group_by(.) | map(length) | max // 0'
+}
+
+quota_one() {  # service code counter → writes q.<code>.json {name, value, usage, how}
+    local s="$1" c="$2" fn="$3" q
+    q="$(aws service-quotas get-service-quota --service-code "$s" --quota-code "$c" --output json 2>/dev/null \
+        || aws service-quotas get-aws-default-service-quota --service-code "$s" --quota-code "$c" --output json 2>/dev/null)" || return 0
+    local used=null how=""
+    if [ -n "$fn" ]; then used="$("$fn" 2>/dev/null)"; [[ "$used" =~ ^[0-9]+$ ]] || used=null; how=count; fi
+    jq -c --argjson u "$used" --arg how "$how" --arg s "$s" '.Quota | {service: $s, code: .QuotaCode, name: .QuotaName, value: .Value,
+        adjustable: .Adjustable, metric: .UsageMetric, usage: $u, how: $how}' <<<"$q" >"$AWSFZ_TMP/q.$c.json"
+}
+
+src_quotas() {
+    rm -f "$AWSFZ_TMP"/q.*.json
+    while IFS=: read -r s c fn; do quota_one "$s" "$c" "$fn" & done <<<"$QUOTAS"
+    wait
+    cat "$AWSFZ_TMP"/q.*.json 2>/dev/null | jq -s . >"$AWSFZ_TMP/quotas.json"
+    # usage for every quota with a CloudWatch usage metric: one get-metric-data call (24h peak)
+    jq '[.[] | select(.metric != null and .usage == null) | {Id: (.code | ascii_downcase | gsub("-"; "_")),
+          MetricStat: {Metric: {Namespace: .metric.MetricNamespace, MetricName: .metric.MetricName,
+            Dimensions: (.metric.MetricDimensions // {} | to_entries | map({Name: .key, Value: .value}))},
+          Period: 3600, Stat: (.metric.MetricStatisticRecommendation // "Maximum")}}]' "$AWSFZ_TMP/quotas.json" >"$AWSFZ_TMP/qq.json"
+    if [ "$(jq length "$AWSFZ_TMP/qq.json")" -gt 0 ]; then
+        aws cloudwatch get-metric-data --metric-data-queries "file://$AWSFZ_TMP/qq.json" --output json \
+            --start-time "$(date -u -d '-24 hour' +%FT%H:00:00Z)" --end-time "$(date -u +%FT%H:%M:00Z)" >"$AWSFZ_TMP/qm.json" 2>/dev/null \
+            || echo '{}' >"$AWSFZ_TMP/qm.json"
+    else echo '{}' >"$AWSFZ_TMP/qm.json"; fi
+    jqf -r --slurpfile m "$AWSFZ_TMP/qm.json" '
+      ($m[0].MetricDataResults // [] | map({key: .Id, value: (.Values | max)}) | from_entries) as $u
+      | .[] | (.usage // $u[.code | ascii_downcase | gsub("-"; "_")]) as $used
+      | (if $used != null and .value > 0 then $used / .value * 100 else null end) as $pct
+      | [.code, .service, (.name | cell | .[0:70]), (.value | floor | tostring), ($used // "?" | if type == "number" then floor | tostring else . end),
+         ($pct | if . == null then "-" elif . > 80 then "\(floor)%" | red elif . > 60 then "\(floor)%" | orange else "\(floor)%" | green end),
+         (if .how == "count" then "counted now" elif $used != null then "CloudWatch 24h peak" elif .metric != null then "no datapoints" | dim else "no usage metric" | dim end),
+         (if .adjustable then "yes" else "no" end), ($pct // -1 | tostring)] | @tsv' "$AWSFZ_TMP/quotas.json" \
+      | sort -t$'\t' -k9,9gr | cut -f1-8
+}
+H_Q=$'SERVICE\tQUOTA\tLIMIT\tUSED\tPCT\tUSAGE_FROM\tADJUSTABLE'
+prev_quota() {
+    jq --arg c "$1" '.[] | select(.code == $c)' "$AWSFZ_TMP/quotas.json" | kv
+    printf '\n%sRaise it: Service Quotas console, or\n  aws service-quotas request-service-quota-increase --service-code SERVICE --quota-code %s --desired-value N%s\n' "$C_DIM" "$1" "$C_RST"
+}
+quotas() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_Q" src_quotas; return; fi
+    while awsfz_pick --source src_quotas --header "$H_Q" --title "Quotas" --preview prev_quota --keys "enter: details · red > 80% used"; do
+        prev_quota "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Trusted Advisor -----------------------------------------------------------------------------
+src_advisor() {
+    awsj support describe-trusted-advisor-checks --language en --region us-east-1 >"$AWSFZ_TMP/ta.json" 2>/dev/null || return 1
+    local ids; mapfile -t ids < <(jq -r '.checks[].id' "$AWSFZ_TMP/ta.json")
+    awsj support describe-trusted-advisor-check-summaries --region us-east-1 --check-ids "${ids[@]}" >"$AWSFZ_TMP/tas.json" || return 1
+    jqf -r --slurpfile c "$AWSFZ_TMP/ta.json" '($c[0].checks | map({key: .id, value: .}) | from_entries) as $ck
+      | .summaries[] | select(.status == "warning" or .status == "error")
+      | [.checkId, ($ck[.checkId].category | gsub("_"; " ")), ($ck[.checkId].name | cell | .[0:70]),
+         (.status | if . == "error" then red else orange end), (.resourcesSummary.resourcesFlagged | tostring),
+         (.categorySpecificSummary.costOptimizing.estimatedMonthlySavings // 0 | if . > 0 then "$" + money else "-" end),
+         (.timestamp | ago), (if .status == "error" then "0" else "1" end)] | @tsv' "$AWSFZ_TMP/tas.json" \
+      | sort -t$'\t' -k8,8 -k2,2 | cut -f1-7
+}
+H_TA=$'CATEGORY\tCHECK\tSTATUS\tFLAGGED\tSAVINGS/MO\tCHECKED'
+prev_advisor() {
+    jqf -r --arg id "$1" '.checks[] | select(.id == $id) | "\(.name | pink)\n\(.category)\n\n\(.description | gsub("<[^>]*>"; ""))"' "$AWSFZ_TMP/ta.json"
+}
+advisor() {
+    if ! aws support describe-trusted-advisor-checks --language en --region us-east-1 --query 'checks[0].id' --output text >/dev/null 2>&1; then
+        support_note "Trusted Advisor (beyond the free core checks in the console)"; exit 1
+    fi
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_TA" src_advisor; return; fi
+    while awsfz_pick --source src_advisor --header "$H_TA" --title "Trusted Advisor" --preview prev_advisor --keys "enter: description"; do
+        prev_advisor "$PICK_ID" | awsfz_page
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        -A) export HEALTH_ALL=1; events ;;
+        quotas|quota|limits) quotas ;;
+        advisor|ta|trusted-advisor) advisor ;;
+        ""|events) [ "${2:-}" = -A ] && export HEALTH_ALL=1; events ;;
+        *) die "unknown command '$1' (events, -A, quotas, advisor)" ;;
+    esac
+}
+awsfz_run "$@"

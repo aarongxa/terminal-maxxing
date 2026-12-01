@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# aws-rds — RDS / Aurora instances and clusters: endpoints, class, storage,
+#           backups, maintenance, events, snapshots.
+#
+# Usage:
+#   aws-rds [filter]      instances + Aurora clusters
+#   aws-rds snapshots     manual + automated snapshots
+#   aws-rds endpoints     plain list of endpoints (id, host:port, engine)
+#   aws-rds ri            reserved DB instances expiry (same as aws-cost ri)
+#
+# Picker: enter full details · ctrl-y copy endpoint:port · ctrl-e events (24h)
+#         ctrl-n snapshots of this DB · ctrl-l log files
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+src_dbs() {
+    awsj rds describe-db-instances >"$AWSFZ_TMP/dbi.json" || return 1
+    awsj rds describe-db-clusters 2>/dev/null >"$AWSFZ_TMP/dbc.json" || echo '{"DBClusters":[]}' >"$AWSFZ_TMP/dbc.json"
+    { jqf -r '.DBClusters[] | [.DBClusterIdentifier + " 0", "cluster:" + .DBClusterIdentifier, .DBClusterIdentifier, ("cluster" | purple),
+        "\(.Engine) \(.EngineVersion)", "\(.DBClusterMembers | length) members", (.Status | st),
+        (if .MultiAZ then "multi" else "-" end), (if .AllocatedStorage > 1 then "\(.AllocatedStorage)G" else "auto" end),
+        "\(.Endpoint // "-"):\(.Port)"] | @tsv' "$AWSFZ_TMP/dbc.json"
+    jqf -r '.DBInstances[] | [(.DBClusterIdentifier // .DBInstanceIdentifier) + " 1", .DBInstanceIdentifier, .DBInstanceIdentifier,
+        (if .DBClusterIdentifier then "  member" | dim else "instance" end),
+        "\(.Engine) \(.EngineVersion)", .DBInstanceClass, (.DBInstanceStatus | st),
+        (if .MultiAZ then "multi" else "-" end), "\(.AllocatedStorage)G \(.StorageType)",
+        "\(.Endpoint.Address // "-"):\(.Endpoint.Port // "")"] | @tsv' "$AWSFZ_TMP/dbi.json"
+    } | sort -t$'\t' -k1,1 | cut -f2-
+}
+H_DB=$'IDENTIFIER\tKIND\tENGINE\tCLASS\tSTATUS\tMULTI_AZ\tSTORAGE\tENDPOINT'
+
+dbi() { jq --arg id "$1" '.DBInstances[] | select(.DBInstanceIdentifier == $id)' "$AWSFZ_TMP/dbi.json"; }
+dbc() { jq --arg id "${1#cluster:}" '.DBClusters[] | select(.DBClusterIdentifier == $id)' "$AWSFZ_TMP/dbc.json"; }
+
+endpoint_of() {
+    case "$1" in
+        cluster:*) dbc "$1" | jq -r '"\(.Endpoint):\(.Port)"' ;;
+        *) dbi "$1" | jq -r '"\(.Endpoint.Address):\(.Endpoint.Port)"' ;;
+    esac
+}
+
+prev_db() {
+    case "$1" in
+        cluster:*) dbc "$1" | jqf -r '{Cluster: .DBClusterIdentifier, Status: (.Status | st), Engine: "\(.Engine) \(.EngineVersion)", Mode: .EngineMode,
+            Writer: .Endpoint, Reader: .ReaderEndpoint, Port, Members: [.DBClusterMembers[] | "\(.DBInstanceIdentifier) \(if .IsClusterWriter then "writer" else "reader" end)"],
+            MultiAZ, Encrypted: .StorageEncrypted, Backups: "\(.BackupRetentionPeriod)d, window \(.PreferredBackupWindow)",
+            Maintenance: .PreferredMaintenanceWindow, DeletionProtection, IAMAuth: .IAMDatabaseAuthenticationEnabled,
+            Serverless: (.ServerlessV2ScalingConfiguration // null | if . then "\(.MinCapacity)-\(.MaxCapacity) ACU" else null end),
+            ParameterGroup: .DBClusterParameterGroup, SecurityGroups: [.VpcSecurityGroups[].VpcSecurityGroupId],
+            Created: (.ClusterCreateTime | d)} | kv' ;;
+        *) dbi "$1" | jqf -r '{Instance: .DBInstanceIdentifier, Status: (.DBInstanceStatus | st), Engine: "\(.Engine) \(.EngineVersion)",
+            Class: .DBInstanceClass, Cluster: .DBClusterIdentifier, Endpoint: "\(.Endpoint.Address // "-"):\(.Endpoint.Port // "")",
+            Storage: "\(.AllocatedStorage) GiB \(.StorageType)\(if .Iops then " \(.Iops) IOPS" else "" end)\(if .MaxAllocatedStorage then " (autoscale to \(.MaxAllocatedStorage))" else "" end)",
+            MultiAZ, AZ: .AvailabilityZone, Public: .PubliclyAccessible, Encrypted: .StorageEncrypted,
+            Backups: "\(.BackupRetentionPeriod)d, window \(.PreferredBackupWindow // "-"), latest restorable \(.LatestRestorableTime | d)",
+            Maintenance: .PreferredMaintenanceWindow, AutoMinorUpgrade: .AutoMinorVersionUpgrade, DeletionProtection,
+            PerformanceInsights: .PerformanceInsightsEnabled, IAMAuth: .IAMDatabaseAuthenticationEnabled,
+            ParameterGroups: [.DBParameterGroups[] | "\(.DBParameterGroupName) (\(.ParameterApplyStatus))"],
+            Subnets: .DBSubnetGroup.DBSubnetGroupName, VPC: .DBSubnetGroup.VpcId, SecurityGroups: [.VpcSecurityGroups[].VpcSecurityGroupId],
+            ReadReplicas: .ReadReplicaDBInstanceIdentifiers, ReplicaOf: .ReadReplicaSourceDBInstanceIdentifier,
+            PendingChanges: (.PendingModifiedValues | if . == {} then null else . end), Created: (.InstanceCreateTime | d),
+            Tags: ((.TagList // []) | map({(.Key): .Value}) | add)} | kv' ;;
+    esac
+    local pending
+    pending="$(cached "pma" awsj rds describe-pending-maintenance-actions)"
+    jqf -r --arg id "${1#cluster:}" '.PendingMaintenanceActions[] | select(.ResourceIdentifier | endswith(":" + $id))
+        | .PendingMaintenanceActionDetails[] | "\("pending maintenance" | orange)  \(.Action) \(.Description // "") \(if .AutoAppliedAfterDate then "auto after " + (.AutoAppliedAfterDate | day) else "" end)"' <<<"$pending" 2>/dev/null
+}
+
+events() {
+    local id="${1#cluster:}" type=db-instance
+    [[ "$1" == cluster:* ]] && type=db-cluster
+    awsj rds describe-events --source-identifier "$id" --source-type "$type" --duration 1440 \
+        | jqf -r '.Events | if length == 0 then "no events in the last 24h" else (.[] | "\(.Date | d | dim)  \(.Message)") end' | awsfz_page
+}
+logfiles() {
+    [[ "$1" == cluster:* ]] && { warn "pick an instance (not the cluster) for log files"; awsfz_pause; return; }
+    local f
+    f="$(awsj rds describe-db-log-files --db-instance-identifier "$1" \
+        | jqf -r '.DescribeDBLogFiles | sort_by(-.LastWritten)[] | "\(.LogFileName)\t\(.LogFileName)  \(.Size | hb)  \(.LastWritten / 1000 | todate | d)"' \
+        | fzf --ansi --reverse --border=rounded --border-label=" log files · $1 " --delimiter=$'\t' --with-nth=2 --header="enter: view last 1000 lines")" || return
+    aws rds download-db-log-file-portion --db-instance-identifier "$1" --log-file-name "${f%%$'\t'*}" --starting-token 0 --output text 2>/dev/null \
+        | tail -1000 | awsfz_page
+}
+
+dbs() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_DB" src_dbs; return; fi
+    while awsfz_pick --source src_dbs --header "$H_DB" --title RDS --preview prev_db --copy endpoint_of \
+            --expect ctrl-e,ctrl-n,ctrl-l \
+            --keys "enter: details · ctrl-y: copy endpoint · ctrl-e: events · ctrl-n: snapshots · ctrl-l: logs"; do
+        case "$PICK_KEY" in
+            ctrl-e) events "$PICK_ID" ;;
+            ctrl-n) SNAP_DB="$PICK_ID" snapshots ;;
+            ctrl-l) logfiles "$PICK_ID" ;;
+            *) { prev_db "$PICK_ID"; } | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Snapshots ------------------------------------------------------------------------------------
+src_snaps() {
+    local fi=() fc=()
+    case "${SNAP_DB:-}" in
+        cluster:*) fc=(--db-cluster-identifier "${SNAP_DB#cluster:}"); fi=(--db-instance-identifier __none__) ;;
+        ?*) fi=(--db-instance-identifier "$SNAP_DB"); fc=(--db-cluster-identifier __none__) ;;
+    esac
+    { awsj rds describe-db-snapshots "${fi[@]}" 2>/dev/null || echo '{}'; } >"$AWSFZ_TMP/snap-i.json"
+    { awsj rds describe-db-cluster-snapshots "${fc[@]}" 2>/dev/null || echo '{}'; } >"$AWSFZ_TMP/snap-c.json"
+    { jqf -r '.DBSnapshots[]? | [.DBSnapshotIdentifier, .DBSnapshotIdentifier, .DBInstanceIdentifier, .SnapshotType, (.Status | st), (.SnapshotCreateTime | d), "\(.AllocatedStorage)G", .Engine, .SnapshotCreateTime] | @tsv' "$AWSFZ_TMP/snap-i.json"
+      jqf -r '.DBClusterSnapshots[]? | [.DBClusterSnapshotIdentifier, .DBClusterSnapshotIdentifier, .DBClusterIdentifier, .SnapshotType, (.Status | st), (.SnapshotCreateTime | d), "\(.AllocatedStorage)G", .Engine, .SnapshotCreateTime] | @tsv' "$AWSFZ_TMP/snap-c.json"
+    } | sort -t$'\t' -k9,9r | cut -f1-8
+}
+H_SNAP=$'SNAPSHOT\tSOURCE\tTYPE\tSTATUS\tCREATED\tSIZE\tENGINE'
+snapshots() {
+    export SNAP_DB; rm -f "$AWSFZ_TMP/rows.src_snaps"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_SNAP" src_snaps; return; fi
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_snaps --header "$H_SNAP" --title "Snapshots${SNAP_DB:+ $SNAP_DB}" --keys "enter: JSON"; do
+        jq -s --arg id "$PICK_ID" '[.[0].DBSnapshots[]?, .[1].DBClusterSnapshots[]?] | map(select((.DBSnapshotIdentifier // .DBClusterSnapshotIdentifier) == $id)) | .[0]' \
+            "$AWSFZ_TMP/snap-i.json" "$AWSFZ_TMP/snap-c.json" | awsfz_json
+    done
+    PICK_QUERY="$q"
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local cmd="${1:-}"
+    case "$cmd" in
+        ri|reserved) shift; exec "$AWSFZ_ROOT/bin/aws-cost" ri "$@" ;;
+    esac
+    awsfz_init
+    case "$cmd" in
+        snap|snaps|snapshots) snapshots ;;
+        endpoints|ep) AWSFZ_PLAIN=1 awsfz_plain $'IDENTIFIER\tKIND\tENGINE\tCLASS\tSTATUS\tMULTI_AZ\tSTORAGE\tENDPOINT' src_dbs ;;
+        *) dbs "$@" ;;
+    esac
+}
+awsfz_run "$@"

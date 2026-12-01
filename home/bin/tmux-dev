@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# tmux-dev — IDE-style tmux window: Neovim on the left, AI CLI (Claude or Gemini) on the right.
+#
+#   tmux-dev [dir]        open (or jump to) the dev window for dir (default: $PWD,
+#                         widened to the git root)
+#   tmux-dev -g [dir]     use Gemini CLI (default model: gemini-4-neon) instead of Claude
+#   tmux-dev FILE         same, with nvim opening FILE (window cwd = its directory)
+#   tmux-dev -p [-g]      fzf picker: open dev windows (●), then the top level of ~
+#                         only: directories first (git repos get a git icon), then
+#                         files. Opens exactly what you pick; type a path + Enter
+#                         for anything deeper.
+#
+# tmux bindings (~/.tmux.conf):  Alt+o = picker popup   PREFIX + V = current dir
+#
+# Env: TMUX_DEV_CLAUDE_PCT (right pane width %, default 42)
+#      TMUX_DEV_AI / @tm_ai (claude | gemini), GEMINI_MODEL (default: gemini-4-neon)
+set -euo pipefail
+
+pct="${TMUX_DEV_CLAUDE_PCT:-42}"
+ai="${TMUX_DEV_AI:-}"
+# Nerd Font icons, built from bytes so editors/tools can't strip them
+gm=$(printf '\xef\x90\x98')   # git-branch  U+F418
+dm=$(printf '\xef\x81\xbb')   # folder      U+F07B
+fm=$(printf '\xef\x85\x9b')   # file        U+F15B
+ide_dir="$HOME/.claude/ide"
+self=$(readlink -f "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+die() { tmux display-message "tmux-dev: $*" 2>/dev/null || echo "tmux-dev: $*" >&2; exit 1; }
+[[ -n "${TMUX:-}" ]] || die "run inside tmux"
+
+resolve_ai() {
+  local v="${ai:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}"
+  case "$v" in
+    gemini) echo gemini ;;
+    claude) echo claude ;;
+    *) command -v claude >/dev/null 2>&1 && echo claude || echo gemini ;;
+  esac
+}
+
+gemini_model() {
+  local m="${GEMINI_MODEL:-gemini-4-neon}"
+  case "$m" in neon|Neon|NEON) echo "gemini-4-neon" ;; *) echo "$m" ;; esac
+}
+
+# Window already showing this dir? (window option @dev_dir)
+find_window() {
+  tmux list-windows -a -F '#{session_name}:#{window_id}	#{@dev_dir}' |
+    awk -F'\t' -v d="$1" '$2==d {print $1; exit}'
+}
+
+open_dir() {
+  local dir root name parent win marker file="" key edit="nvim"
+  if [[ -f "${1:-}" ]]; then           # a file: open it, window lives in its dir
+    file=$(readlink -f "$1")
+    dir=$(dirname "$file")
+    edit="nvim $(printf %q "$file")"
+  else
+    dir=$(cd "${1:-$PWD}" 2>/dev/null && pwd) || die "no such directory: ${1:-}"
+  fi
+  if [[ -z "$file" && "${2:-}" != exact ]]; then
+    root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && dir="$root"
+  fi
+
+  key=${file:-$dir}
+  if win=$(find_window "$key") && [[ -n "$win" ]]; then
+    tmux select-window -t "${win#*:}"
+    tmux switch-client -t "${win%%:*}" 2>/dev/null || true   # other session
+    return
+  fi
+
+  local chosen_ai sh_bin
+  chosen_ai=$(resolve_ai)
+  sh_bin="${SHELL:-bash}"
+  name=$(basename "$key")
+  parent=$(dirname "$key")
+  [[ "$parent" != "$HOME" && "$parent" != / ]] && name="$(basename "$parent")/$name"
+  win=$(tmux new-window -P -F '#{window_id}' -n "$name" -c "$dir" \
+        "TMUX_DEV=1 $edit; exec '$sh_bin'")
+  tmux set-option -w -t "$win" @dev_dir "$key"
+  if [[ "$chosen_ai" == gemini ]]; then
+    local gmodel
+    gmodel=$(gemini_model)
+    tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
+         "gemini -m '$gmodel'; exec '$sh_bin'"
+  else
+    marker=$(mktemp)            # claude waits for an nvim lock file newer than this
+    tmux split-window -h -d -l "${pct}%" -t "$win" -c "$dir" \
+         "'$self' --wait-ide '$marker'; claude --ide; exec '$sh_bin'"
+  fi
+  tmux select-pane -t "$win.{left}"
+}
+
+# Right pane: give nvim up to ~6s to write ~/.claude/ide/<port>.lock so
+# `claude --ide` connects on startup (run /ide in Claude if it didn't).
+wait_ide() {
+  local marker=$1 i
+  for i in $(seq 1 30); do
+    [[ -n $(find "$ide_dir" -maxdepth 1 -name '*.lock' -newer "$marker" 2>/dev/null) ]] && break
+    sleep 0.2
+  done
+  rm -f "$marker"
+}
+
+pick() {
+  local list choice query
+  list=$(
+    tmux list-windows -a -F '#{@dev_dir}' | awk 'NF {print "●\t" $0}'
+    # top level of ~ only (no hidden entries): directories, then files
+    for d in "$HOME"/*/; do
+      d=${d%/}
+      if [[ -e "$d/.git" ]]; then printf '%s\t%s\n' "$gm" "$d"; else printf '%s\t%s\n' "$dm" "$d"; fi
+    done
+    for f in "$HOME"/*; do
+      [[ -f "$f" ]] && printf '%s\t%s\n' "$fm" "$f"
+    done
+  )
+  local chosen_ai
+  chosen_ai=$(resolve_ai)
+  choice=$(awk -F'\t' '!seen[$2]++' <<<"$list" | sed "s|\t$HOME/|\t~/|" |
+    fzf --ansi --print-query --reverse --no-sort -d '\t' \
+        --prompt " dev ($chosen_ai) ❯ " --header "● open  $gm git repo  $dm dir  $fm file · Enter opens nvim │ $chosen_ai · type a path for anything else" \
+        --color "$FZF_COLORS" \
+        --preview 'p={2}; p="${p/#\~/$HOME}"; if [ -d "$p" ]; then git -C "$p" -c color.ui=always log --oneline -8 2>/dev/null && echo; ls -A --color=always "$p"; else head -200 "$p"; fi' \
+        --preview-window 'right,50%,border-left') || true
+  query=$(sed -n 1p <<<"$choice")
+  choice=$(sed -n 2p <<<"$choice" | cut -f2)
+  [[ -z "$choice" && -n "$query" ]] && choice="$query"
+  [[ -n "$choice" ]] || exit 0
+  open_dir "${choice/#\~/$HOME}" exact
+}
+
+pick_mode=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -g|--gemini) ai=gemini; shift ;;
+    --claude)    ai=claude; shift ;;
+    -a|--ai)     ai="${2:?ai required}"; shift 2 ;;
+    -p|--pick)   pick_mode=1; shift ;;
+    --wait-ide)  wait_ide "$2"; exit 0 ;;
+    -h|--help)   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *)           break ;;
+  esac
+done
+
+if (( pick_mode )); then
+  pick
+else
+  open_dir "${1:-}"
+fi

@@ -1,0 +1,260 @@
+#!/usr/bin/env bash
+# aws-eks — EKS clusters: version, support window (standard / extended / EOL),
+#           endpoint access, node groups, add-ons, upgrade readiness.
+#
+# Usage:
+#   aws-eks [filter]            cluster picker (preview: node groups, add-ons with
+#                               available updates, Fargate, logging, upgrade insights)
+#   aws-eks nodegroups [CLUSTER]  node groups of one or every cluster
+#   aws-eks addons CLUSTER      add-ons with installed vs newest compatible version
+#   aws-eks kubeconfig CLUSTER  add/refresh the kubectl context (alias = cluster name)
+#   aws-eks upgrade             every cluster: version vs newest, support end,
+#                               node group version skew, add-ons behind
+#
+# Picker: enter full report · ctrl-k kubeconfig + switch context
+#         ctrl-o k9s / kubectl shell in a new tmux window · ctrl-n node groups
+#         ctrl-a add-ons · ctrl-y copy cluster name
+# Support dates come from eks describe-cluster-versions (cached a day).
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- Shared data ---------------------------------------------------------------------------
+versions_json() {  # EKS version calendar for this region (cached a day)
+    local f="$AWSFZ_CACHE/eks-versions-$AWS_REGION.json"
+    if [ -z "$(find "$f" -mmin -1440 2>/dev/null)" ]; then
+        aws eks describe-cluster-versions --output json 2>/dev/null >"$f.part" && [ -s "$f.part" ] && mv "$f.part" "$f"
+        rm -f "$f.part"
+    fi
+    cat "$f" 2>/dev/null || echo '{"clusterVersions":[]}'
+}
+desc_cluster() { aws eks describe-cluster --name "$1" --output json 2>/dev/null | jq '.cluster' >"$AWSFZ_TMP/eks-$1.json"; }
+cluster() { [ -s "$AWSFZ_TMP/eks-$1.json" ] || desc_cluster "$1"; cat "$AWSFZ_TMP/eks-$1.json"; }
+
+load_clusters() {  # describe every cluster in parallel → $AWSFZ_TMP/clusters.json (array)
+    awsj eks list-clusters >"$AWSFZ_TMP/list.json" || return 1
+    jq -r '.clusters[]' "$AWSFZ_TMP/list.json" | xargs -r -P 8 -I{} "$SELF" --_call desc_cluster {}
+    versions_json >"$AWSFZ_TMP/versions.json"
+    jq -r '.clusters[]' "$AWSFZ_TMP/list.json" | while read -r c; do cat "$AWSFZ_TMP/eks-$c.json"; done \
+        | jq -s . >"$AWSFZ_TMP/clusters.json"
+}
+
+# jq: support column for a cluster version, given $v (versions json)
+SUPPORT_JQ='
+  def support($v): . as $ver | ($v.clusterVersions | map(select(.clusterVersion == $ver)) | .[0]) as $x
+    | if $x == null then "unknown" | dim
+      elif ($x.endOfStandardSupportDate | until_days) >= 0 then
+        (($x.endOfStandardSupportDate | until_days) as $d
+         | "standard to \($x.endOfStandardSupportDate | day)" | if $d < 60 then orange else green end)
+      elif ($x.endOfExtendedSupportDate | until_days) >= 0 then
+        (($x.endOfExtendedSupportDate | until_days) as $d
+         | "EXTENDED to \($x.endOfExtendedSupportDate | day)" | if $d < 90 then red else orange end)
+      else "END OF LIFE" | red end;
+  def newest($v): [$v.clusterVersions[] | select(.status != "UNSUPPORTED") | .clusterVersion]
+    | sort_by(split(".") | map(tonumber? // 0)) | last // "-";'
+
+src_clusters() {
+    load_clusters || return 1
+    jqf -r --slurpfile v "$AWSFZ_TMP/versions.json" "$SUPPORT_JQ"'
+      .[] | [.name, .name, .version, (.status | st), .platformVersion,
+             (.resourcesVpcConfig | if .endpointPublicAccess and .endpointPrivateAccess then "public+private"
+                elif .endpointPublicAccess then ("public" | orange) else "private" end),
+             (.version | support($v[0])), (.createdAt | day)] | @tsv' "$AWSFZ_TMP/clusters.json" | sort -f
+}
+H_C=$'CLUSTER\tVERSION\tSTATUS\tPLATFORM\tENDPOINT\tSUPPORT\tCREATED'
+
+# --- Node groups / add-ons --------------------------------------------------------------
+ng_json() {  # cluster → array of nodegroup descriptions
+    cached "ng-$1" _ng_json "$1"
+}
+_ng_json() {
+    local c="$1" n
+    aws eks list-nodegroups --cluster-name "$c" --query nodegroups --output text 2>/dev/null | tr '\t' '\n' | grep -v '^None$' \
+        | while read -r n; do [ -n "$n" ] && aws eks describe-nodegroup --cluster-name "$c" --nodegroup-name "$n" --output json 2>/dev/null; done \
+        | jq -s 'map(.nodegroup)'
+}
+addons_json() { cached "addons-$1" _addons_json "$1"; }
+_addons_json() {  # cluster → [{name, version, status, newest}]
+    local c="$1" k a list
+    k="$(cluster "$c" | jq -r .version)"
+    list="$(aws eks list-addons --cluster-name "$c" --query addons --output text 2>/dev/null | grep -v '^None$')"
+    for a in $list; do
+        aws eks describe-addon --cluster-name "$c" --addon-name "$a" --output json 2>/dev/null | jq -c '.addon' >"$AWSFZ_TMP/addon.$c.$a" &
+        addon_versions "$a" "$k" >/dev/null &
+    done
+    wait
+    for a in $list; do
+        jq -c --slurpfile v <(addon_versions "$a" "$k") '{name: .addonName, version: .addonVersion, status: .status,
+            health: ([.health.issues[]?.code] | join(",")),
+            newest: ([$v[0].addons[0].addonVersions[]?.addonVersion] | sort_by([scan("[0-9]+") | tonumber]) | last // "-")}' "$AWSFZ_TMP/addon.$c.$a"
+    done | jq -s .
+}
+addon_versions() {  # addon k8s-version → describe-addon-versions JSON (cached a day)
+    local f="$AWSFZ_CACHE/eks-addonv-$AWS_REGION-$1-$2.json"
+    if [ -z "$(find "$f" -mmin -1440 2>/dev/null)" ]; then
+        aws eks describe-addon-versions --addon-name "$1" --kubernetes-version "$2" --output json 2>/dev/null >"$f.$$" && mv "$f.$$" "$f"
+        rm -f "$f.$$"
+    fi
+    cat "$f" 2>/dev/null || echo '{}'
+}
+warm() {  # describe node groups + add-ons of every cluster in parallel (session cache)
+    jq -r '.[].name' "$AWSFZ_TMP/clusters.json" | xargs -r -P 8 -I{} sh -c '"$1" --_call ng_json "$2" >/dev/null & "$1" --_call addons_json "$2" >/dev/null; wait' _ "$SELF" {}
+}
+
+ng_rows() {  # cluster → TSV rows (id cluster/ng)
+    local c="$1" k
+    k="$(cluster "$c" | jq -r .version)"
+    ng_json "$c" | jqf -r --arg c "$c" --arg k "$k" '.[] | ["\($c)/\(.nodegroupName)", $c, .nodegroupName,
+        (.version | if . != $k then "\(.) (cp \($k))" | orange else . end), .amiType, (.releaseVersion | cell),
+        ((.instanceTypes // []) | join(",") | cell), (.capacityType | cell),
+        "\(.scalingConfig.minSize)/\(.scalingConfig.desiredSize)/\(.scalingConfig.maxSize)",
+        (.status | st), ((.health.issues // []) | length | if . > 0 then "\(.) issues" | red else "-" end)] | @tsv'
+}
+H_NG=$'CLUSTER\tNODEGROUP\tVERSION\tAMI_TYPE\tRELEASE\tINSTANCE_TYPES\tCAPACITY\tMIN/DES/MAX\tSTATUS\tHEALTH'
+
+addon_rows() {
+    addons_json "$1" | jqf -r '.[] | [.name, .version,
+        (if .newest != "-" and .newest != .version then .newest | orange else "up to date" | green end),
+        (.status | st), (.health | cell)] | @tsv'
+}
+H_AD=$'ADDON\tINSTALLED\tNEWEST_COMPATIBLE\tSTATUS\tHEALTH'
+
+fargate() { aws eks list-fargate-profiles --cluster-name "$1" --query 'fargateProfileNames' --output text 2>/dev/null | grep -v '^None$'; }
+
+# --- Preview / report ---------------------------------------------------------------------
+prev_cluster() {
+    local c="$1"
+    ng_json "$c" >/dev/null & addons_json "$c" >/dev/null &
+    cached "fp-$c" fargate "$c" >/dev/null & cached "ins-$c" aws eks list-insights --cluster-name "$c" --output json >/dev/null 2>&1 &
+    wait
+    cluster "$c" | jqf -r --slurpfile v "$AWSFZ_TMP/versions.json" "$SUPPORT_JQ"'
+      {Cluster: .name, Status: (.status | st), Version: .version, Support: (.version | support($v[0])),
+       "Support policy": (.upgradePolicy.supportType // "-"), Platform: .platformVersion,
+       Endpoint: .endpoint,
+       "API access": (.resourcesVpcConfig | "public=\(.endpointPublicAccess) private=\(.endpointPrivateAccess)\(if .endpointPublicAccess then " cidrs=" + (.publicAccessCidrs | join(",")) else "" end)"),
+       VPC: .resourcesVpcConfig.vpcId, Subnets: (.resourcesVpcConfig.subnetIds | length),
+       "Cluster SG": .resourcesVpcConfig.clusterSecurityGroupId,
+       "Auth mode": (.accessConfig.authenticationMode // "CONFIG_MAP"),
+       Logging: ([.logging.clusterLogging[]? | select(.enabled) | .types[]] | if length == 0 then "off" else join(",") end),
+       "Secrets encryption": ((.encryptionConfig // []) | if length > 0 then "KMS" else "off" end),
+       "Service CIDR": .kubernetesNetworkConfig.serviceIpv4Cidr, Role: (.roleArn | split("/")[-1]),
+       Created: (.createdAt | d)} | kv'
+    section "Node groups"
+    ng_rows "$c" | cut -f3- | table "$(cut -f2- <<<"$H_NG")"
+    local fp
+    fp="$(cached "fp-$c" fargate "$c")"
+    [ -n "$fp" ] && { section "Fargate profiles"; tr '\t' '\n' <<<"$fp" | sed 's/^/  /'; }
+    section "Add-ons"
+    addon_rows "$c" | table "$H_AD"
+    local ins
+    ins="$(cached "ins-$c" aws eks list-insights --cluster-name "$c" --output json 2>/dev/null)"
+    if [ -n "$ins" ]; then
+        section "Upgrade insights"
+        cluster "$c" | jqf -r --argjson i "$ins" '.version as $k | ($k | split(".") | map(tonumber)) as $kv
+          | [$i.insights[]? | select((.kubernetesVersion // "0") | split(".") | map(tonumber) > $kv)] as $up
+          | ($up | map(select(.insightStatus.status != "PASSING"))) as $bad
+          | "\($up | length - ($bad | length)) checks passing for the next version",
+            ($bad[] | "\(.insightStatus.status | st)  \(.name)  \(.kubernetesVersion | dim)  \(.insightStatus.reason // "" | dim)")' 
+    fi
+}
+
+clusters() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_C" src_clusters; return; fi
+    while awsfz_pick --source src_clusters --header "$H_C" --title EKS --preview prev_cluster \
+            --expect ctrl-k,ctrl-o,ctrl-n,ctrl-a \
+            --keys "enter: report · ctrl-k: kubeconfig · ctrl-o: k9s/kubectl · ctrl-n: nodegroups · ctrl-a: addons"; do
+        case "$PICK_KEY" in
+            ctrl-k) kubeconfig "$PICK_ID"; awsfz_pause ;;
+            ctrl-o) open_shell "$PICK_ID" ;;
+            ctrl-n) NG_CLUSTER="$PICK_ID" nodegroups ;;
+            ctrl-a) addon_rows "$PICK_ID" | table "$H_AD" | awsfz_page ;;
+            *) prev_cluster "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Node group picker ----------------------------------------------------------------------
+src_ng() {
+    local c
+    if [ -n "${NG_CLUSTER:-}" ]; then ng_rows "$NG_CLUSTER"; return; fi
+    awsj eks list-clusters | jq -r '.clusters[]' | while read -r c; do ng_rows "$c"; done
+}
+prev_ng() {
+    ng_json "${1%%/*}" | jqf -r --arg n "${1#*/}" '.[] | select(.nodegroupName == $n)
+      | {Nodegroup: .nodegroupName, Cluster: .clusterName, Status: (.status | st), Version: .version, Release: .releaseVersion,
+         AMI: .amiType, Capacity: .capacityType, InstanceTypes: .instanceTypes, Disk: .diskSize,
+         Scaling: "min \(.scalingConfig.minSize) / desired \(.scalingConfig.desiredSize) / max \(.scalingConfig.maxSize)",
+         MaxUnavailable: (.updateConfig.maxUnavailable // .updateConfig.maxUnavailablePercentage),
+         LaunchTemplate: (.launchTemplate // null | if . then "\(.name) v\(.version)" else null end),
+         Subnets: (.subnets | length), Role: (.nodeRole | split("/")[-1]),
+         ASG: [.resources.autoScalingGroups[]?.name], Labels: .labels, Taints: .taints,
+         Health: ([.health.issues[]? | "\(.code): \(.message)"] | if length == 0 then "ok" else . end), Created: (.createdAt | d)} | kv'
+}
+nodegroups() {
+    export NG_CLUSTER; rm -f "$AWSFZ_TMP/rows.src_ng"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_NG" src_ng; return; fi
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_ng --header "$H_NG" --title "Nodegroups${NG_CLUSTER:+ $NG_CLUSTER}" --preview prev_ng --keys "enter: details"; do
+        prev_ng "$PICK_ID" | awsfz_page
+    done
+    PICK_QUERY="$q"
+}
+
+# --- kubeconfig / shell ---------------------------------------------------------------------
+has_context() { command -v kubectl >/dev/null && kubectl config get-contexts -o name 2>/dev/null | grep -qxF "$1"; }
+kubeconfig() {
+    local c="$1"
+    command -v kubectl >/dev/null || warn "kubectl is not installed"
+    info "this adds/refreshes context '$c' in ${KUBECONFIG:-$HOME/.kube/config} and makes it the current context"
+    awsfz_confirm "Update kubeconfig for $c ($(awsfz_where))?" || return 1
+    aws eks update-kubeconfig --name "$c" --alias "$c" ${AWS_PROFILE:+--profile "$AWS_PROFILE"} >&2 && ok "kubectl context: $c"
+}
+open_shell() {
+    local c="$1"
+    if ! has_context "$c"; then
+        warn "no kubectl context named '$c'"
+        kubeconfig "$c" || return
+    fi
+    if command -v k9s >/dev/null; then awsfz_window "k9s:$c" env ${KUBECONFIG:+KUBECONFIG="$KUBECONFIG"} k9s --context "$c"; return; fi
+    local rc="$AWSFZ_CACHE/eks-shell-$c.rc"
+    printf '%s\n' "[ -f ~/.bashrc ] && . ~/.bashrc" ${KUBECONFIG:+"export KUBECONFIG='$KUBECONFIG'"} "alias kubectl='kubectl --context $c'" "alias k='kubectl --context $c'" \
+        "echo \"kubectl/k are bound to context $c\"; kubectl get nodes -o wide" >"$rc"
+    awsfz_window "eks:$c" bash --rcfile "$rc" -i
+}
+
+# --- Upgrade report -------------------------------------------------------------------------
+upgrade() {
+    load_clusters || exit 1
+    local newest
+    newest="$(jqf -r "$SUPPORT_JQ"' newest(.)' "$AWSFZ_TMP/versions.json")"
+    info "reading node groups and add-ons of $(jq length "$AWSFZ_TMP/clusters.json") clusters..."
+    warm
+    {
+        printf '%sEKS upgrade readiness · %s · newest version %s%s\n\n' "$C_PINK$C_B" "$(awsfz_where)" "$newest" "$C_RST"
+        jq -r '.[].name' "$AWSFZ_TMP/clusters.json" | while read -r c; do
+            local k ngv behind
+            k="$(cluster "$c" | jq -r .version)"
+            ngv="$(ng_json "$c" | jq -r --arg k "$k" '[.[] | select(.version != $k) | "\(.nodegroupName)=\(.version)"] | if length == 0 then "-" else join(",") end')"
+            behind="$(addons_json "$c" | jq -r '[.[] | select(.newest != "-" and .newest != .version) | .name] | if length == 0 then "-" else join(",") end')"
+            jqf -r --slurpfile v "$AWSFZ_TMP/versions.json" --arg ng "$ngv" --arg ad "$behind" --arg nw "$newest" "$SUPPORT_JQ"'
+              [.name, (if .version == $nw then .version | green else .version | orange end), (.version | support($v[0])),
+               ($ng | if . == "-" then . else orange end), ($ad | if . == "-" then . else orange end)] | @tsv' \
+              <<<"$(cluster "$c")"
+        done | table $'CLUSTER\tVERSION\tSUPPORT\tNODEGROUP_SKEW\tADDONS_BEHIND'
+        printf '\n%sExtended support costs 6x the standard control-plane fee ($0.60/h vs $0.10/h).%s\n' "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        ng|nodegroups) NG_CLUSTER="${2:-}" nodegroups ;;
+        addons) [ -n "${2:-}" ] || die "usage: aws-eks addons CLUSTER"
+                { section "Add-ons · $2"; addon_rows "$2" | table "$H_AD"; } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi ;;
+        kubeconfig|kc) [ -n "${2:-}" ] || die "usage: aws-eks kubeconfig CLUSTER"; kubeconfig "$2" ;;
+        upgrade|upgrades) upgrade ;;
+        *) clusters "$@" ;;
+    esac
+}
+awsfz_run "$@"

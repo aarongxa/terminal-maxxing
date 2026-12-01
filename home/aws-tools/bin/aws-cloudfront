@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+# aws-cloudfront — CloudFront distributions, certificates, functions and
+#                  cache invalidations.
+#
+# Usage:
+#   aws-cloudfront [filter]              distribution picker
+#   aws-cloudfront certs                 each distribution's certificate + days left
+#   aws-cloudfront functions             CloudFront Functions and who uses them
+#   aws-cloudfront invalidate ID PATHS   invalidate and wait, e.g.  E123ABC "/*"
+#
+# Picker: enter details · ctrl-i invalidate paths (prompts, then waits)
+#         ctrl-h recent invalidations · ctrl-y copy domain name
+# CERT column: days until the viewer certificate expires (red <30, orange <60).
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+dists_json() {
+    [ -s "$AWSFZ_TMP/dists.json" ] && [ -z "${AWSFZ_RELOAD:-}" ] && { cat "$AWSFZ_TMP/dists.json"; return; }
+    awsj cloudfront list-distributions >"$AWSFZ_TMP/dists.json.part" || return 1
+    mv "$AWSFZ_TMP/dists.json.part" "$AWSFZ_TMP/dists.json"; cat "$AWSFZ_TMP/dists.json"
+}
+
+# ACM ARN → NotAfter, for every certificate the distributions use (parallel, session-cached)
+cert_dates() {
+    local f="$AWSFZ_TMP/certdates.tsv"
+    [ -f "$f" ] && [ -z "${AWSFZ_RELOAD:-}" ] && { cat "$f"; return; }
+    jq -r '.DistributionList.Items[]?.ViewerCertificate.ACMCertificateArn // empty' "$AWSFZ_TMP/dists.json" | sort -u \
+      | xargs -r -P 8 -I{} sh -c 'aws acm describe-certificate --region us-east-1 --certificate-arn "$1" --output json 2>/dev/null \
+            | jq -r --arg a "$1" "[\$a, (.Certificate.NotAfter // \"\"), (.Certificate.Status // \"\")] | @tsv"' _ {} >"$f"
+    cat "$f"
+}
+cert_obj() { cert_dates | jq -R -s 'split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: {end: .[1], status: .[2]}}) | from_entries'; }
+
+src_dists() {
+    dists_json >/dev/null || return 1
+    jqf -r --argjson c "$(cert_obj)" '.DistributionList.Items[]? |
+        (.ViewerCertificate.ACMCertificateArn // null) as $arn | ($c[$arn // ""].end // null | until_days) as $left |
+        [.Id, .Id, ((.Aliases.Items // []) | (.[0] // "-") + (if length > 1 then " +\(length - 1)" else "" end)), (.Status | st),
+         (if .Enabled then "on" else "off" | red end),
+         ((.Origins.Items | map(.DomainName | sub("\\.s3[.-].*amazonaws\\.com$"; " (s3)")) | .[0] | .[0:45]) + (if (.Origins.Quantity // (.Origins.Items | length)) > 1 then " +\((.Origins.Items | length) - 1)" else "" end)),
+         (.PriceClass | sub("PriceClass_"; "")), (if .WebACLId == "" then "no" | orange else "yes" end),
+         (if $arn == null then (if .ViewerCertificate.CloudFrontDefaultCertificate then "default" | dim else "iam" end)
+          elif $left == null then "?" elif $left < 30 then "\($left)d" | red elif $left < 60 then "\($left)d" | orange else "\($left)d" end),
+         (.Comment | cell | .[0:35])] | @tsv' "$AWSFZ_TMP/dists.json" | sort -t$'\t' -k3,3f
+}
+H_CF=$'ID\tALIAS\tSTATUS\tENABLED\tORIGIN\tPRICE\tWAF\tCERT\tCOMMENT'
+
+dist() { jq --arg id "$1" '.DistributionList.Items[] | select(.Id == $id)' "$AWSFZ_TMP/dists.json"; }
+domain_of() { dist "$1" | jq -r '.Aliases.Items[0] // .DomainName'; }
+
+# id → name maps for cache / origin-request / response-headers policies (session-cached)
+policy_names() {
+    cached policies sh -c '{ aws cloudfront list-cache-policies --output json; aws cloudfront list-origin-request-policies --output json;
+        aws cloudfront list-response-headers-policies --output json; } 2>/dev/null \
+      | jq -s "[.[] | (.CachePolicyList.Items // .OriginRequestPolicyList.Items // .ResponseHeadersPolicyList.Items // [])[]
+          | (.CachePolicy // .OriginRequestPolicy // .ResponseHeadersPolicy) | {key: .Id, value: ((.CachePolicyConfig // .OriginRequestPolicyConfig // .ResponseHeadersPolicyConfig).Name)}] | from_entries"'
+}
+dist_config() { cached "cfg-$1" awsj cloudfront get-distribution-config --id "$1"; }
+
+prev_dist() {
+    local j cfg pol certs
+    j="$(dist "$1")" || return
+    cfg="$(dist_config "$1" 2>/dev/null || echo '{}')"
+    pol="$(policy_names 2>/dev/null || echo '{}')"; [ -n "$pol" ] || pol='{}'
+    certs="$(cert_obj)"
+    jqf -r --argjson cfg "$cfg" '{Id, Domain: .DomainName, Aliases: (.Aliases.Items // []), Status: (.Status | st), Enabled,
+        PriceClass, HTTP: .HttpVersion, IPv6: .IsIPV6Enabled,
+        WAF: (.WebACLId | if . == "" then ("none" | orange) elif test("^arn:") then split("/")[-2] else "classic " + . end),
+        Logging: ($cfg.DistributionConfig.Logging // {} | if .Enabled then "s3://\(.Bucket | sub("\\.s3\\.amazonaws\\.com$"; ""))/\(.Prefix)" else "off" end),
+        Geo: (.Restrictions.GeoRestriction | if .RestrictionType == "none" then "none" else "\(.RestrictionType) \(.Items | join(","))" end),
+        DefaultRoot: ($cfg.DistributionConfig.DefaultRootObject // null | if . == "" then null else . end),
+        Modified: (.LastModifiedTime | d), Comment} | kv' <<<"$j"
+
+    section "Viewer certificate"
+    jqf -r --argjson c "$certs" '.ViewerCertificate | (.ACMCertificateArn // null) as $a | ($c[$a // ""] // {}) as $x |
+        {Source: .CertificateSource, ACM: ($a // null), "Expires": ($x.end // null | d),
+         "Days left": ($x.end // null | until_days | if . == null then "-" elif . < 30 then "\(.)" | red elif . < 60 then "\(.)" | orange else "\(.)" end),
+         "Cert status": ($x.status // null), SSL: .SSLSupportMethod, MinTLS: .MinimumProtocolVersion} | kv' <<<"$j"
+
+    section "Origins"
+    jqf -r '.Origins.Items[] | [.Id, "\(.DomainName)\(.OriginPath // "")",
+        (if .S3OriginConfig then "s3" else "custom \(.CustomOriginConfig.OriginProtocolPolicy // "")" end),
+        (if (.OriginAccessControlId // "") != "" then "OAC" | green
+         elif (.S3OriginConfig.OriginAccessIdentity // "") != "" then "OAI"
+         elif .S3OriginConfig then "public" | orange else "-" end),
+        (if .OriginShield.Enabled then "shield " + .OriginShield.OriginShieldRegion else "-" end)] | @tsv' <<<"$j" \
+      | table $'ORIGIN\tTARGET\tTYPE\tACCESS\tSHIELD'
+
+    section "Cache behaviours"
+    jqf -r --argjson p "$pol" '([.DefaultCacheBehavior | . + {PathPattern: "(default)"}] + (.CacheBehaviors.Items // []))[] |
+        [.PathPattern, .TargetOriginId, .ViewerProtocolPolicy,
+         (if .CachePolicyId then ($p[.CachePolicyId] // .CachePolicyId) else "legacy ttl \(.DefaultTTL // "-")" end),
+         ($p[.OriginRequestPolicyId // ""] // "-"), ($p[.ResponseHeadersPolicyId // ""] // "-"),
+         ([(.FunctionAssociations.Items // [])[] | "fn:\(.FunctionARN | split("/")[-1])@\(.EventType)"]
+          + [(.LambdaFunctionAssociations.Items // [])[] | "edge:\(.LambdaFunctionARN | split(":")[6])@\(.EventType)"] | join(" ") | cell)] | @tsv' <<<"$j" \
+      | table $'PATH\tORIGIN\tVIEWER\tCACHE_POLICY\tORIGIN_REQUEST\tRESP_HEADERS\tFUNCTIONS'
+}
+
+invalidate() {  # id paths...
+    local id="$1"; shift
+    [ $# -gt 0 ] || die "no paths given"
+    local inv st start; start=$(date +%s)
+    inv="$(jq -n --arg r "aws-tools-$(date +%s)" '{Paths: {Quantity: ($ARGS.positional | length), Items: $ARGS.positional}, CallerReference: $r}' --args "$@")"
+    inv="$(awsj cloudfront create-invalidation --distribution-id "$id" --invalidation-batch "$inv" | jq -r .Invalidation.Id)" || return 1
+    ok "invalidation $inv created for $id: $*"
+    while :; do
+        st="$(aws cloudfront get-invalidation --distribution-id "$id" --id "$inv" --query Invalidation.Status --output text 2>/dev/null)"
+        printf '\r%s› %s (%ss)%s ' "$C_PUR" "${st:-?}" "$(( $(date +%s) - start ))" "$C_RST" >&2
+        [ "$st" = Completed ] && { echo >&2; ok "invalidation complete"; return 0; }
+        [ $(( $(date +%s) - start )) -gt 1800 ] && { echo >&2; warn "still $st after 30 min — check later"; return 2; }
+        sleep 10
+    done
+}
+
+history() {
+    awsj cloudfront list-invalidations --distribution-id "$1" --max-items 20 \
+        | jqf -r '.InvalidationList.Items[]? | [.Id, (.CreateTime | d), (.Status | st)] | @tsv' | table $'INVALIDATION\tCREATED\tSTATUS' | awsfz_page
+}
+
+dists() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_CF" src_dists; return; fi
+    while awsfz_pick --source src_dists --header "$H_CF" --title "CloudFront" --preview prev_dist --copy domain_of \
+            --expect ctrl-i,ctrl-h --keys "enter: details · ctrl-i: invalidate · ctrl-h: invalidations"; do
+        case "$PICK_KEY" in
+            ctrl-i) local p; p="$(awsfz_ask "Paths to invalidate (space separated):" "/*")" || continue
+                    [ -n "$p" ] || continue
+                    read -r -a pa <<<"$p"
+                    awsfz_confirm "Invalidate ${pa[*]} on $PICK_ID ($(domain_of "$PICK_ID"))?" || continue
+                    invalidate "$PICK_ID" "${pa[@]}"; awsfz_pause ;;
+            ctrl-h) history "$PICK_ID" ;;
+            *) { prev_dist "$PICK_ID"; section "JSON"; dist "$PICK_ID" | jq -C .; } | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Certificates -------------------------------------------------------------------------------
+src_certs() {
+    dists_json >/dev/null || return 1
+    jqf -r --argjson c "$(cert_obj)" '.DistributionList.Items[]? | .ViewerCertificate as $v | ($v.ACMCertificateArn // null) as $a |
+        ($c[$a // ""].end // null) as $ed | ($ed | until_days) as $left |
+        [.Id, .Id, (.Aliases.Items // [] | join(" ") | cell | .[0:60]), ($v.CertificateSource // "-"),
+         ($ed | day), (if $a == null then "-" elif $left == null then "?" elif $left < 30 then "\($left)d" | red
+                        elif $left < 60 then "\($left)d" | orange else "\($left)d" end),
+         ($v.MinimumProtocolVersion // "-"), ($a // $v.IAMCertificateId // "cloudfront default" | split("/")[-1]), ($left // 99999 | tostring)] | @tsv' \
+        "$AWSFZ_TMP/dists.json" | sort -t$'\t' -k9,9n | cut -f1-8
+}
+H_CERTS=$'ID\tALIASES\tSOURCE\tEXPIRES\tLEFT\tMIN_TLS\tCERTIFICATE'
+certs() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_CERTS" src_certs; return; fi
+    while awsfz_pick --source src_certs --header "$H_CERTS" --title "CloudFront certs" --preview prev_dist --copy domain_of \
+            --keys "enter: details"; do
+        prev_dist "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Functions -----------------------------------------------------------------------------------
+src_functions() {
+    awsj cloudfront list-functions >"$AWSFZ_TMP/fn.json" || return 1
+    dists_json >/dev/null 2>&1 || echo '{}' >"$AWSFZ_TMP/dists.json"
+    jqf -r --slurpfile d "$AWSFZ_TMP/dists.json" '
+        ([$d[0].DistributionList.Items[]? | .Id as $id | ([.DefaultCacheBehavior] + (.CacheBehaviors.Items // []))[]
+            | (.FunctionAssociations.Items // [])[] | {fn: (.FunctionARN | split("/")[-1]), id: $id}]
+          | group_by(.fn) | map({key: .[0].fn, value: (map(.id) | unique)}) | from_entries) as $use
+        | .FunctionList.Items[]? | [.Name, .Name, (.Status | st), (.FunctionConfig.Runtime // "-"), (.FunctionMetadata.Stage // "-"),
+           (.FunctionMetadata.LastModifiedTime | d), (($use[.Name] // []) | if length == 0 then "unused" | orange else join(" ") end),
+           (.FunctionConfig.Comment | cell | .[0:40])] | @tsv' "$AWSFZ_TMP/fn.json"
+}
+H_FN=$'FUNCTION\tSTATUS\tRUNTIME\tSTAGE\tMODIFIED\tUSED_BY\tCOMMENT'
+functions() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_FN" src_functions; return; fi
+    while awsfz_pick --source src_functions --header "$H_FN" --title "CloudFront Functions" --keys "enter: code (LIVE stage)"; do
+        local f="$AWSFZ_TMP/fncode.js"
+        aws cloudfront get-function --name "$PICK_ID" --stage LIVE "$f" >/dev/null 2>&1 \
+          || aws cloudfront get-function --name "$PICK_ID" --stage DEVELOPMENT "$f" >/dev/null 2>&1 \
+          || { warn "could not fetch the code"; awsfz_pause; continue; }
+        awsfz_page <"$f"
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init global
+    case "${1:-}" in
+        invalidate|inv) shift; [ $# -ge 2 ] || die "usage: aws-cloudfront invalidate DIST_ID PATH..."; invalidate "$@" ;;
+        certs|cert|certificates) certs ;;
+        functions|function|fn) functions ;;
+        *) dists "$@" ;;
+    esac
+}
+awsfz_run "$@"

@@ -1,0 +1,137 @@
+#!/usr/bin/env bash
+# aws-apigw — API Gateway: REST APIs (v1) and HTTP/WebSocket APIs (v2),
+#             stages, logging, throttling, WAF and custom domains.
+#
+# Usage:
+#   aws-apigw [filter]    every API in this region
+#   aws-apigw domains     custom domain names: certificate + expiry, endpoint
+#                         type, which API/stage each path maps to
+#
+# Picker: enter full details · ctrl-y copy invoke URL (first stage)
+#         ctrl-r refresh
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+rest_json() { cached rest-apis awsj apigateway get-rest-apis; }
+v2_json() { cached v2-apis awsj apigatewayv2 get-apis; }
+
+src_apis() {
+    rest_json >"$AWSFZ_TMP/rest.json" 2>/dev/null || echo '{}' >"$AWSFZ_TMP/rest.json"
+    v2_json >"$AWSFZ_TMP/v2.json" 2>/dev/null || echo '{}' >"$AWSFZ_TMP/v2.json"
+    jqf -r '.items[]? | ["rest:" + .id, .name, .id, "REST", (.endpointConfiguration.types | join(",")), (.createdDate | day),
+        (if .disableExecuteApiEndpoint then "off" else "on" end), (.description | cell | .[0:50])] | @tsv' "$AWSFZ_TMP/rest.json"
+    jqf -r '.Items[]? | ["v2:" + .ApiId, .Name, .ApiId, (.ProtocolType | purple), "REGIONAL", (.CreatedDate | day),
+        (if .DisableExecuteApiEndpoint then "off" else "on" end), (.Description | cell | .[0:50])] | @tsv' "$AWSFZ_TMP/v2.json"
+}
+H_API=$'NAME\tID\tTYPE\tENDPOINT\tCREATED\tDEFAULT_URL\tDESCRIPTION'
+
+# Every custom-domain mapping: domain <TAB> apiId <TAB> path <TAB> stage
+domain_maps() {
+    cached dommaps _domain_maps
+}
+_domain_maps() {
+    local dn
+    aws apigatewayv2 get-domain-names --output json 2>/dev/null | jq -r '.Items[]?.DomainName' | while read -r dn; do
+        aws apigatewayv2 get-api-mappings --domain-name "$dn" --output json 2>/dev/null \
+            | jq -r --arg d "$dn" '.Items[]? | [$d, .ApiId, (.ApiMappingKey | if . == "" or . == null then "/" else . end), .Stage] | @tsv'
+    done
+}
+
+stages() {  # rest:ID | v2:ID → stage JSON array (normalised)
+    local id="${1#*:}"
+    case "$1" in
+        rest:*) cached "st-$1" awsj apigateway get-stages --rest-api-id "$id" | jq '[.item[]? | {name: .stageName, deployed: .lastUpdatedDate,
+                    deployment: .deploymentId, logs: (.accessLogSettings.destinationArn // null),
+                    execLogging: (.methodSettings["*/*"].loggingLevel // "OFF"), metrics: (.methodSettings["*/*"].metricsEnabled // false),
+                    throttle: (.methodSettings["*/*"] | if .throttlingRateLimit then "\(.throttlingRateLimit)/s burst \(.throttlingBurstLimit)" else null end),
+                    waf: (.webAclArn // null), tracing: .tracingEnabled, cache: (if .cacheClusterEnabled then .cacheClusterSize + " GB" else null end)}]' ;;
+        v2:*) cached "st-$1" awsj apigatewayv2 get-stages --api-id "$id" | jq '[.Items[]? | {name: .StageName, deployed: .LastUpdatedDate,
+                    deployment: .DeploymentId, autoDeploy: .AutoDeploy, logs: (.AccessLogSettings.DestinationArn // null),
+                    throttle: (.DefaultRouteSettings | if .ThrottlingRateLimit then "\(.ThrottlingRateLimit)/s burst \(.ThrottlingBurstLimit)" else null end)}]' ;;
+    esac
+}
+
+invoke_url() {
+    local id="${1#*:}" s
+    s="$(stages "$1" | jq -r '.[0].name // empty')"
+    case "$1" in
+        rest:*) printf 'https://%s.execute-api.%s.amazonaws.com/%s' "$id" "$AWS_REGION" "$s" ;;
+        v2:*) jq -r --arg id "$id" '.Items[] | select(.ApiId == $id) | .ApiEndpoint' "$AWSFZ_TMP/v2.json" ;;
+    esac
+}
+
+prev_api() {
+    local id="${1#*:}"
+    case "$1" in
+        rest:*) jqf -r --arg id "$id" '.items[] | select(.id == $id) | {Name: .name, Id: .id, Type: "REST",
+                    Endpoint: (.endpointConfiguration.types | join(",")), VpcEndpoints: .endpointConfiguration.vpcEndpointIds,
+                    ApiKeySource: .apiKeySource, DefaultEndpoint: (if .disableExecuteApiEndpoint then "disabled" else "enabled" end),
+                    Created: (.createdDate | d), Description: .description, Tags: .tags} | kv' "$AWSFZ_TMP/rest.json" ;;
+        v2:*) jqf -r --arg id "$id" '.Items[] | select(.ApiId == $id) | {Name, Id: .ApiId, Type: .ProtocolType, Endpoint: .ApiEndpoint,
+                    RouteSelection: .RouteSelectionExpression, CORS: (.CorsConfiguration // null | if . then "origins \(.AllowOrigins // [] | join(" "))" else null end),
+                    DefaultEndpoint: (if .DisableExecuteApiEndpoint then "disabled" else "enabled" end),
+                    Created: (.CreatedDate | d), Description, Tags} | kv' "$AWSFZ_TMP/v2.json" ;;
+    esac
+    jqf -nr --arg u "$(invoke_url "$1")" '{"Invoke URL": $u} | kv'
+    section "Stages"
+    stages "$1" | jqf -r '.[] | [.name, (.deployed | d), (.logs // "-" | split(":") | .[-1] | if . == "-" then "off" | orange else . end),
+        (.execLogging // "-"), (.throttle // "-"), (.waf // "-" | split("/") | .[-2] // "-"), (if .autoDeploy then "auto" else "-" end)] | @tsv' \
+      | table $'STAGE\tUPDATED\tACCESS_LOG\tEXEC_LOG\tTHROTTLE\tWAF\tDEPLOY'
+    local m; m="$(domain_maps | awk -F'\t' -v id="$id" '$2 == id { print $1 "\t" $3 "\t" $4 }')"
+    section "Custom domains"
+    if [ -n "$m" ]; then table $'DOMAIN\tPATH\tSTAGE' <<<"$m"; else echo "  (none)"; fi
+}
+
+routes() {  # full route/resource list for the pager
+    local id="${1#*:}"
+    case "$1" in
+        rest:*) awsj apigateway get-resources --rest-api-id "$id" \
+                  | jqf -r '.items | sort_by(.path)[] | [.path, ((.resourceMethods // {}) | keys | join(" "))] | @tsv' | table $'PATH\tMETHODS' ;;
+        v2:*) awsj apigatewayv2 get-routes --api-id "$id" \
+                  | jqf -r '.Items | sort_by(.RouteKey)[] | [.RouteKey, (.AuthorizationType // "NONE"), (.Target // "-")] | @tsv' | table $'ROUTE\tAUTH\tTARGET' ;;
+    esac
+}
+
+apis() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_API" src_apis; return; fi
+    while awsfz_pick --source src_apis --header "$H_API" --title "API Gateway" --preview prev_api --copy invoke_url \
+            --keys "enter: details + routes · ctrl-y: copy invoke URL"; do
+        { prev_api "$PICK_ID"; section "Routes / resources"; routes "$PICK_ID"; } | awsfz_page
+    done
+}
+
+# --- Custom domains --------------------------------------------------------------------------
+cert_days() {  # ACM arn → "YYYY-MM-DD<TAB>Nd"
+    [ -n "$1" ] && [ "$1" != null ] || { printf -- '-\t-'; return; }
+    awsj acm describe-certificate --region "$(cut -d: -f4 <<<"$1")" --certificate-arn "$1" 2>/dev/null \
+      | jqf -r '.Certificate.NotAfter | until_days as $l | "\(day)\t\(if $l == null then "-" elif $l < 30 then "\($l)d" | red elif $l < 60 then "\($l)d" | orange else "\($l)d" end)"' \
+      || printf -- '-\t?'
+}
+src_domains() {
+    awsj apigatewayv2 get-domain-names >"$AWSFZ_TMP/dom.json" || return 1
+    local maps; maps="$(domain_maps)"
+    jq -r '.Items[]? | [.DomainName, (.DomainNameConfigurations[0].EndpointType // "-"), (.DomainNameConfigurations[0].CertificateArn // ""),
+           (.DomainNameConfigurations[0].ApiGatewayDomainName // "-"), (.DomainNameConfigurations[0].SecurityPolicy // "-")] | @tsv' "$AWSFZ_TMP/dom.json" \
+      | while IFS=$'\t' read -r dn ep cert target pol; do
+            local m; m="$(awk -F'\t' -v d="$dn" '$1 == d { printf "%s%s->%s/%s", (n++ ? " " : ""), $3, $2, $4 }' <<<"$maps")"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$dn" "$dn" "$ep" "$(cert_days "$cert")" "$pol" "${m:--}" "$target"
+        done
+}
+H_DOM=$'DOMAIN\tENDPOINT\tCERT_EXPIRES\tLEFT\tTLS\tMAPPINGS\tTARGET'
+domains() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_DOM" src_domains; return; fi
+    while awsfz_pick --source src_domains --header "$H_DOM" --title "API GW domains" --keys "enter: JSON"; do
+        jq --arg d "$PICK_ID" '.Items[] | select(.DomainName == $d)' "$AWSFZ_TMP/dom.json" | awsfz_json
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        domains|domain|dom) domains ;;
+        *) apis "$@" ;;
+    esac
+}
+awsfz_run "$@"

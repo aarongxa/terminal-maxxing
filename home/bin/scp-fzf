@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# scp-fzf — copy files to or from any server with scp, picked in fzf.
+#
+#   scp-fzf                    pick the server(s), the direction, then the files
+#   scp-fzf HOST...            skip the server picker (ssh alias, user@host, IP, i-…)
+#   scp-fzf -u | -d            upload (local → server) · download (server → local)
+#   scp-fzf -c DIR             local directory to start in (default: current)
+#   scp-fzf -t PANE            opened from this tmux pane: start in its directory and
+#                              offer the server it is logged in to first
+#   scp-fzf -F CFG | -i KEY | -J JUMP | -P PORT | -o OPT     passed to ssh and scp
+#
+# Servers:   every Host in ~/.ssh/config and ~/.ssh/config.d/*.conf (ssh-config-gen),
+#            or type any name / user@host / IP and press Enter. Tab marks several:
+#            an upload goes to each, a download lands in one folder per server.
+# Browser:   Enter  open a folder · take the file (or everything marked with Tab)
+#            A-Enter take the marked folders as they are / put the files in this folder
+#            Left or ../ up · type a path (/var/log, ~/x) and press Enter to jump
+#            Esc back
+# The copy shows scp's own progress, then a ✔ / ✖ line per server. Nothing is
+# copied until you confirm the summary. Folders are copied whole (scp -r).
+# SSM-only servers (gotoaws) have no ssh, so they cannot be used.
+set -u
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' Rd=$'\e[31m' Y=$'\e[33m' R=$'\e[0m'
+
+die()   { echo "scp-fzf: $*" >&2; exit 1; }
+pause() { [[ -t 0 ]] && { read -rsn1 -p "${D}press any key to close${R}" _; echo; }; }
+fz()    { fzf --reverse --no-sort --ansi --border=rounded --info=inline --color "$FZF_COLORS" "$@"; }
+sq()    { printf "'%s'" "${1//\'/\'\\\'\'}"; }   # quote for the remote shell
+
+DIR="" LOCAL="" PANE="" OPTS=()   # OPTS: options for scp (ssh gets -p for -P)
+while getopts ':udc:t:F:i:J:P:o:h' o; do
+  case $o in
+    u) DIR=up ;; d) DIR=down ;; c) LOCAL=$OPTARG ;; t) PANE=$OPTARG ;;
+    F|i|J|P|o) OPTS+=("-$o" "$OPTARG") ;;
+    h) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) die "unknown option -$OPTARG (see -h)" ;;
+  esac
+done
+shift $((OPTIND - 1))
+HOSTS=("$@")
+command -v fzf >/dev/null || die "fzf is not installed"
+command -v scp >/dev/null || die "scp is not installed"
+
+SSHO=(); for ((i = 0; i < ${#OPTS[@]}; i += 2)); do
+  if [[ ${OPTS[i]} == -P ]]; then SSHO+=(-p "${OPTS[i+1]}"); else SSHO+=("${OPTS[i]}" "${OPTS[i+1]}"); fi
+done
+
+# --- the pane this was opened from -------------------------------------------
+pane_host() {   # server the pane's foreground ssh is logged in to ("" if none)
+  local tty pid stat comm a args skip dest user port raw_args
+  tty=$(tmux display -p -t "$1" '#{pane_tty}' 2>/dev/null) || return
+  if [[ -d /proc ]]; then
+    while read -r pid stat comm; do
+      [[ $stat == *+* && $comm == ssh ]] || continue
+      args=(); while IFS= read -r -d '' a; do args+=("$a"); done < "/proc/$pid/cmdline" 2>/dev/null
+      skip="" dest="" user="" port=""
+      for a in "${args[@]:1}"; do
+        case $skip in l) user=$a; skip=""; continue ;; p) port=$a; skip=""; continue ;; x) skip=""; continue ;; esac
+        case $a in
+          -l) skip=l ;; -p) skip=p ;;
+          -b|-c|-D|-E|-e|-F|-I|-i|-J|-L|-m|-O|-o|-Q|-R|-S|-W|-w) skip=x ;;
+          -*) ;;
+          *) dest=$a; break ;;
+        esac
+      done
+      [[ -n $dest ]] || continue
+      [[ -n $user && $dest != *@* ]] && dest="$user@$dest"
+      printf '%s\t%s\n' "$dest" "$port"
+      return
+    done < <(ps -t "${tty#/dev/}" -o pid=,stat=,comm= --sort=-start_time 2>/dev/null)
+  else
+    while read -r pid stat comm raw_args; do
+      comm=${comm##*/}
+      [[ $stat == *+* && $comm == ssh ]] || continue
+      read -r -a args <<<"$raw_args"
+      skip="" dest="" user="" port=""
+      for a in "${args[@]:1}"; do
+        case $skip in l) user=$a; skip=""; continue ;; p) port=$a; skip=""; continue ;; x) skip=""; continue ;; esac
+        case $a in
+          -l) skip=l ;; -p) skip=p ;;
+          -b|-c|-D|-E|-e|-F|-I|-i|-J|-L|-m|-O|-o|-Q|-R|-S|-W|-w) skip=x ;;
+          -*) ;;
+          *) dest=$a; break ;;
+        esac
+      done
+      [[ -n $dest ]] || continue
+      [[ -n $user && $dest != *@* ]] && dest="$user@$dest"
+      printf '%s\t%s\n' "$dest" "$port"
+      return
+    done < <(ps -t "${tty#/dev/}" -o pid=,stat=,comm=,args= 2>/dev/null | tail -r)
+  fi
+}
+if [[ -n $PANE && -n ${TMUX:-} ]]; then
+  [[ -n $LOCAL ]] || LOCAL=$(tmux display -p -t "$PANE" '#{pane_current_path}' 2>/dev/null)
+  IFS=$'\t' read -r PANE_HOST PANE_PORT < <(pane_host "$PANE")
+fi
+PANE_HOST=${PANE_HOST:-} PANE_PORT=${PANE_PORT:-}
+[[ -d ${LOCAL:-} ]] || LOCAL=$PWD
+
+# --- servers -------------------------------------------------------------------
+known_hosts() {   # first name of every Host line, other names dimmed after it
+  local f
+  for f in "$HOME/.ssh/config" "$HOME"/.ssh/config.d/*.conf; do [[ -r $f ]] && cat "$f"; done |
+    awk -v d="$D" -v r="$R" 'tolower($1) == "host" && $2 !~ /[*?!]/ {
+      extra = ""; for (i = 3; i <= NF; i++) if ($i !~ /[*?!]/) extra = extra " " $i
+      if (!seen[$2]++) print $2 (extra == "" ? "" : "\t" d extra r) }'
+}
+if (( ${#HOSTS[@]} == 0 )); then
+  out=$( { [[ -n $PANE_HOST ]] && printf '%s\t%s\n' "$PANE_HOST" "${G}● this pane${R}"; known_hosts; } |
+    fz --multi --print-query --delimiter=$'\t' --height=100% --prompt='SCP · server > ' \
+       --header='Enter choose · Tab mark several · or type any host / user@host / IP and press Enter · Esc quit') 
+  rc=$?; (( rc == 130 )) && exit 0
+  q=$(sed -n 1p <<<"$out")
+  mapfile -t HOSTS < <(sed 1d <<<"$out" | cut -f1 | sed '/^$/d')
+  # shellcheck disable=SC2206
+  (( ${#HOSTS[@]} )) || HOSTS=($q)   # nothing matched: what was typed is the host
+  (( ${#HOSTS[@]} )) || exit 0
+fi
+# the pane's own port, so scp rides the connection that is already open
+[[ -n $PANE_PORT && ${#HOSTS[@]} -eq 1 && ${HOSTS[0]} == "$PANE_HOST" && " ${OPTS[*]} " != *" -P "* ]] && {
+  OPTS+=(-P "$PANE_PORT"); SSHO+=(-p "$PANE_PORT"); }
+
+ok=()
+for h in "${HOSTS[@]}"; do
+  if ssh "${SSHO[@]}" -G "$h" 2>/dev/null | grep -q '^proxycommand .*ec2-ssm-only'; then
+    echo "${Y}skipped${R} $h — SSM-only (gotoaws), no ssh so no scp"
+  else ok+=("$h"); fi
+done
+HOSTS=("${ok[@]}")
+(( ${#HOSTS[@]} )) || { pause; exit 1; }
+H1=${HOSTS[0]}
+label=$H1; (( ${#HOSTS[@]} > 1 )) && label="$H1 +$(( ${#HOSTS[@]} - 1 ))"
+
+# --- direction -----------------------------------------------------------------
+if [[ -z $DIR ]]; then
+  pick=$(printf '%s\n' "↑ Upload     this machine → $label" "↓ Download   $label → this machine" |
+    fz --height=100% --prompt='SCP > ' --header='Enter choose · Esc quit') || exit 0
+  case $pick in "↑"*) DIR=up ;; *) DIR=down ;; esac
+fi
+
+# --- browser ---------------------------------------------------------------------
+list_dir() {   # where(local|remote) dir → line 1 = absolute path, then its entries
+  if [[ $1 == local ]]; then
+    ( cd -- "${2:-$HOME}" 2>/dev/null && pwd && ls -1ApL 2>/dev/null ) || return 2
+  else
+    ssh "${SSHO[@]}" -o ConnectTimeout=15 "$H1" \
+      "${2:+cd -- $(sq "$2") 2>/dev/null || exit 2; }pwd; ls -1ApL 2>/dev/null; exit 0" </dev/null
+  fi
+}
+browse() {   # where start mode(files|dir) → chosen absolute paths, one per line
+  local where=$1 dir=$2 mode=$3 listing cwd base out rc q key want name tag hdr
+  local -a sel
+  tag="this machine"; [[ $where == remote ]] && tag=$H1
+  if [[ $mode == dir ]]; then hdr="A-Enter put the files in this folder · Enter open a folder · Left up · type a path + Enter · Esc back"
+  else hdr="Enter open folder / take file(s) · Tab mark · A-Enter take marked folders too · Left up · type a path + Enter · Esc back"; fi
+  while :; do
+    listing=$(list_dir "$where" "$dir"); rc=$?
+    if (( rc == 2 )); then
+      # not a folder: a typed file path is the answer; otherwise go back
+      if [[ $mode == files && -n ${want:-} ]]; then printf '%s\n' "$want"; return 0; fi
+      echo "${Rd}no such folder:${R} $dir" >&2; dir=${cwd:-}; want=""
+      [[ -n ${cwd:-} ]] || return 1
+      continue
+    elif (( rc != 0 )) || [[ -z $listing ]]; then
+      echo "${Rd}cannot list${R} $tag:${dir:-~}" >&2; return 1
+    fi
+    want=""
+    cwd=${listing%%$'\n'*}; base=$cwd; [[ $base == / ]] && base=""
+    out=$( { echo ../; [[ $listing == *$'\n'* ]] && printf '%s\n' "${listing#*$'\n'}"; } | sed '/^$/d' |
+      fz --multi --print-query --height=100% --expect=alt-enter,left \
+         --prompt="$tag:$cwd/ > " --header="$hdr"); rc=$?
+    (( rc == 130 )) && return 1
+    q=$(sed -n 1p <<<"$out"); key=$(sed -n 2p <<<"$out")
+    mapfile -t sel < <(sed 1,2d <<<"$out" | sed '/^$/d')
+    if [[ $key == left ]]; then dir="$base/.."; continue; fi
+    if [[ $key == alt-enter ]]; then
+      if [[ $mode == dir ]]; then printf '%s\n' "$cwd"; return 0; fi
+      for name in "${sel[@]}"; do [[ $name == ../ ]] || printf '%s\n' "$base/${name%/}"; done
+      (( ${#sel[@]} )) && return 0
+      continue
+    fi
+    if (( ${#sel[@]} == 0 )); then          # nothing matched: the query is a path
+      [[ -n $q ]] || continue
+      case $q in
+        /*)   dir=$q ;;
+        '~')  dir=""; [[ $where == local ]] && dir=$HOME ;;
+        '~/'*) dir=${q#\~/}; [[ $where == local ]] && dir="$HOME/$dir" ;;
+        *)    dir="$base/$q" ;;
+      esac
+      want=${dir%/}
+      continue
+    fi
+    if (( ${#sel[@]} == 1 )) && [[ ${sel[0]} == */ ]]; then
+      dir="$base/${sel[0]%/}"; continue
+    fi
+    [[ $mode == dir ]] && continue
+    for name in "${sel[@]}"; do [[ $name == ../ ]] || printf '%s\n' "$base/${name%/}"; done
+    return 0
+  done
+}
+
+confirm() {
+  local ans=""
+  read -rp "${B}Enter${R} = copy · ${B}n${R} = cancel: " ans </dev/tty || return 1
+  [[ -z $ans || $ans == [yY]* ]]
+}
+
+# --- pick and copy -----------------------------------------------------------------
+fails=0
+if [[ $DIR == up ]]; then
+  mapfile -t FILES < <(browse local "$LOCAL" files)
+  (( ${#FILES[@]} )) || exit 0
+  RDIR=$(browse remote "" dir) || exit 0
+  [[ -n $RDIR ]] || exit 0
+  echo "${B}Upload${R} ${#FILES[@]} item(s) → ${B}$RDIR/${R} on:"
+  printf '    %s\n' "${HOSTS[@]}"
+  printf '  %s\n' "${FILES[@]}" | head -15
+  (( ${#FILES[@]} > 15 )) && echo "  … and $(( ${#FILES[@]} - 15 )) more"
+  confirm || exit 0
+  for h in "${HOSTS[@]}"; do
+    echo "${D}→ $h${R}"
+    if scp -r "${OPTS[@]}" -- "${FILES[@]}" "$h:${RDIR%/}/"; then echo "${G}✔${R} $h"
+    else echo "${Rd}✖${R} $h (scp exited with $?)"; fails=$((fails + 1)); fi
+  done
+else
+  mapfile -t FILES < <(browse remote "" files)
+  (( ${#FILES[@]} )) || exit 0
+  DEST=""
+  read -rep "Save to (this machine): " -i "$LOCAL" DEST </dev/tty || exit 0
+  DEST=${DEST/#\~/$HOME}; DEST=${DEST:-$LOCAL}; DEST=${DEST%/}; DEST=${DEST:-/}
+  echo "${B}Download${R} ${#FILES[@]} item(s) → ${B}$DEST/${R}$( (( ${#HOSTS[@]} > 1 )) && echo '<server>/') from:"
+  printf '    %s\n' "${HOSTS[@]}"
+  printf '  %s\n' "${FILES[@]}" | head -15
+  (( ${#FILES[@]} > 15 )) && echo "  … and $(( ${#FILES[@]} - 15 )) more"
+  confirm || exit 0
+  for h in "${HOSTS[@]}"; do
+    to=$DEST; (( ${#HOSTS[@]} > 1 )) && to="$DEST/${h##*@}"
+    mkdir -p -- "$to" || { fails=$((fails + 1)); continue; }
+    src=(); for f in "${FILES[@]}"; do src+=("$h:$f"); done
+    echo "${D}→ $h${R}"
+    if scp -r "${OPTS[@]}" -- "${src[@]}" "$to/"; then echo "${G}✔${R} $h → $to/"
+    else echo "${Rd}✖${R} $h (scp exited with $?)"; fails=$((fails + 1)); fi
+  done
+fi
+pause
+exit $(( fails > 0 ))

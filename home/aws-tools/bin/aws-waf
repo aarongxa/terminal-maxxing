@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# aws-waf — WAF (v2) web ACLs: rules, default action, what they protect,
+#           and recently blocked requests.
+#
+# Usage:
+#   aws-waf [filter]      web ACLs: REGIONAL (this region) + CLOUDFRONT (global)
+#   aws-waf ipsets        IP sets (both scopes) with their addresses
+#
+# Picker: enter full details · ctrl-s blocked requests sampled in the last 3 h
+#         ctrl-y copy ARN
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+scope_of() { case "$1" in *:global/*) echo CLOUDFRONT ;; *) echo REGIONAL ;; esac; }
+region_of() { [ "$(scope_of "$1")" = CLOUDFRONT ] && echo us-east-1 || echo "$AWS_REGION"; }
+acl_name() { local x="${1#*/webacl/}"; echo "${x%/*}"; }
+acl_id() { echo "${1##*/}"; }
+
+waf() {  # arn wafv2-subcommand args...  (adds --scope/--region from the ARN)
+    local arn="$1" sub="$2"; shift 2
+    awsj wafv2 "$sub" --scope "$(scope_of "$arn")" --region "$(region_of "$arn")" "$@"
+}
+acl_json() { cached "acl-$1" waf "$1" get-web-acl --name "$(acl_name "$1")" --id "$(acl_id "$1")"; }
+
+cf_dists() { cached cf-dists awsj cloudfront list-distributions --region us-east-1; }
+
+# Resources protected by an ACL, one per line
+acl_resources() {
+    if [ "$(scope_of "$1")" = CLOUDFRONT ]; then
+        cf_dists | jq -r --arg a "$1" '.DistributionList.Items[]? | select(.WebACLId == $a) | "cloudfront  \(.Id)  \(.Aliases.Items[0] // .DomainName)"'
+    else
+        local t d; d="$(mktemp -d "$AWSFZ_TMP/res.XXXX")"
+        for t in APPLICATION_LOAD_BALANCER API_GATEWAY APPSYNC COGNITO_USER_POOL; do
+            aws wafv2 list-resources-for-web-acl --region "$AWS_REGION" --web-acl-arn "$1" --resource-type "$t" --output json 2>/dev/null \
+                | jq -r --arg t "$t" '.ResourceArns[]? | "\($t | ascii_downcase)  \(split(":")[5])"' >"$d/$t" &
+        done
+        wait; cat "$d"/*; rm -rf "$d"
+    fi
+}
+
+src_acls() {
+    local scope r
+    for scope in REGIONAL CLOUDFRONT; do
+        r="$AWS_REGION"; [ "$scope" = CLOUDFRONT ] && r=us-east-1
+        awsj wafv2 list-web-acls --scope "$scope" --region "$r" 2>/dev/null | jq -r '.WebACLs[]?.ARN'
+    done | while read -r arn; do
+        [ -n "$arn" ] || continue
+        local n; n="$(acl_resources "$arn" | grep -c .)"
+        acl_json "$arn" | jqf -r --arg s "$(scope_of "$arn")" --arg r "$(region_of "$arn")" --arg n "$n" '.WebACL |
+            [.ARN, .Name, (if $s == "CLOUDFRONT" then "cloudfront" | purple else "regional" end),
+             (if $s == "CLOUDFRONT" then "global" else $r end), (.Rules | length | tostring),
+             (.DefaultAction | keys[0] | ascii_downcase | if . == "block" then red else . end),
+             (.Capacity | tostring), (if $n == "0" then "0" | orange else $n end),
+             (.Description | cell | .[0:40])] | @tsv'
+    done
+}
+H_ACL=$'WEB_ACL\tSCOPE\tREGION\tRULES\tDEFAULT\tWCU\tRESOURCES\tDESCRIPTION'
+
+prev_acl() {
+    local j; j="$(acl_json "$1")" || return
+    jqf -r '.WebACL | {Name, Scope: (.ARN | if test(":global/") then "CLOUDFRONT" else "REGIONAL" end), Default: (.DefaultAction | keys[0]),
+        Capacity, Metrics: .VisibilityConfig.MetricName, SampledRequests: .VisibilityConfig.SampledRequestsEnabled,
+        Description, ARN} | kv' <<<"$j"
+    section "Rules"
+    jqf -r '.WebACL.Rules | sort_by(.Priority)[] |
+        [(.Priority | tostring), .Name,
+         (if .Action then (.Action | keys[0] | ascii_downcase) else "group:" + (.OverrideAction | keys[0] | ascii_downcase) end
+           | if test("block") then red elif test("count") then orange else . end),
+         (.Statement | if .ManagedRuleGroupStatement then "managed \(.ManagedRuleGroupStatement.VendorName)/\(.ManagedRuleGroupStatement.Name)\(if .ManagedRuleGroupStatement.Version then " " + .ManagedRuleGroupStatement.Version else "" end)\(if (.ManagedRuleGroupStatement.RuleActionOverrides // [] | length) > 0 then " (" + ((.ManagedRuleGroupStatement.RuleActionOverrides | length) | tostring) + " overrides)" else "" end)"
+          elif .RateBasedStatement then "rate \(.RateBasedStatement.Limit)/\(.RateBasedStatement.EvaluationWindowSec // 300)s by \(.RateBasedStatement.AggregateKeyType)"
+          elif .RuleGroupReferenceStatement then "rule group \(.RuleGroupReferenceStatement.ARN | split("/")[-2])"
+          elif .IPSetReferenceStatement then "ip set \(.IPSetReferenceStatement.ARN | split("/")[-2])"
+          elif .GeoMatchStatement then "geo \(.GeoMatchStatement.CountryCodes | join(","))"
+          else keys[0] | sub("Statement$"; "") end | cell)] | @tsv' <<<"$j" | table $'PRI\tRULE\tACTION\tSTATEMENT'
+    section "Protects"
+    acl_resources "$1" | sed 's/^/  /' | grep . || echo "  (nothing — not associated)"
+    local lg
+    lg="$(waf "$1" get-logging-configuration --resource-arn "$1" 2>/dev/null | jq -r '.LoggingConfiguration.LogDestinationConfigs[]?')"
+    section "Logging"; echo "  ${lg:-off}"
+}
+
+sampled() {  # arn → blocked requests in the last 3 h, every rule + default action
+    local arn="$1" s e m
+    s="$(date -u -d '-3 hour' +%FT%TZ)" e="$(date -u +%FT%TZ)"
+    {
+        acl_json "$arn" | jq -r '.WebACL | .VisibilityConfig.MetricName, (.Rules[].VisibilityConfig.MetricName)' | while read -r m; do
+            waf "$arn" get-sampled-requests --web-acl-arn "$arn" --rule-metric-name "$m" \
+                --time-window "StartTime=$s,EndTime=$e" --max-items 100 2>/dev/null \
+              | jqf -r '.SampledRequests[]? | select(.Action == "BLOCK" or .Action == "CAPTCHA" or .Action == "CHALLENGE")
+                  | [(.Timestamp | tostring | d), (.Action | red), (.RuleNameWithinRuleGroup // "-"),
+                     .Request.ClientIP, (.Request.Country // "-"), .Request.Method,
+                     ([.Request.Headers[]? | select(.Name | ascii_downcase == "host") | .Value][0] // "-"), (.Request.URI | .[0:70])] | @tsv' \
+              | sed "s/^/$m\t/"
+        done
+    } | sort -t$'\t' -k2,2r | awk -F'\t' -v OFS='\t' '{ r = $1; $1 = ""; sub(/^\t/, ""); print $0, r }' \
+      | table $'TIME\tACTION\tSUB_RULE\tCLIENT_IP\tCC\tMETHOD\tHOST\tURI\tRULE' >"$AWSFZ_TMP/sampled.txt"
+    {
+        printf '%sBlocked requests (sampled) · %s · last 3 h%s\n\n' "$C_PINK$C_B" "$(acl_name "$arn")" "$C_RST"
+        if [ "$(wc -l <"$AWSFZ_TMP/sampled.txt")" -le 1 ]; then echo "none sampled"; else cat "$AWSFZ_TMP/sampled.txt"; fi
+        printf '\n%sWAF samples at most 100 requests per rule per window.%s\n' "$C_DIM" "$C_RST"
+    } | awsfz_page
+}
+
+acls() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_ACL" src_acls; return; fi
+    while awsfz_pick --source src_acls --header "$H_ACL" --title "WAF" --preview prev_acl --expect ctrl-s \
+            --keys "enter: details · ctrl-s: blocked requests (3h)"; do
+        case "$PICK_KEY" in
+            ctrl-s) sampled "$PICK_ID" ;;
+            *) { prev_acl "$PICK_ID"; section "JSON"; acl_json "$PICK_ID" | jq -C .WebACL; } | awsfz_page ;;
+        esac
+    done
+}
+
+src_ipsets() {
+    local scope r
+    for scope in REGIONAL CLOUDFRONT; do
+        r="$AWS_REGION"; [ "$scope" = CLOUDFRONT ] && r=us-east-1
+        awsj wafv2 list-ip-sets --scope "$scope" --region "$r" 2>/dev/null | jq -r --arg s "$scope" --arg r "$r" '.IPSets[]? | [$s, $r, .Name, .Id] | @tsv'
+    done | while IFS=$'\t' read -r s r n id; do
+        awsj wafv2 get-ip-set --scope "$s" --region "$r" --name "$n" --id "$id" \
+          | jqf -r --arg s "$s" '.IPSet | [.ARN, .Name, ($s | ascii_downcase), .IPAddressVersion, (.Addresses | length | tostring),
+              (.Addresses[0:4] | join(" ")) + (if (.Addresses | length) > 4 then " ..." else "" end), (.Description | cell)] | @tsv'
+    done
+}
+H_IPS=$'IP_SET\tSCOPE\tVERSION\tCOUNT\tADDRESSES\tDESCRIPTION'
+ipsets() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_IPS" src_ipsets; return; fi
+    while awsfz_pick --source src_ipsets --header "$H_IPS" --title "WAF IP sets" --keys "enter: all addresses"; do
+        local n="${PICK_ID#*/ipset/}"
+        awsj wafv2 get-ip-set --scope "$(scope_of "$PICK_ID")" --region "$(region_of "$PICK_ID")" --name "${n%/*}" --id "${PICK_ID##*/}" \
+            | jq -r '.IPSet.Addresses[]' | awsfz_page
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        ipsets|ipset|ips) ipsets ;;
+        *) acls "$@" ;;
+    esac
+}
+awsfz_run "$@"

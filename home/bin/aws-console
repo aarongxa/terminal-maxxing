@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# aws-console — a sign-in link to the AWS console, already in the right account, region and page.
+#
+#   aws-console [-p PROFILE | -A ACCOUNT] [-r REGION] [TARGET]
+#     TARGET   i-0abc…            that EC2 instance
+#              arn:aws:…          that resource (console "go to ARN" page)
+#              ec2 s3 rds eks lambda iam logs cloudtrail cloudwatch ecs sqs route53 vpc…
+#              a console URL      opened in that account
+#              (none)             the console home
+#     -p PROFILE   AWS profile (default: $AWS_PROFILE, as set by asp); -A picks the profile whose
+#                  role is in that account (from ~/.aws/config)
+#     -r REGION    default: $AWS_REGION (asr), else the profile's region, else us-west-2
+#     -n           print the link only (no browser, no clipboard)
+#     -w           full access: everything the profile's role may do. The default is READ-ONLY
+#                  (a TARGET ending in "!" does the same, e.g. "ec2!" or just "!";
+#                  AWS_CONSOLE_DEFAULT=full makes full access the default again)
+#     -g NAME      guest link for someone else: read-only, 30 min, session named guest-NAME so
+#                  CloudTrail shows who used it. Not opened here; copied for you to send.
+#     -t MINUTES   how long the session's credentials last (15-720; default 60, guest 30;
+#                  a role's own maximum, usually 60, still applies)
+#     -s SERVICES  limit the session to these services, comma separated (ec2,logs,s3…);
+#                  everything else is denied. Console pages that need other services show errors.
+#
+# Read-only / guest / -s: the tool assumes the profile's role itself (role_arn + source_profile
+# in ~/.aws/config) with AWS's ReadOnlyAccess as a session policy, so the session can do only
+# what BOTH the role and ReadOnlyAccess allow. Nothing is created or changed in the account.
+# Guest links are written to ~/.local/state/aws-console/guest.log (who, profile, when; no token).
+#
+# How: the profile's temporary role credentials are exchanged at AWS's own federation endpoint
+# (signin.aws.amazon.com) for a sign-in token. Credentials go to curl through a config "file",
+# never argv. The link signs you in for the role's session (up to 1 h) and works ONCE within
+# 15 min: it is shown as a clickable "▶ Open AWS console" (Ctrl/Cmd+click in Ghostty), copied
+# to your clipboard (tmux → OSC 52), and opened when there is a local browser.
+# Treat it like a password: don't paste it into chat. Used by ec2-fzf (C-o) and what-changed (A-o).
+set -u
+die() { echo "aws-console: $*" >&2; exit 1; }
+# a popup runs in a fresh shell: asp / asr publish the choice to tmux
+tmux_env() { tmux show-environment -g "$1" 2>/dev/null | sed -n "s/^$1=//p"; }
+[[ -z ${AWS_PROFILE:-} && -n ${TMUX:-} ]] && AWS_PROFILE=$(tmux_env AWS_PROFILE_STATUS)
+[[ -z ${AWS_REGION:-} && -n ${TMUX:-} ]] && AWS_REGION=$(tmux_env AWS_REGION_STATUS)
+PROFILE=${AWS_PROFILE:-} ACCOUNT="" REGION="" PRINT=0 GUEST="" MINUTES="" SERVICES=""
+MODE=ro; [[ ${AWS_CONSOLE_DEFAULT:-} == full ]] && MODE=full
+while getopts 'p:A:r:nhwg:t:s:' o; do
+  case $o in p) PROFILE=$OPTARG ;; A) ACCOUNT=$OPTARG ;; r) REGION=$OPTARG ;; n) PRINT=1 ;;
+    w) MODE=full ;; g) GUEST=$OPTARG ;; t) MINUTES=$OPTARG ;; s) SERVICES=$OPTARG ;;
+    *) sed -n '2,34p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+done
+shift $((OPTIND - 1)); TARGET=${1:-}
+[[ $TARGET == *'!' ]] && { MODE=full; TARGET=${TARGET%!}; TARGET=${TARGET% }; }
+if [[ -n $GUEST ]]; then
+  [[ $MODE == full && ${AWS_CONSOLE_DEFAULT:-} != full ]] && die "a guest link is always read-only (drop -w / the !)"
+  MODE=ro
+  GUEST=$(tr -c 'A-Za-z0-9_.@-' '-' <<<"$GUEST" | sed 's/-*$//' | cut -c1-40)
+  [[ -n $GUEST ]] || die "-g needs a name (letters, digits, . _ @ -)"
+fi
+[[ -z $MINUTES || $MINUTES =~ ^[0-9]+$ ]] || die "-t takes minutes (15-720)"
+[[ -z $MINUTES ]] || (( MINUTES >= 15 && MINUTES <= 720 )) || die "-t takes 15 to 720 minutes"
+[[ -z $SERVICES || $SERVICES =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || die "-s takes service names like ec2,logs,s3"
+[[ -n $SERVICES || -n $MINUTES ]] && [[ $MODE == full ]] && RESTRICT=1 || RESTRICT=""
+CFG=${AWS_CONFIG_FILE:-$HOME/.aws/config}
+
+if [[ -n $ACCOUNT ]]; then   # account → a profile with a role there (prefer *-admin)
+  PROFILE=$(awk -v a="$ACCOUNT" '/^\[profile /{p=$2; sub(/\]$/, "", p)} /role_arn/ && index($0, "::" a ":") {print p}' "$CFG" |
+            awk '/-admin$/ {print; f=1; exit} {l = l ? l : $0} END {if (!f && l) print l}')
+  [[ -n $PROFILE ]] || die "no profile in $CFG has a role in account $ACCOUNT"
+fi
+[[ -n $PROFILE ]] || die "no profile: pass -p PROFILE or set one with asp"
+[[ -n $REGION || -n $ACCOUNT ]] || REGION=${AWS_REGION:-}
+[[ -n $REGION ]] || REGION=$(aws configure get region --profile "$PROFILE" 2>/dev/null)
+REGION=${REGION:-us-west-2}
+
+host="https://$REGION.console.aws.amazon.com"
+case $TARGET in
+  "")              dest="$host/console/home?region=$REGION" ;;
+  https://*)       dest=$TARGET ;;
+  i-[0-9a-f]*)     dest="$host/ec2/home?region=$REGION#InstanceDetails:instanceId=$TARGET" ;;
+  arn:aws*:*)      dest="https://console.aws.amazon.com/go/view?arn=$(jq -rn --arg a "$TARGET" '$a|@uri')" ;;
+  cloudtrail)      dest="$host/cloudtrailv2/home?region=$REGION#/events" ;;
+  logs)            dest="$host/cloudwatch/home?region=$REGION#logsV2:log-groups" ;;
+  cloudwatch|cw)   dest="$host/cloudwatch/home?region=$REGION" ;;
+  eks)             dest="$host/eks/home?region=$REGION#/clusters" ;;
+  s3)              dest="https://s3.console.aws.amazon.com/s3/buckets?region=$REGION" ;;
+  iam)             dest="https://console.aws.amazon.com/iam/home" ;;
+  route53)         dest="https://console.aws.amazon.com/route53/v2/home" ;;
+  [a-z]*)          dest="$host/$TARGET/home?region=$REGION" ;;
+  *)               die "don't know how to open '$TARGET'" ;;
+esac
+
+WHAT="full access"
+if [[ $MODE == ro || -n $RESTRICT ]]; then
+  # our own session of the profile's role, cut down by session policies
+  role=$(aws configure get role_arn --profile "$PROFILE" 2>/dev/null)
+  src=$(aws configure get source_profile --profile "$PROFILE" 2>/dev/null)
+  [[ -n $role && -n $src ]] ||
+    die "$PROFILE has no role_arn + source_profile, so its session cannot be restricted (-w gives a full-access link)"
+  if [[ -n $GUEST ]]; then sname="guest-$GUEST"; MINUTES=${MINUTES:-30}
+  else sname="console-$( [[ $MODE == ro ]] && echo ro || echo full )-${USER:-me}"; MINUTES=${MINUTES:-60}; fi
+  args=(--role-arn "$role" --role-session-name "${sname:0:64}" --duration-seconds $((MINUTES * 60)))
+  if [[ $MODE == ro ]]; then args+=(--policy-arns arn=arn:aws:iam::aws:policy/ReadOnlyAccess); WHAT="read-only"; fi
+  if [[ -n $SERVICES ]]; then
+    # an explicit Deny for every other service; with full access, also allow everything (the role still limits it)
+    args+=(--policy "$(jq -nc --arg s "$SERVICES" --arg m "$MODE" '($s | split(",") | map(. + ":*")) as $a |
+      {Version: "2012-10-17", Statement: ([{Effect: "Deny", NotAction: $a, Resource: "*"}]
+        + (if $m == "full" then [{Effect: "Allow", Action: $a, Resource: "*"}] else [] end))}')")
+    WHAT+=" · only ${SERVICES//,/, }"
+  elif [[ $MODE == full ]]; then
+    args+=(--policy '{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"*","Resource":"*"}]}')
+  fi
+  WHAT+=" · $MINUTES min${GUEST:+ · guest $GUEST}"
+  creds=$(aws sts assume-role --profile "$src" --region "$REGION" "${args[@]}" --output json \
+            --query '{AccessKeyId: Credentials.AccessKeyId, SecretAccessKey: Credentials.SecretAccessKey, SessionToken: Credentials.SessionToken}' 2>&1) ||
+    die "could not start a $WHAT session of $role: $(grep -m1 . <<<"$creds" | cut -c1-300)"
+else
+creds=$(aws configure export-credentials --profile "$PROFILE" --format process 2>&1) ||
+  die "no credentials for $PROFILE: $(grep -m1 . <<<"$creds")"
+fi
+jq -e '.SessionToken' <<<"$creds" >/dev/null 2>&1 ||
+  die "$PROFILE has long-term keys only; the console link needs a role (role_arn) or SSO profile"
+
+session=$(jq -c '{sessionId: .AccessKeyId, sessionKey: .SecretAccessKey, sessionToken: .SessionToken}' <<<"$creds")
+token=$(curl -sS --max-time 20 -K <(printf 'url = "https://signin.aws.amazon.com/federation?Action=getSigninToken&Session=%s"\n' \
+          "$(jq -rn --arg s "$session" '$s|@uri')") | jq -r '.SigninToken // empty') || true
+unset creds session
+[[ -n $token ]] || die "AWS did not give a sign-in token for $PROFILE (expired credentials? run the command again after aws login)"
+
+link="https://signin.aws.amazon.com/federation?Action=login&Issuer=terminal-maxxing&Destination=$(jq -rn --arg d "$dest" '$d|@uri')&SigninToken=$token"
+if [[ -n $GUEST ]]; then
+  log=${XDG_STATE_HOME:-$HOME/.local/state}/aws-console; mkdir -p "$log" && chmod 700 "$log"
+  printf '%s\tguest-%s\t%s\t%s\t%s min\t%s\n' "$(date '+%F %T %Z')" "$GUEST" "$PROFILE" "$REGION" "$MINUTES" "${TARGET:-home}${SERVICES:+ only $SERVICES}" >>"$log/guest.log"
+  chmod 600 "$log/guest.log"
+fi
+if (( PRINT )); then printf '%s\n' "$link"; exit 0; fi
+
+opened=""
+if [[ -z $GUEST ]]; then
+  if [[ $(uname -s) == Darwin ]] && command -v open >/dev/null; then
+    open "$link" >/dev/null 2>&1 & opened=1
+  elif [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]] && command -v xdg-open >/dev/null; then
+    xdg-open "$link" >/dev/null 2>&1 & opened=1
+  fi
+fi
+if [[ -n ${TMUX:-} ]]; then
+  tmux set-buffer -w -- "$link"
+elif command -v pbcopy >/dev/null; then
+  printf '%s' "$link" | pbcopy
+fi
+echo "AWS console: $PROFILE · $REGION · ${TARGET:-home} · $WHAT"
+if [[ -n $GUEST ]]; then
+  echo "Guest link for $GUEST: send it privately. They must open it within 15 min; their access ends"
+  echo "at $(date -d "+$MINUTES min" '+%H:%M %Z'). CloudTrail shows the session as guest-$GUEST."
+fi
+[[ -n $opened ]] && echo "opened in your browser" || true
+if [[ -t 1 ]]; then
+  # OSC 8 hyperlink: Ghostty shows the label, Ctrl/Cmd+click opens the link. The token stays out
+  # of the visible text, so pane recordings (tmux-record strips OSC) don't keep it.
+  printf '\n  \e]8;;%s\e\\\e[1;4m▶ Open AWS console (%s)\e[0m\e]8;;\e\\   ← Ctrl/Cmd+click\n\n' "$link" "$PROFILE"
+  echo "works once, within 15 min · also copied to your clipboard${TMUX:+ (tmux → OSC 52)} · don't share it"
+elif [[ -z ${TMUX:-} && -z $opened ]]; then
+  printf '%s\n' "$link"
+fi
+exit 0

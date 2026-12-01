@@ -1,0 +1,231 @@
+#!/usr/bin/env bash
+# tm-theme — one colour theme for tmux, the pane colours, fzf pickers, Neovim, lazygit,
+# starship and bat/delta.
+#
+#   tm-theme                 picker with colour swatches (Alt+m → Options → Theme)
+#                            Enter apply · Tab try on the tmux bar · Esc back to the current one
+#   tm-theme list            themes (● = current)
+#   tm-theme current         current theme name
+#   tm-theme apply NAME      switch everything to NAME
+#   tm-theme sync            regenerate the current theme's files (install.sh runs this)
+#   tm-theme build [DIR]     regenerate the tmux theme files from the palettes
+#                            (default: the status bar plugin's themes/dark)
+#
+# Themes: ~/.config/terminal-maxxing/themes/<name>.sh (one palette per file; copy one to add
+# your own, then `tm-theme build`). Current theme: ~/.config/terminal-maxxing/theme.
+# A palette may set MODE="light" (light theme: delta/fzf/Neovim switch to light). Neovim
+# uses the palette's BG behind text, so it is the same colour as the tmux pane.
+# What switches at once: tmux bar + pane background + 16 terminal colours (inside tmux),
+# every picker script, Neovim (running ones too), starship prompt, lazygit (next start).
+# fzf/bat in shells: at the next prompt.
+set -u
+
+self=$(readlink -f "$0")
+TM_DIR=${TM_DIR:-$HOME/.config/terminal-maxxing}
+PLUGIN=${TM_PLUGIN:-$HOME/.config/tmux/plugins/tmux-dracula-oasis}
+OPTS=${TM_OPTIONS:-$HOME/bin/tm-options}
+
+die() { echo "tm-theme: $*" >&2; exit 1; }
+
+themes() {   # Dracula first, then the other dark ones, then the light ones (MODE="light"), alphabetically
+  local f n light=()
+  [[ -r $TM_DIR/themes/dracula.sh ]] && echo dracula
+  for f in "$TM_DIR"/themes/*.sh; do
+    [[ -e $f ]] || continue; n=$(basename "$f" .sh); [[ $n == dracula ]] && continue
+    if grep -q 'MODE="light"' "$f"; then light+=("$n"); else echo "$n"; fi
+  done
+  (( ${#light[@]} )) && printf '%s\n' "${light[@]}"
+  return 0
+}
+current() { local t=dracula; [[ -r $TM_DIR/theme ]] && read -r t < "$TM_DIR/theme"; echo "$t"; }
+
+# palette of one theme into the caller's variables (call from a function with these declared local)
+load() {
+  NAME="" NVIM="" BAT="" DELTA="" MODE=dark BLACK=""   # callers declare ANSI0-15 local (empty) before calling
+  [[ -r $TM_DIR/themes/$1.sh ]] || die "no theme '$1' (tm-theme list)"
+  . "$TM_DIR/themes/$1.sh"
+}
+readable() {   # bg colour1 colour2 → whichever of the two has more contrast on bg (WCAG luminance)
+  awk -v b="$1" -v x="$2" -v y="$3" 'function l(h,  i,c,s){h=tolower(h);H="0123456789abcdef";s=0;for(i=0;i<3;i++){c=(16*(index(H,substr(h,2+2*i,1))-1)+index(H,substr(h,3+2*i,1))-1)/255
+      c=(c<=0.03928)?c/12.92:((c+0.055)/1.055)^2.4; s+=(i==0?0.2126:i==1?0.7152:0.0722)*c}; return s}
+    function r(a,b,  p,q){p=l(a);q=l(b);return p>q?(p+0.05)/(q+0.05):(q+0.05)/(p+0.05)}
+    BEGIN{print (r(b,x)>=r(b,y))?x:y}'
+}
+rgb() { local h=${1#\#}; printf '%d;%d;%d' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+sw()  { printf '\e[48;2;%sm      \e[0m \e[38;2;%sm%-14s\e[0m %s\n' "$(rgb "$2")" "$(rgb "$2")" "$1" "$2"; }
+
+list() {
+  local t cur; cur=$(current)
+  for t in $(themes); do
+    ( local NAME NVIM BAT DELTA MODE BLACK BG FG ACCENT ACCENT_STRONG ACCENT_ALT RED YELLOW GREEN CYAN ORANGE PURPLE PINK BLUE SURFACE COMMENT
+      load "$t"
+      printf '%s\t%s %s %s%*s ' "$t" "$( [[ $t == "$cur" ]] && echo '●' || echo ' ')" "$( [[ $MODE == light ]] && echo '󰖨' || echo '󰖔' )" "$NAME" $(( 18 - ${#NAME} )) ""
+      for c in "$BG" "$SURFACE" "$ACCENT" "$ACCENT_STRONG" "$ACCENT_ALT" "$RED" "$ORANGE" "$YELLOW" "$GREEN" "$CYAN" "$BLUE" "$PURPLE"; do
+        printf '\e[48;2;%sm   \e[0m' "$(rgb "$c")"
+      done
+      printf '\n' )
+  done
+}
+
+preview() {
+  local NAME NVIM BAT DELTA MODE BLACK BG MANTLE CRUST CORE SURFACE COMMENT FG RED ORANGE YELLOW GREEN CYAN BLUE PURPLE PINK
+  local ACCENT ACCENT_LIGHT ACCENT_STRONG ACCENT_ALT
+  load "$1"
+  local b f
+  b=$(rgb "$BG"); f=$(rgb "$FG")
+  printf '\e[1m%s\e[0m   nvim: %s · bat: %s\n\n' "$NAME" "$NVIM" "$BAT"
+  # mock status bar
+  printf '\e[48;2;%sm\e[38;2;%sm\e[1m NORMAL \e[0m' "$(rgb "$ACCENT_STRONG")" "$(rgb "$CORE")"
+  printf '\e[48;2;%sm\e[38;2;%sm\e[1m 󰍹 main \e[0m' "$(rgb "$CYAN")" "$(rgb "$CORE")"
+  printf '\e[48;2;%sm\e[38;2;%sm\e[1m 󰸏 prod · us-east-1 \e[0m' "$(rgb "$YELLOW")" "$(rgb "$CORE")"
+  printf '\e[48;2;%sm \e[48;2;%sm\e[38;2;%sm\e[1m 1 shell \e[0m' "$(rgb "$MANTLE")" "$(rgb "$ACCENT_ALT")" "$(rgb "$CORE")"
+  printf '\e[48;2;%sm\e[38;2;%sm 2 nvim \e[0m' "$(rgb "$SURFACE")" "$(rgb "$FG")"
+  printf '\e[48;2;%sm   \e[48;2;%sm\e[38;2;%sm\e[1m 󰀦 \e[38;2;%smH1 \e[38;2;%smW2 \e[0m' "$(rgb "$MANTLE")" "$(rgb "$SURFACE")" "$(rgb "$FG")" "$(rgb "$RED")" "$(rgb "$YELLOW")"
+  printf '\e[48;2;%sm\e[38;2;%sm\e[1m 󰒋 host \e[0m\n\n' "$(rgb "$ACCENT")" "$(rgb "$CORE")"
+  # mock pane
+  local line
+  for line in \
+    "\e[38;2;$(rgb "$GREEN")mroot\e[38;2;${f}m@\e[38;2;$(rgb "$PURPLE")mbastion\e[38;2;${f}m:\e[38;2;$(rgb "$YELLOW")m~/repo \e[38;2;$(rgb "$RED")m main\e[38;2;${f}m ❯ ls" \
+    "\e[38;2;$(rgb "$BLUE")mbin/  \e[38;2;$(rgb "$CYAN")mlink@  \e[38;2;$(rgb "$GREEN")mrun.sh*  \e[38;2;${f}mREADME.md" \
+    "" \
+    "\e[38;2;$(rgb "$COMMENT")m# deploy only when healthy\e[38;2;${f}m" \
+    "\e[38;2;$(rgb "$PINK")mif \e[38;2;${f}m[[ \e[38;2;$(rgb "$PURPLE")m\$status\e[38;2;${f}m == \e[38;2;$(rgb "$YELLOW")m\"ok\"\e[38;2;${f}m ]]; \e[38;2;$(rgb "$PINK")mthen\e[38;2;${f}m" \
+    "  \e[38;2;$(rgb "$GREEN")mdeploy\e[38;2;${f}m --env \e[38;2;$(rgb "$YELLOW")mprod\e[38;2;${f}m --replicas \e[38;2;$(rgb "$PURPLE")m3\e[38;2;${f}m" \
+    "\e[38;2;$(rgb "$PINK")mfi\e[38;2;${f}m" \
+    "" \
+    "\e[48;2;$(rgb "$SURFACE")m\e[38;2;$(rgb "$ACCENT")m▌\e[38;2;${f}m picked line   \e[38;2;$(rgb "$ACCENT")mmatch\e[38;2;${f}m   " \
+    "\e[38;2;$(rgb "$RED")m● FAILURE \e[38;2;$(rgb "$ORANGE")m◐ RUNNING \e[38;2;$(rgb "$YELLOW")m● UNSTABLE \e[38;2;$(rgb "$GREEN")m● SUCCESS"; do
+    printf "\e[48;2;%sm %-0s\e[K\e[0m\n" "$b" "$(printf "$line")"
+  done
+  echo
+  sw background "$BG"; sw surface "$SURFACE"; sw comment "$COMMENT"; sw foreground "$FG"
+  sw accent "$ACCENT"; sw accent-strong "$ACCENT_STRONG"; sw accent-alt "$ACCENT_ALT"
+  sw red "$RED"; sw orange "$ORANGE"; sw yellow "$YELLOW"; sw green "$GREEN"; sw cyan "$CYAN"; sw blue "$BLUE"; sw purple "$PURPLE"; sw pink "$PINK"
+}
+
+# tmux theme file for the status bar plugin
+build_one() {   # name dir
+  local NAME NVIM BAT DELTA MODE BLACK BG MANTLE CRUST CORE SURFACE COMMENT FG RED ORANGE YELLOW GREEN CYAN BLUE PURPLE PINK
+  local ACCENT ACCENT_LIGHT ACCENT_STRONG ACCENT_ALT
+  local ANSI0= ANSI1= ANSI2= ANSI3= ANSI4= ANSI5= ANSI6= ANSI7= ANSI8= ANSI9= ANSI10= ANSI11= ANSI12= ANSI13= ANSI14= ANSI15=
+  load "$1"
+  local a=("${ANSI0:-$SURFACE}" "${ANSI1:-$RED}" "${ANSI2:-$GREEN}" "${ANSI3:-$YELLOW}" "${ANSI4:-$BLUE}" "${ANSI5:-$PURPLE}"
+           "${ANSI6:-$CYAN}" "${ANSI7:-$FG}" "${ANSI8:-$COMMENT}" "${ANSI9:-$RED}" "${ANSI10:-$GREEN}" "${ANSI11:-$YELLOW}"
+           "${ANSI12:-$BLUE}" "${ANSI13:-$PINK}" "${ANSI14:-$CYAN}" "${ANSI15:-$FG}") i
+  {
+    echo "# vim:set ft=tmux:"
+    echo "## name: $NAME (tmux-dracula-oasis)"
+    echo "## Generated by 'tm-theme build' from ~/.config/terminal-maxxing/themes/$1.sh — edit that, not this."
+    echo "# Main"
+    printf 'set -ogq @thm_primary_strong "%s"\nset -ogq @thm_primary "%s"\nset -ogq @thm_primary_light "%s"\n' "$ACCENT_STRONG" "$ACCENT" "$ACCENT_LIGHT"
+    printf 'set -ogq @thm_secondary "%s"\nset -ogq @thm_prefix "%s"\nset -ogq @thm_fg "%s"\n' "$ACCENT_ALT" "$ORANGE" "$FG"
+    echo "# Surfaces and overlays (darkest -> lightest)"
+    printf 'set -ogq @thm_core "%s"\nset -ogq @thm_crust "%s"\nset -ogq @thm_mantle "%s"\nset -ogq @thm_bg "%s"\n' "$CORE" "$CRUST" "$MANTLE" "$BG"
+    printf 'set -ogq @thm_surface "%s"\nset -ogq @thm_visual "%s"\nset -ogq @thm_border "%s"\n' "$SURFACE" "$SURFACE" "$COMMENT"
+    echo "# General"
+    printf 'set -ogq @thm_red "%s"\nset -ogq @thm_orange "%s"\nset -ogq @thm_yellow "%s"\nset -ogq @thm_green "%s"\n' "$RED" "$ORANGE" "$YELLOW" "$GREEN"
+    printf 'set -ogq @thm_teal "%s"\nset -ogq @thm_blue "%s"\nset -ogq @thm_indigo "%s"\n' "$CYAN" "$BLUE" "$PURPLE"
+    echo "# Terminal colours 0-15 inside tmux panes (pane-colours; option @tm_paint)"
+    for i in "${!a[@]}"; do printf 'set -ogq @thm_ansi%d "%s"\n' "$i" "${a[$i]}"; done
+    echo "# tm-theme extras: dark/light, and text on @thm_border (the clock segment)"
+    printf 'set -ogq @thm_mode "%s"\nset -ogq @thm_on_border "%s"\n' "$MODE" "$(readable "$COMMENT" "$FG" "$CORE")"
+  } > "$2/oasis_$1.conf"
+}
+
+build() {
+  local dir=${1:-$PLUGIN/themes/dark} t
+  [[ -d $dir ]] || die "no directory $dir"
+  for t in $(themes); do build_one "$t" "$dir"; echo "  $dir/oasis_$t.conf"; done
+}
+
+# lazygit + starship files for the current theme
+gen_files() {
+  local NAME NVIM BAT DELTA MODE BLACK BG MANTLE CRUST CORE SURFACE COMMENT FG RED ORANGE YELLOW GREEN CYAN BLUE PURPLE PINK
+  local ACCENT ACCENT_LIGHT ACCENT_STRONG ACCENT_ALT
+  load "$1"
+  cat > "$TM_DIR/lazygit.yml.tmp" <<EOF
+# Generated by tm-theme ($NAME). lazygit reads it after ~/.config/lazygit/config.yml (LG_CONFIG_FILE).
+gui:
+  theme:
+    activeBorderColor: ["$ACCENT", bold]
+    inactiveBorderColor: ["$ACCENT_STRONG"]
+    searchingActiveBorderColor: ["$CYAN", bold]
+    optionsTextColor: ["$COMMENT"]
+    selectedLineBgColor: ["$SURFACE"]
+    inactiveViewSelectedLineBgColor: ["$SURFACE"]
+    cherryPickedCommitFgColor: ["$BG"]
+    cherryPickedCommitBgColor: ["$CYAN"]
+    markedBaseCommitFgColor: ["$BG"]
+    markedBaseCommitBgColor: ["$YELLOW"]
+    unstagedChangesColor: ["$RED"]
+    defaultFgColor: ["$FG"]
+git:
+  diffRenderers:
+    - type: stdinFilter
+      colorArg: always
+      command: delta --$MODE --paging=never --syntax-theme='$DELTA' --line-numbers
+EOF
+  mv "$TM_DIR/lazygit.yml.tmp" "$TM_DIR/lazygit.yml"
+  local base=$HOME/.config/starship.toml
+  if [[ -r $base ]]; then
+    { sed 's/^palette *=.*/palette = "tm"/' "$base"
+      printf '\n# Generated by tm-theme (%s)\n[palettes.tm]\n' "$NAME"
+      printf 'blue = "%s"\ngreen = "%s"\nyellow = "%s"\nred = "%s"\npurple = "%s"\ncyan = "%s"\nwhite = "%s"\norange = "%s"\npink = "%s"\n' \
+        "$BLUE" "$GREEN" "$YELLOW" "$RED" "$PURPLE" "$CYAN" "$FG" "$ORANGE" "$PINK"
+    } > "$TM_DIR/starship.toml.tmp" && mv "$TM_DIR/starship.toml.tmp" "$TM_DIR/starship.toml"
+  fi
+}
+
+tmux_reload() {   # full reload (picks up the saved options) — only when a tmux server runs
+  [[ -n "${TMUX:-}" ]] || tmux has-session 2>/dev/null || return 0
+  tmux source-file "$HOME/.tmux.conf" 2>/dev/null
+}
+
+try_theme() {     # bar only, not saved
+  tmux set -g @oasis_flavor "$1" && tmux run-shell "$PLUGIN/dracula-oasis.tmux"
+}
+
+apply() {
+  local t=$1 quiet=${2:-}
+  [[ -r $TM_DIR/themes/$t.sh ]] || die "no theme '$t' (tm-theme list)"
+  mkdir -p "$TM_DIR"
+  echo "$t" > "$TM_DIR/theme.tmp" && mv "$TM_DIR/theme.tmp" "$TM_DIR/theme"
+  [[ -f $PLUGIN/themes/dark/oasis_$t.conf ]] || build_one "$t" "$PLUGIN/themes/dark"
+  gen_files "$t"
+  if [[ -x $OPTS ]]; then "$OPTS" set @oasis_flavor "$t" --no-reload; fi
+  tmux_reload
+  [[ -n $quiet ]] || { [[ -n "${TMUX:-}" ]] && tmux display-message "theme: $t" || echo "theme: $t"; }
+}
+
+pick() {
+  local cur out key t
+  cur=$(current)
+  command -v fzf >/dev/null || die "needs fzf"
+  . "$TM_DIR/palette.sh"
+  out=$(list | fzf --reverse --no-sort --ansi --color "$TM_FZF_COLORS" -d $'\t' --with-nth 2 \
+      --expect=tab --prompt ' theme ❯ ' \
+      --header "Enter apply everywhere · Tab try on the tmux bar · Esc keep ${cur}" \
+      --preview "'$self' _preview {1}" --preview-window 'right,62%,wrap' \
+      --bind "tab:execute-silent('$self' _try {1})" \
+      --sync --bind "start:pos($( themes | grep -nx "$cur" | cut -d: -f1 || echo 1))")
+  local rc=$?
+  key=$(head -1 <<<"$out"); t=$(sed -n 2p <<<"$out" | cut -f1)
+  if (( rc != 0 )) || [[ -z $t ]]; then
+    [[ -n "${TMUX:-}" ]] && try_theme "$cur" >/dev/null 2>&1   # undo any "try"
+    return 0
+  fi
+  apply "$t"
+}
+
+case "${1:-}" in
+  "")        pick ;;
+  list)      list | cut -f2 ;;
+  current)   current ;;
+  apply)     apply "${2:?theme name}" "${3:-}" ;;
+  sync)      apply "$(current)" quiet ;;
+  build)     build "${2:-}" ;;
+  _preview)  preview "$2" ;;
+  _try)      try_theme "$2" >/dev/null 2>&1 ;;
+  -h|--help) sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//' ;;
+  *)         die "unknown command $1 (see -h)" ;;
+esac

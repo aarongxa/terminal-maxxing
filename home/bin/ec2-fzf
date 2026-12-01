@@ -1,0 +1,395 @@
+#!/usr/bin/env bash
+#-----------------------------------------------------------------------------
+# ec2-fzf — pick EC2 instances with fzf and SSH into them, tmux-aware.
+#
+# Invoked by the `GetInstances` alias in ~/.bashrc and by Alt+i in tmux.
+#
+#   Enter      SSH to the selection (1 = this pane, many = one window each)
+#   Ctrl-t     SCP: copy files to or from the selection (scp-fzf)
+#   Tab        Mark multiple instances
+#   Ctrl-w     Open each selection in its own tmux window
+#   Ctrl-s     Open all selections as tiled, synchronized panes in one window
+#   Ctrl-o     AWS console sign-in link for that instance (aws-console; copied to the clipboard)
+#   Ctrl-r     Refresh the instance list from AWS
+#   Ctrl-y     Copy instance ID to the tmux buffer
+#
+# Key resolution order for an instance:
+#   1. ~/.config/ec2-fzf/keymap   (lines:  i-0123...=path   or   KeyName=path)
+#   2. <dir>/<KeyName>{,.pem,.key} in each of $EC2_FZF_KEY_DIRS (case-insensitive)
+#   3. Pick one with fzf, and it is saved to the keymap for next time
+#
+# SSM profiles (~/.config/ec2-fzf/ssm-profiles, e.g. prod_acct-admin) or -s:
+#   connects with `gotoaws ec2 session -t <instance-id>` instead of SSH — no
+#   keys or bastions. Works for Enter, Ctrl-w and Ctrl-s (cluster) alike.
+#
+# If ~/.ssh/config.d/aws.conf (from ssh-config-gen) knows the instance, it
+# connects with `ssh <instance-id>`, inheriting bastion ProxyJump, user and key.
+# Otherwise: SSH user = -u flag > instance tag "SSHUser" > $EC2_SSH_USER > ec2-user
+#
+# When stdout is not a terminal (e.g. `GetInstances | grep redis`) or -l is
+# given, it prints a plain table instead of opening fzf.
+#-----------------------------------------------------------------------------
+set -o pipefail
+
+KEYMAP="${EC2_FZF_KEYMAP:-$HOME/.config/ec2-fzf/keymap}"
+KEY_DIRS="${EC2_FZF_KEY_DIRS:-$HOME/.ssh:/opt/shared/bconn}"
+DEFAULT_USER="${EC2_SSH_USER:-ec2-user}"
+SELF="$(readlink -f "$0")"
+SSM_PROFILES="${EC2_SSM_PROFILES:-$HOME/.config/ec2-fzf/ssm-profiles}"
+
+# Is profile $1 listed (globs allowed) in the SSM profiles file?
+is_ssm_profile() {
+    local pat
+    [ -n "$1" ] && [ -f "$SSM_PROFILES" ] || return 1
+    while read -r pat; do
+        case "$pat" in ''|'#'*) continue ;; esac
+        # shellcheck disable=SC2254
+        case "$1" in $pat) return 0 ;; esac
+    done <"$SSM_PROFILES"
+    return 1
+}
+
+usage() {
+    sed -n '3,24p' "$SELF" | sed 's/^# \{0,1\}//'
+    cat <<'EOF'
+Options:
+  -a          Include all states (default: running only)
+  -p          Connect to the public IP instead of the private IP
+  -u USER     SSH user
+  -k KEYFILE  Use this key for every selection (skips key lookup)
+  -s          Connect with gotoaws/SSM instead of SSH (automatic for SSM profiles)
+  -f FILTER   Pre-fill the fzf query (e.g. -f redis)
+  -w          Always open new tmux windows (used by the Alt+i popup)
+  -l          List only (plain table, no fzf)
+  -h          Help
+
+The picker opens with the last list for this profile and region, then refreshes it
+in the background (ctrl-r refreshes again). EC2_FZF_CACHE_MAX=0 turns that off.
+EOF
+}
+
+die() { echo "ec2-fzf: $*" >&2; exit 1; }
+
+# --- Pick up profile/region from tmux when the shell didn't export them ------
+# (the Alt+i popup runs in a fresh shell; asp/asr publish these to tmux)
+tmux_env() { tmux show-environment -g "$1" 2>/dev/null | sed -n "s/^$1=//p"; }
+if [ -n "$TMUX" ]; then
+    [ -z "$AWS_PROFILE" ] && p="$(tmux_env AWS_PROFILE_STATUS)" && [ -n "$p" ] && export AWS_PROFILE="$p"
+    [ -z "$AWS_REGION" ]  && r="$(tmux_env AWS_REGION_STATUS)"  && [ -n "$r" ] && export AWS_REGION="$r" AWS_DEFAULT_REGION="$r"
+fi
+
+# --- Data -------------------------------------------------------------------
+# Writes raw JSON to $1, prints TSV rows:
+# id  name  state  private_ip  public_ip  type  keyname  az  sshuser
+fetch() {
+    local out="$1" filters=()
+    [ -z "$ALL_STATES" ] && filters=(--filters Name=instance-state-name,Values=running)
+    aws ec2 describe-instances "${filters[@]}" --output json --no-cli-pager >"$out" || return 1
+    jq -r '
+      .Reservations[].Instances[]
+      | def tag(k): ((.Tags // []) | map(select(.Key == k)) | .[0].Value) // "";
+        [ .InstanceId,
+          (tag("Name") | if . == "" then "-" else gsub("\t"; " ") end),
+          .State.Name,
+          (.PrivateIpAddress // "-"),
+          (.PublicIpAddress  // "-"),
+          .InstanceType,
+          (.KeyName // "-"),
+          .Placement.AvailabilityZone,
+          tag("SSHUser")
+        ] | @tsv' "$out" | sort -t$'\t' -k2,2f
+}
+
+# fzf lines: "<id>\t<aligned display>" — field 1 stays hidden.
+render() {
+    local tsv="$1"
+    [ -s "$tsv" ] || return 0
+    paste <(cut -f1 "$tsv") \
+          <(cut -f2-8 "$tsv" | column -t -s $'\t' -o '  ')
+}
+
+HEADER_COLS=$'NAME\tSTATE\tPRIVATE_IP\tPUBLIC_IP\tTYPE\tKEY\tAZ'
+
+# Internal modes used by fzf bindings
+case "$1" in
+    --_reload)  # $2=json $3=tsv [$5=cache prefix]. A failed fetch keeps the list that is shown.
+        ALL_STATES="$4"
+        if fetch "$2.new" >"$3.new"; then
+            mv "$2.new" "$2"; mv "$3.new" "$3"
+            [ -n "$5" ] && { cp "$2" "$5.json.new" && mv "$5.json.new" "$5.json"; cp "$3" "$5.tsv.new" && mv "$5.tsv.new" "$5.tsv"; } 2>/dev/null
+        else
+            rm -f "$2.new" "$3.new"
+            tmux display-message -d 6000 "ec2-fzf: refresh failed (expired SSO session? aws sso login) — showing the last list" 2>/dev/null
+        fi
+        render "$3"; exit ;;
+    --_preview) # $2=json $3=id
+        jq -C --arg id "$3" '
+          .Reservations[].Instances[] | select(.InstanceId == $id)
+          | { Name: (((.Tags // []) | map(select(.Key=="Name")) | .[0].Value) // null),
+              InstanceId, State: .State.Name, InstanceType,
+              PrivateIp: .PrivateIpAddress, PublicIp: .PublicIpAddress,
+              KeyName, AZ: .Placement.AvailabilityZone, VpcId, SubnetId,
+              LaunchTime, ImageId, Platform: .PlatformDetails,
+              IamRole: .IamInstanceProfile.Arn,
+              SecurityGroups: [.SecurityGroups[]?.GroupName],
+              Tags: ((.Tags // []) | map({(.Key): .Value}) | add) }' "$2"
+        exit ;;
+esac
+
+# --- Options ----------------------------------------------------------------
+ALL_STATES="" USE_PUBLIC="" FORCE_USER="" FORCE_KEY="" QUERY="" NEW_WIN="" LIST="" USE_SSM=""
+while getopts ":apsu:k:f:wlh" o; do
+    case "$o" in
+        a) ALL_STATES=1 ;;  p) USE_PUBLIC=1 ;;  s) USE_SSM=1 ;;  u) FORCE_USER="$OPTARG" ;;
+        k) FORCE_KEY="$OPTARG" ;;  f) QUERY="$OPTARG" ;;  w) NEW_WIN=1 ;;
+        l) LIST=1 ;;  h) usage; exit 0 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+shift $((OPTIND - 1))
+[ -z "$QUERY" ] && QUERY="$*"
+
+for c in aws jq; do command -v "$c" >/dev/null || die "$c is not installed"; done
+
+# --- No profile/region selected? Run asp/asr first ---------------------------
+# The GetInstances shell function already does this (so the choice sticks in
+# your shell); this covers the Alt+i popup and direct ec2-fzf runs. Picker
+# messages go to stderr so piped output stays a clean table.
+if { [ -z "$AWS_PROFILE" ] || [ -z "$AWS_REGION" ]; } && { [ -t 0 ] || [ -t 2 ]; } \
+   && [ -f "$HOME/asp_fzf_tmux.sh" ]; then
+    . "$HOME/asp_fzf_tmux.sh" >&2
+    if [ -z "$AWS_PROFILE" ]; then asp >&2; elif [ -z "$AWS_REGION" ]; then asr >&2; fi
+    [ -n "$AWS_PROFILE" ] || die "no AWS profile selected"
+    update_tmux_status
+fi
+is_ssm_profile "$AWS_PROFILE" && USE_SSM=1
+[ -n "$USE_SSM" ] && ! command -v gotoaws >/dev/null && die "gotoaws is not installed (needed for SSM profile $AWS_PROFILE)"
+
+TMPD="$(mktemp -d)"; trap 'rm -rf "$TMPD"' EXIT
+JSON="$TMPD/instances.json"; TSV="$TMPD/instances.tsv"
+
+# The last list for this profile / region is kept (private, per login session) so the picker
+# opens at once; it is then refreshed in the background (fzf start:reload). -l always fetches.
+CACHE_DIR="${XDG_RUNTIME_DIR:-$HOME/.cache}/ec2-fzf"
+mkdir -p -m 700 "$CACHE_DIR" 2>/dev/null
+CACHE="$CACHE_DIR/$(printf '%s_%s_%s' "${AWS_PROFILE:-default}" "${AWS_REGION:-${AWS_DEFAULT_REGION:-default}}" "${ALL_STATES:-run}" | tr -c 'A-Za-z0-9._-' '_')"
+START_RELOAD=""
+if [ -z "$LIST" ] && [ -t 1 ] && [ -s "$CACHE.tsv" ] && [ -s "$CACHE.json" ] \
+   && [ $(( $(date +%s) - $(stat -c %Y "$CACHE.tsv") )) -lt "${EC2_FZF_CACHE_MAX:-43200}" ]; then
+    cp "$CACHE.json" "$JSON" && cp "$CACHE.tsv" "$TSV" && START_RELOAD=1
+fi
+if [ -z "$START_RELOAD" ]; then
+    echo "Fetching instances (profile=${AWS_PROFILE:-default} region=${AWS_REGION:-${AWS_DEFAULT_REGION:-config default}})..." >&2
+    fetch "$JSON" >"$TSV" || die "aws ec2 describe-instances failed (expired SSO session? try: aws sso login)"
+    { cp "$JSON" "$CACHE.json.new" && mv "$CACHE.json.new" "$CACHE.json"; cp "$TSV" "$CACHE.tsv.new" && mv "$CACHE.tsv.new" "$CACHE.tsv"; } 2>/dev/null
+fi
+
+# --- Plain list mode (pipes / -l) ---------------------------------------------
+if [ -n "$LIST" ] || [ ! -t 1 ]; then
+    { printf 'INSTANCE_ID\t%s\n' "$HEADER_COLS"; cut -f1-8 "$TSV"; } | column -t -s $'\t' -o '  '
+    exit 0
+fi
+
+if [ ! -s "$TSV" ]; then
+    [ -n "$ALL_STATES" ] && die "no instances found"
+    die "no running instances found (use -a for all states)"
+fi
+command -v fzf >/dev/null || die "fzf is not installed"
+
+# --- Pick -------------------------------------------------------------------
+# Align header with rows by rendering it together with the data
+aligned="$( { printf 'HDR\t%s\n' "$HEADER_COLS"; cut -f1-8 "$TSV"; } > "$TMPD/h.tsv"; render "$TMPD/h.tsv")"
+header_line="$(head -1 <<<"$aligned" | cut -f2-)"
+
+out="$(tail -n +2 <<<"$aligned" | fzf \
+    --multi --ansi --reverse --border=rounded \
+    --height=90% --info=inline \
+    --delimiter=$'\t' --with-nth=2.. \
+    --query="$QUERY" \
+    --prompt="EC2 [${AWS_PROFILE:-default}${USE_SSM:+ · SSM}] > " \
+    --header="$header_line"$'\n'"enter: ssh · tab: mark · ctrl-w: windows · ctrl-s: sync panes · ctrl-t: scp · ctrl-o: AWS console · ctrl-r: refresh · ctrl-y: copy id" \
+    --header-first \
+    --preview="'$SELF' --_preview '$JSON' {1}" \
+    --preview-window='down,45%,border-top,hidden' \
+    --bind='?:toggle-preview,ctrl-p:toggle-preview' \
+    --bind="ctrl-r:reload('$SELF' --_reload '$JSON' '$TSV' '$ALL_STATES' '$CACHE')" \
+    ${START_RELOAD:+--bind="load:unbind(load)+reload-sync('$SELF' --_reload '$JSON' '$TSV' '$ALL_STATES' '$CACHE')"} \
+    --bind="ctrl-y:execute-silent(tmux set-buffer -- {1} 2>/dev/null)+abort" \
+    --expect=ctrl-w,ctrl-s,ctrl-o,ctrl-t)" || exit 0
+
+action="$(head -1 <<<"$out")"
+mapfile -t IDS < <(tail -n +2 <<<"$out" | cut -f1)
+[ "${#IDS[@]}" -gt 0 ] || exit 0
+
+# Ctrl-o: AWS console sign-in link for the (first) instance, in its region
+if [ "$action" = "ctrl-o" ]; then
+    r="$(awk -F'\t' -v id="${IDS[0]}" '$1 == id { print $8; exit }' "$TSV")"; r="${r%[a-z]}"
+    [ "$r" = "-" ] || [ -z "$r" ] && r="${AWS_REGION:-${AWS_DEFAULT_REGION:-}}"
+    "$(dirname "$SELF")/aws-console" -p "${AWS_PROFILE:-default}" ${r:+-r "$r"} "${IDS[0]}"
+    [ -t 0 ] && { read -rsn1 -p "Press a key…" </dev/tty; echo; }
+    exit
+fi
+
+# --- Key + target resolution ---------------------------------------------------
+field() { awk -F'\t' -v id="$1" -v n="$2" '$1 == id { print $n; exit }' "$TSV"; }
+
+keymap_lookup() {
+    [ -f "$KEYMAP" ] || return 1
+    local v
+    v="$(awk -v k="$1" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' "$KEYMAP")"
+    [ -n "$v" ] || return 1
+    v="${v/#\~/$HOME}"
+    [ -r "$v" ] && echo "$v"
+}
+
+list_private_keys() {
+    local d f IFS=:
+    for d in $KEY_DIRS; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            [ -f "$f" ] && [ -r "$f" ] || continue
+            case "$f" in *.pub|*/known_hosts*|*/authorized_keys|*/config|*passphrase*|*sshpass*|*.csv*) continue ;; esac
+            head -c 64 "$f" 2>/dev/null | grep -q 'PRIVATE KEY' && echo "$f"
+        done
+    done
+}
+
+resolve_key() {  # $1=instance-id $2=KeyName
+    local id="$1" kn="$2" f d IFS=:
+    [ -n "$FORCE_KEY" ] && { echo "${FORCE_KEY/#\~/$HOME}"; return; }
+    keymap_lookup "$id" && return
+    if [ "$kn" != "-" ]; then
+        keymap_lookup "$kn" && return
+        for d in $KEY_DIRS; do
+            [ -d "$d" ] || continue
+            f="$(find "$d" -maxdepth 1 -type f \( -iname "$kn" -o -iname "$kn.pem" -o -iname "$kn.key" \) 2>/dev/null | head -1)"
+            [ -n "$f" ] && { echo "$f"; return; }
+        done
+    fi
+    # Interactive fallback; remember the answer
+    f="$(list_private_keys | fzf --reverse --height=50% --border=rounded \
+            --prompt='Key > ' \
+            --header="No key file matches KeyName '$kn' ($(field "$id" 2)). Pick one — it will be saved to $KEYMAP")" || return 1
+    mkdir -p "$(dirname "$KEYMAP")"
+    if [ "$kn" != "-" ]; then echo "$kn=$f" >>"$KEYMAP"; else echo "$id=$f" >>"$KEYMAP"; fi
+    chmod 600 "$KEYMAP"
+    echo "$f"
+}
+
+# Builds the ssh argv for one instance into the global array SSH_ARGV
+build_ssh() {  # $1=id
+    local id="$1" ip user key region
+    # SSM profiles: gotoaws Session Manager, region taken from the instance's AZ
+    if [ -n "$USE_SSM" ]; then
+        region="$(field "$id" 8)"; region="${region%[a-z]}"
+        [ "$region" = "-" ] || [ -z "$region" ] && region="${AWS_REGION:-$AWS_DEFAULT_REGION}"
+        SSH_ARGV=(gotoaws ec2 session -t "$id" ${AWS_PROFILE:+--profile "$AWS_PROFILE"} ${region:+--region "$region"})
+        return 0
+    fi
+    # Prefer the alias from ~/.ssh/config.d/aws.conf (ssh-config-gen): it carries
+    # the bastion ProxyJump, AMI-derived user and fingerprint-matched key.
+    if [ -z "$USE_PUBLIC" ] && [ -z "$FORCE_KEY" ] && \
+       [ "$(ssh -G "$id" 2>/dev/null | awk '$1=="hostname"{print $2; exit}')" != "$id" ]; then
+        SSH_ARGV=(ssh ${FORCE_USER:+-l "$FORCE_USER"} "$id")
+        return 0
+    fi
+    if [ -n "$USE_PUBLIC" ]; then ip="$(field "$id" 5)"; else ip="$(field "$id" 4)"; fi
+    [ "$ip" = "-" ] && [ -z "$USE_PUBLIC" ] && ip="$(field "$id" 5)"
+    [ "$ip" = "-" ] && { echo "ec2-fzf: $id has no reachable IP (state: $(field "$id" 3))" >&2; return 1; }
+    user="${FORCE_USER:-$(field "$id" 9)}"; user="${user:-$DEFAULT_USER}"
+    key="$(resolve_key "$id" "$(field "$id" 7)")" || { echo "ec2-fzf: no key chosen for $id" >&2; return 1; }
+    SSH_ARGV=(ssh -i "$key" -o IdentitiesOnly=yes -o ServerAliveInterval=30 "$user@$ip")
+}
+
+# Shell command string for a new tmux window/pane; pauses on failure so errors stay visible
+pane_cmd() {
+    printf '%q ' "${SSH_ARGV[@]}"
+    printf '; rc=$?; [ $rc -ne 0 ] && { echo; echo "'"${SSH_ARGV[0]}"' exited with $rc"; read -rsn1 -p "press any key to close"; }'
+}
+
+tag_pane() {  # $1=pane-id $2=id
+    tmux set -p -t "$1" @ec2_name "$(field "$2" 2)" \; \
+         set -p -t "$1" @ec2_id "$2" \; \
+         select-pane -t "$1" -T "$(field "$2" 2)" 2>/dev/null
+}
+
+# --- Ctrl-t: scp-fzf for the selection ----------------------------------------
+# Instances that ~/.ssh/config already knows go by ID; for the rest a throwaway
+# ssh config carries the address, user and key that Enter would have used.
+if [ "$action" = "ctrl-t" ]; then
+    [ -n "$USE_SSM" ] && { echo "ec2-fzf: SSM profile (gotoaws) — no ssh, so no scp" >&2
+        [ -t 0 ] && read -rsn1 -p "press any key to close" </dev/tty; exit 1; }
+    targets=() cfg=""
+    for id in "${IDS[@]}"; do
+        build_ssh "$id" || continue
+        t="${SSH_ARGV[$(( ${#SSH_ARGV[@]} - 1 ))]}"
+        if [ "${SSH_ARGV[1]}" = "-i" ]; then
+            [ -n "$cfg" ] || { cfg="$TMPD/scp.conf"; printf 'Include %s/.ssh/config\n\n' "$HOME" >"$cfg"; }
+            printf 'Host %s\n    HostName %s\n    User %s\n    IdentityFile %s\n    IdentitiesOnly yes\n\n' \
+                "$id" "${t#*@}" "${t%%@*}" "${SSH_ARGV[2]}" >>"$cfg"
+            t="$id"
+        elif [ "${SSH_ARGV[1]}" = "-l" ]; then
+            t="${SSH_ARGV[2]}@$t"
+        fi
+        targets+=("$t")
+    done
+    [ "${#targets[@]}" -gt 0 ] || exit 1
+    "$(dirname "$SELF")/scp-fzf" ${cfg:+-F "$cfg"} "${targets[@]}"
+    exit
+fi
+
+# --- Connect -----------------------------------------------------------------
+# Not in tmux: just ssh (sequentially if several were marked)
+if [ -z "$TMUX" ]; then
+    for id in "${IDS[@]}"; do
+        build_ssh "$id" || continue
+        echo "→ $(field "$id" 2) ($id) ${SSH_ARGV[*]}"
+        "${SSH_ARGV[@]}"
+    done
+    exit
+fi
+
+# One instance, Enter, not forced to a new window: use the current pane
+if [ "${#IDS[@]}" -eq 1 ] && [ -z "$action" ] && [ -z "$NEW_WIN" ]; then
+    id="${IDS[0]}"; name="$(field "$id" 2)"
+    build_ssh "$id" || exit 1
+    pane="$TMUX_PANE"
+    prev_auto="$(tmux show -wv -t "$pane" automatic-rename 2>/dev/null)"
+    prev_name="$(tmux display -p -t "$pane" '#W')"
+    tmux set -w -t "$pane" automatic-rename off \; rename-window -t "$pane" "$name"
+    tag_pane "$pane" "$id"
+    echo "→ $name ($id) ${SSH_ARGV[*]}"
+    "${SSH_ARGV[@]}"; rc=$?
+    tmux set -pu -t "$pane" @ec2_name \; set -pu -t "$pane" @ec2_id \; select-pane -t "$pane" -T "$(hostname -s)" 2>/dev/null
+    if [ "$prev_auto" = "off" ]; then tmux rename-window -t "$pane" "$prev_name"
+    else tmux set -w -t "$pane" automatic-rename on; fi
+    exit $rc
+fi
+
+# Ctrl-s: one window, tiled + synchronized panes
+if [ "$action" = "ctrl-s" ]; then
+    win="" n=0
+    for id in "${IDS[@]}"; do
+        build_ssh "$id" || continue
+        if [ -z "$win" ]; then
+            pane="$(tmux new-window -P -F '#{pane_id}' -n "ec2-sync(${#IDS[@]})" "$(pane_cmd)")"
+            win="$(tmux display -p -t "$pane" '#{window_id}')"
+        else
+            pane="$(tmux split-window -P -F '#{pane_id}' -t "$win" "$(pane_cmd)")"
+            tmux select-layout -t "$win" tiled
+        fi
+        tag_pane "$pane" "$id"; n=$((n + 1))
+    done
+    [ -n "$win" ] && tmux select-layout -t "$win" tiled \; \
+        set -w -t "$win" pane-border-status top \; \
+        set -w -t "$win" pane-border-format ' #{?pane_active,#[bold],}#{@ec2_name} #[default](#{@ec2_id}) ' \; \
+        set -w -t "$win" synchronize-panes on
+    exit
+fi
+
+# Several instances, or Ctrl-w, or -w: one window each
+for id in "${IDS[@]}"; do
+    build_ssh "$id" || continue
+    pane="$(tmux new-window -P -F '#{pane_id}' -n "$(field "$id" 2)" "$(pane_cmd)")"
+    tag_pane "$pane" "$id"
+done

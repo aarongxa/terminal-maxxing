@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+# clip-history — encrypted history of everything copied in tmux (Alt+y).
+#
+#   clip-history               picker (Alt+y): Enter copy again · A-p paste into the pane
+#                              A-a paste into every pane of that window (asks first)
+#                              C-x delete · A-x delete all · A-s pause / resume · C-l lock
+#   clip-history setup         create the encryption key (asks for a passphrase)
+#   clip-history daemon        collector (started by ~/.tmux.conf; one per tmux server)
+#   clip-history add           store stdin as an entry (outside tmux: … | clip-history add)
+#   clip-history lock          forget the passphrase now
+#   clip-history pause|resume  stop / restart collecting (tmux option @tm_clip)
+#   clip-history status        key, entry files, collector, paused or not
+#
+# Every copy into a tmux buffer (copy mode y, C-y in the pickers, set-buffer, OSC 52) is kept.
+# Storage: ~/.local/share/terminal-maxxing/clip/ — new entries are encrypted one by one to a
+# GPG key of their own (its own GNUPGHOME there, never your keyring), so collecting needs no
+# passphrase. Opening the picker decrypts (passphrase via pinentry, then cached for
+# CLIP_UNLOCK_MIN minutes), merges, and writes the history back encrypted. Plaintext is never
+# written to disk: the picker keeps it in $XDG_RUNTIME_DIR (RAM) while open and removes it.
+# Not kept: AWS sign-in links, private keys, AWS / GitHub / Slack / Atlassian tokens, JWTs
+# (CLIP_SKIP_SECRETS=off keeps them), blank copies and copies over CLIP_MAX_BYTES.
+#
+# Settings (optional) in ~/.config/terminal-maxxing/clip.conf, KEY=value:
+#   CLIP_MAX=300  CLIP_MAX_BYTES=65536  CLIP_UNLOCK_MIN=15  CLIP_SKIP_SECRETS=on  CLIP_POLL=1
+set -u
+umask 077
+
+self=$(readlink -f "$0")
+DATA=${XDG_DATA_HOME:-$HOME/.local/share}/terminal-maxxing/clip
+GH=$DATA/gnupg PEND=$DATA/pending ARCH=$DATA/history.gpg FPR_FILE=$DATA/fpr
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then RUN=$XDG_RUNTIME_DIR/tm-clip
+else RUN=""; fi                    # no RAM directory: the picker shows one-line entries only
+CLIP_MAX=300 CLIP_MAX_BYTES=65536 CLIP_UNLOCK_MIN=15 CLIP_SKIP_SECRETS=on CLIP_POLL=1
+CONF=$HOME/.config/terminal-maxxing/clip.conf
+if [[ -r $CONF ]]; then
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}
+    case $k in
+      CLIP_MAX|CLIP_MAX_BYTES|CLIP_UNLOCK_MIN|CLIP_POLL) [[ $v =~ ^[0-9]+$ ]] && printf -v "$k" %s "$v" ;;
+      CLIP_SKIP_SECRETS) CLIP_SKIP_SECRETS=$v ;;
+    esac
+  done <"$CONF"
+fi
+
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+C_DIM=$'\e[2m' C_RED=$'\e[31m' C_GRN=$'\e[32m' C_YEL=$'\e[33m' C_OFF=$'\e[0m'
+die() { echo "clip-history: $*" >&2; exit 1; }
+
+g() { GNUPGHOME=$GH gpg --quiet --no-greeting --no-permission-warning "$@"; }
+have_key() { [[ -s $FPR_FILE ]]; }
+fpr() { local f; read -r f <"$FPR_FILE"; echo "$f"; }
+
+agent_conf() {   # pinentry in the terminal (works in tmux popups); passphrase cache time
+  mkdir -p -m 700 "$GH"
+  local pe=/usr/bin/pinentry-curses
+  [[ -x $pe ]] || pe=$(command -v pinentry-curses || command -v pinentry || echo pinentry)
+  printf 'pinentry-program %s\ndefault-cache-ttl %d\nmax-cache-ttl %d\n' \
+    "$pe" $(( CLIP_UNLOCK_MIN * 60 )) $(( CLIP_UNLOCK_MIN * 60 * 8 )) >"$GH/gpg-agent.conf"
+  GNUPGHOME=$GH gpgconf --reload gpg-agent 2>/dev/null
+}
+
+tty_for_pinentry() {
+  GPG_TTY=$(tty 2>/dev/null) && export GPG_TTY
+  GNUPGHOME=$GH gpg-connect-agent updatestartuptty /bye >/dev/null 2>&1
+}
+
+setup() {
+  command -v gpg >/dev/null || die "gpg is not installed (sudo apt install gnupg)"
+  if have_key; then echo "clip-history: key already set up ($(fpr))"; return 0; fi
+  mkdir -p -m 700 "$DATA" "$PEND"
+  agent_conf; tty_for_pinentry
+  echo "Clipboard history is encrypted with a key of its own, protected by a passphrase."
+  echo "You type the passphrase when you open the history (Alt+y); it is then remembered"
+  echo "for $CLIP_UNLOCK_MIN minutes. If you lose it, the history can't be read (delete it and start again)."
+  echo
+  g --quick-generate-key "terminal-maxxing clipboard <clip@$(hostname -s)>" future-default default never ||
+    die "key not created"
+  g --with-colons --list-keys 2>/dev/null | awk -F: '$1 == "fpr" {print $10; exit}' >"$FPR_FILE"
+  have_key || die "key not found after creating it"
+  echo "${C_GRN}✔${C_OFF} key $(fpr) — collecting starts with tmux (or: clip-history daemon)"
+  [[ -n ${TMUX:-} ]] && tmux run-shell -b "setsid '$self' daemon </dev/null >/dev/null 2>&1 &"
+  return 0
+}
+
+secretish() {
+  [[ $CLIP_SKIP_SECRETS == off ]] && return 1
+  [[ $1 =~ SigninToken=|-----BEGIN[A-Z\ ]*PRIVATE\ KEY|aws_secret_access_key|(AKIA|ASIA)[0-9A-Z]{16}|xox[abposr]-[0-9A-Za-z-]{10,}|gh[pousr]_[A-Za-z0-9]{30,}|github_pat_|glpat-|ATATT[A-Za-z0-9_=-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ ]]
+}
+
+store() {   # text → one encrypted pending entry
+  local x=$1
+  [[ ${x//[[:space:]]/} ]] || return 0
+  (( ${#x} <= CLIP_MAX_BYTES )) || return 0
+  secretish "$x" && return 0
+  mkdir -p -m 700 "$PEND"
+  printf %s "$x" | jq -Rsc --argjson t "$EPOCHSECONDS" '{t: $t, x: .}' |
+    g --batch --yes --trust-model always --encrypt -r "$(fpr)" -o "$PEND/$EPOCHSECONDS-$BASHPID-$RANDOM.gpg" 2>/dev/null
+}
+
+add() { have_key || die "not set up: clip-history setup"; local x; x=$(cat; printf .); store "${x%.}"; }
+
+daemon() {   # polls the buffer list (1 tmux call per CLIP_POLL s); works on tmux 3.3 too
+  have_key || exit 0
+  [[ -n ${TMUX:-} ]] || tmux has-session 2>/dev/null || exit 0
+  local lock=${RUN:-$DATA}/daemon.lock
+  mkdir -p -m 700 "${lock%/*}"
+  exec 9>"$lock"; flock -n 9 || exit 0
+  declare -A seen=()
+  local out first=1 line name created size key x on last=""
+  while out=$(tmux display -p 'clip=#{@tm_clip}' \; list-buffers -F '#{buffer_name}	#{buffer_created}	#{buffer_size}' 2>/dev/null); do
+    on=1; [[ ${out%%$'\n'*} == clip=off ]] && on=0
+    local new=()
+    while IFS= read -r line; do
+      [[ $line == clip=* || -z $line ]] && continue
+      key=$line
+      [[ -n ${seen[$key]:-} ]] && continue
+      seen[$key]=1
+      (( first )) || new=("$line" "${new[@]}")      # list-buffers is newest first: keep order
+    done <<<"$out"
+    first=0
+    if (( on )); then
+      for line in "${new[@]}"; do
+        IFS=$'\t' read -r name created size <<<"$line"
+        (( size <= CLIP_MAX_BYTES )) || continue
+        x=$(tmux show-buffer -b "$name" 2>/dev/null; printf .); x=${x%.}
+        [[ $x == "$last" ]] && continue               # the same text copied twice in a row
+        last=$x
+        store "$x"
+      done
+    fi
+    (( ${#seen[@]} > 2000 )) && { seen=(); first=1; }   # forget old names; re-learn without storing
+    sleep "$CLIP_POLL"
+  done
+}
+
+decrypt_all() {   # pending files… → JSON lines on stdout (plaintext stays in the pipe).
+                  # Fails if the history can't be decrypted; unreadable new entries go to $VIEW/bad.
+  local f
+  if [[ -s $ARCH ]]; then g --batch --decrypt "$ARCH" 2>>"$VIEW/err" || return 1; fi
+  for f in "$@"; do
+    if g --batch --decrypt "$f" 2>>"$VIEW/err"; then echo; else echo "$f" >>"$VIEW/bad"; fi
+  done
+}
+
+encrypt_to_archive() {   # JSON lines on stdin → history.gpg
+  g --batch --yes --trust-model always --encrypt -r "$(fpr)" -o "$ARCH.new" && mv "$ARCH.new" "$ARCH"
+}
+
+lock() { GNUPGHOME=$GH gpgconf --kill gpg-agent 2>/dev/null; }
+
+paused() { [[ -n ${TMUX:-} && $(tmux show -gqv @tm_clip 2>/dev/null) == off ]]; }
+
+picker() {   # [pane to paste into]
+  local pane=${1:-}
+  have_key || { echo "Clipboard history isn't set up yet."; read -rp "Set it up now? [Y/n] " a; [[ $a == [nN]* ]] && return 0; setup || return 1; echo; }
+  [[ -n $RUN ]] || die "no \$XDG_RUNTIME_DIR (RAM directory) for the picker"
+  mkdir -p -m 700 "$RUN"
+  VIEW=$(mktemp -d "$RUN/view.XXXXXX") || die "no temp dir"   # global: the EXIT trap removes it
+  trap 'rm -rf -- "$VIEW"' EXIT; trap 'exit 130' INT TERM HUP
+  exec 8>"$DATA/picker.lock"; flock -n 8 || die "the history is already open in another window"
+  agent_conf; tty_for_pinentry
+  local json f pfiles=() merged=()
+  for f in "$PEND"/*.gpg; do [[ -e $f ]] && pfiles+=("$f"); done
+  json=$(decrypt_all "${pfiles[@]}") || die "not unlocked: $(grep -v '^$' "$VIEW/err" | tail -1)"
+  for f in "${pfiles[@]}"; do grep -qxF -- "$f" "$VIEW/bad" 2>/dev/null || merged+=("$f"); done
+  (( ${#pfiles[@]} && ! ${#merged[@]} )) && die "not unlocked: $(grep -v '^$' "$VIEW/err" | tail -1)"
+  # newest copy of each text first, at most CLIP_MAX; one file per entry for the preview
+  jq -sc --argjson max "$CLIP_MAX" 'map(select(type == "object" and .x != null))
+      | group_by(.x) | map(max_by(.t)) | sort_by(-.t) | .[:$max] | .[]' <<<"$json" >"$VIEW/all" ||
+    die "history unreadable"
+  unset json
+  encrypt_to_archive <"$VIEW/all" || die "could not write the history"
+  ((${#merged[@]})) && command rm -f -- "${merged[@]}"
+  local dirty=0 out key n x a
+  while :; do
+    jq -r --argjson now "$EPOCHSECONDS" '
+      def ago: ($now - .t) as $s | if $s < 3600 then "\($s / 60 | floor)m" elif $s < 86400 then "\($s / 3600 | floor)h"
+        else "\($s / 86400 | floor)d" end;
+      "\(input_line_number)\t\(ago)\t\(.x | split("\n") | length)\t\(.x | gsub("[\\t\\r]"; " ") | gsub("\n"; " ⏎ ") | .[:200])"' \
+      "$VIEW/all" >"$VIEW/rows"
+    n=0; while IFS= read -r -d '' x; do n=$((n + 1)); printf %s "$x" >"$VIEW/$n"; done < <(jq -j '.x, "\u0000"' "$VIEW/all")
+    out=$(awk -F'\t' -v d="$C_DIM" -v o="$C_OFF" '{printf "%s\t%s%4s%s %s%s\n", $1, d, $2, o, ($3 > 1 ? d "[" $3 " lines] " o : ""), $4}' "$VIEW/rows" |
+      fzf --ansi --no-sort -d $'\t' --with-nth 2 --layout reverse \
+        --prompt " clipboard$(paused && echo ' · PAUSED') ❯ " \
+        --header "Enter copy · A-p paste into the pane · A-a paste into every pane of the window · C-x delete · A-x delete all · A-s $(paused && echo resume || echo pause) · C-l lock · Esc quit" \
+        --preview "cat -- '$VIEW'/{1}" --preview-window 'down,45%,wrap' \
+        --expect=enter,alt-p,alt-a,ctrl-x,alt-x,alt-s,ctrl-l) || break
+    key=$(head -1 <<<"$out"); n=$(sed -n '2s/\t.*//p' <<<"$out")
+    case $key in
+      enter|alt-p)
+        [[ -n $n ]] || continue
+        if [[ -n ${TMUX:-} ]]; then
+          tmux load-buffer -w - <"$VIEW/$n"
+          if [[ $key == alt-p && -n $pane ]]; then tmux paste-buffer -p -t "$pane"; else tmux display-message "copied ($(wc -c <"$VIEW/$n") bytes)"; fi
+        else cat -- "$VIEW/$n"; echo; fi
+        break ;;
+      alt-a)   # every pane of the window the picker was opened from (like synchronize-panes, once)
+        [[ -n $n && -n ${TMUX:-} && -n $pane ]] || continue
+        local ids=() id info
+        mapfile -t ids < <(tmux list-panes -t "$pane" -F '#{pane_id}')
+        printf '\nPaste %s bytes into these %d panes:\n' "$(wc -c <"$VIEW/$n")" "${#ids[@]}"
+        tmux list-panes -t "$pane" -F '  #{pane_index}  #{pane_current_command}  #{pane_title}'
+        read -rp "Paste into all of them? [y/N] " a </dev/tty
+        [[ $a == [yY]* ]] || continue
+        tmux load-buffer -b clip-paste-all - <"$VIEW/$n"
+        for id in "${ids[@]}"; do tmux paste-buffer -p -b clip-paste-all -t "$id"; done
+        tmux delete-buffer -b clip-paste-all
+        tmux display-message "pasted into ${#ids[@]} panes"
+        break ;;
+      ctrl-x) [[ -n $n ]] && { sed -i "${n}d" "$VIEW/all"; dirty=1; } ;;
+      alt-x)  read -rp "Delete the whole clipboard history? [y/N] " a </dev/tty
+              [[ $a == [yY]* ]] && { : >"$VIEW/all"; dirty=1; } ;;
+      alt-s)  if paused; then tmux set -gu @tm_clip; else tmux set -g @tm_clip off; fi ;;
+      ctrl-l) (( dirty )) && encrypt_to_archive <"$VIEW/all"; lock; echo "locked"; exit 0 ;;
+    esac
+  done
+  (( dirty )) && encrypt_to_archive <"$VIEW/all"
+  return 0
+}
+
+status() {
+  local n=0 f
+  for f in "$PEND"/*.gpg; do [[ -e $f ]] && n=$((n + 1)); done
+  if have_key; then echo "key: $(fpr)"; else echo "key: none (clip-history setup)"; fi
+  echo "history: $([[ -s $ARCH ]] && echo "$(stat -c %s "$ARCH") bytes encrypted" || echo empty) · $n new entries waiting"
+  if [[ -n $RUN ]] && ! flock -n "$RUN/daemon.lock" true 2>/dev/null; then echo "collector: running"
+  else echo "collector: not running"; fi
+  paused && echo "paused (Alt+y A-s resumes)"
+  return 0
+}
+
+case "${1:-}" in
+  "")      picker ;;
+  pick)    picker "${2:-}" ;;
+  setup)   setup ;;
+  daemon)  daemon ;;
+  add)     add ;;
+  lock)    lock ;;
+  pause)   tmux set -g @tm_clip off ;;
+  resume)  tmux set -gu @tm_clip ;;
+  status)  status ;;
+  _check)  have_key || { echo "not set up (clip-history setup)" >&2; exit 1; }; status | paste -sd' ' ;;   # tm-doctor
+  *)       sed -n '2,24p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

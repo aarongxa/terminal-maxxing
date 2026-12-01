@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# k8s-health — production Kubernetes pods that are failing, for the tmux status bar.
+#
+#   k8s-health            print the bar segment "󱃾 k8s N" (empty when all is well). Reads a cache;
+#                         when it is older than K8S_INTERVAL (120 s) a refresh starts in the
+#                         background, so the bar never waits.
+#   k8s-health refresh    fetch every cluster now
+#   k8s-health show       list the failing pods (what the pill counts)
+#   k8s-health pods       all pods, one TSV line each (k8s-fzf reads this):
+#                         score cluster namespace pod restarts phase last-exit cpu(m) mem(Mi) mem-limit age node owner bad-since
+#
+# A pod counts when it has been failing for 5 minutes or more (K8S_GRACE): its phase is not
+# Running / Succeeded (Pending, Failed, Unknown), or its restart count went up within the
+# last 15 minutes (crash loop, OOMKilled). Restarts from months ago don't count.
+# Data: the k8s-metrics MCP service (all production clusters, read-only), via mcp-call.
+# Off: Alt+m O → "Kubernetes health in status bar" (sets @tm_k8s off). Alt+K opens k8s-fzf.
+#   k8s-health _state "cluster|ns|owner"   one workload, for tm-watch (󰈈 in the bar)
+set -u
+self=$0; [[ -L $0 ]] && self=$(readlink -f "$0")   # the bar runs this every 2 s: no forks unless needed
+BIN=${self%/*}
+K8S_INTERVAL=${K8S_INTERVAL:-120} K8S_GRACE=${K8S_GRACE:-300} WINDOW=900
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/k8s-health
+else CACHE=$HOME/.cache/k8s-health; fi
+[[ -d $CACHE ]] || mkdir -p -m 700 "$CACHE" 2>/dev/null || exit 0
+
+# markdown table of get_pods → cluster ns pod restarts phase lastexit cpu mem memlim age node owner
+# (one line per pod: restarts summed over containers, worst last exit, cpu/mem summed)
+parse_pods() {   # cluster < markdown
+  awk -F' *[|] *' -v c="$1" -v OFS='\t' '
+    NF > 14 && $2 != "Namespace" && $2 !~ /^-+$/ {
+      k = $2 OFS $3
+      if (!(k in ph)) { ord[++n] = k; ph[k] = $12; node[k] = $14; age[k] = $15; own[k] = $16 }
+      rs[k] += $11; cpu[k] += $5; mem[k] += $8; lim[k] += $10
+      if ($13 != "" && (ex[k] == "" || $13 ~ /OOM|Error/)) ex[k] = $13
+      if ($12 != "Running") ph[k] = $12
+    }
+    END { for (i = 1; i <= n; i++) { k = ord[i]
+      print c, k, rs[k], ph[k], (ex[k] == "" ? "-" : ex[k]), cpu[k], mem[k], lim[k], age[k], node[k], own[k] } }'
+}
+
+refresh() {
+  exec 9>"$CACHE/lock"; flock -n 9 || return 0
+  local now cl c tmp=$CACHE/pods.new
+  now=$(date +%s)
+  cl=$("$BIN/mcp-call" k8s-metrics list_clusters 2>"$CACHE/err") ||
+    { echo "$EPOCHSECONDS" >"$CACHE/stamp"; echo fail >"$CACHE/state"; return 1; }
+  : >"$tmp"
+  while read -r c; do
+    ( "$BIN/mcp-call" k8s-metrics get_pods "$(jq -cn --arg c "$c" '{cluster:$c}')" 2>/dev/null |
+        parse_pods "$c" >"$tmp.$BASHPID" ) &
+  done < <(awk -F' *[|] *' 'NR > 2 && $2 != "" && $2 !~ /^-+$/ {print $2}' <<<"$cl")
+  wait
+  cat "$tmp".* >"$tmp" 2>/dev/null; rm -f "$tmp".*
+  [[ -s $tmp ]] || { echo "$EPOCHSECONDS" >"$CACHE/stamp"; echo fail >"$CACHE/state"; return 1; }
+
+  # restart history: epoch cluster/ns/pod restarts, kept for WINDOW seconds
+  awk -F'\t' -v t="$now" '{print t "\t" $1 "/" $2 "/" $3 "\t" $4}' "$tmp" >>"$CACHE/hist"
+  awk -F'\t' -v cut=$(( now - WINDOW )) '$1 >= cut' "$CACHE/hist" >"$CACHE/hist.new" && mv "$CACHE/hist.new" "$CACHE/hist"
+
+  touch "$CACHE/since"
+  # bad now? → keep the first time it was seen bad (bad-since), else forget it
+  awk -F'\t' -v OFS='\t' -v now="$now" '
+    FILENAME == ARGV[1] { if (!($2 in low) || $3 < low[$2]) low[$2] = $3; next }
+    FILENAME == ARGV[2] { since[$1] = $2; next }
+    { k = $1 "/" $2 "/" $3
+      crash = (k in low) && $4 > low[k]
+      down  = $5 != "Running" && $5 != "Succeeded"
+      score = down ? 3 : crash ? 2 : ($4 > 0 ? 1 : 0)
+      bad   = (down || crash) ? ((k in since) ? since[k] : now) : ""
+      if (bad != "") print k, bad > ARGV[2] ".new"
+      print score, $0, (bad == "" ? "-" : bad) }' "$CACHE/hist" "$CACHE/since" "$tmp" >"$CACHE/pods.tsv.new" 2>/dev/null ||
+  awk -F'\t' -v OFS='\t' '{print 0, $0, "-"}' "$tmp" >"$CACHE/pods.tsv.new"
+  touch "$CACHE/since.new"; mv "$CACHE/since.new" "$CACHE/since"
+  mv "$CACHE/pods.tsv.new" "$CACHE/pods.tsv"; rm -f "$tmp"
+  # for the bar: when each failing pod reaches K8S_GRACE (it then counts), one epoch per line
+  awk -F'\t' -v g="$K8S_GRACE" '$14 != "-" {print $14 + g}' "$CACHE/pods.tsv" >"$CACHE/due.new" && mv "$CACHE/due.new" "$CACHE/due"
+  echo ok >"$CACHE/state"; echo "$EPOCHSECONDS" >"$CACHE/stamp"
+}
+
+failing() {   # pods failing for K8S_GRACE or longer
+  local now; now=$(date +%s)
+  awk -F'\t' -v now="$now" -v g="$K8S_GRACE" '$14 != "-" && now - $14 >= g' "$CACHE/pods.tsv" 2>/dev/null
+}
+
+segment() {   # bash builtins only: this runs every status refresh. Counts the "due" times
+              # that have passed; asks tmux about @tm_k8s only when a refresh is due.
+  local t=0 n=0 d
+  [[ -r $CACHE/stamp ]] && read -r t <"$CACHE/stamp"
+  [[ $t =~ ^[0-9]+$ ]] || t=0
+  if (( EPOCHSECONDS - t >= K8S_INTERVAL )); then
+    echo "$EPOCHSECONDS" >"$CACHE/stamp"
+    [[ $(tmux show -gv @tm_k8s 2>/dev/null) == off ]] && return 0
+    setsid "$self" refresh >/dev/null 2>&1 </dev/null &
+  fi
+  [[ -r $CACHE/due ]] && while read -r d; do (( d <= EPOCHSECONDS )) && n=$((n + 1)); done <"$CACHE/due"
+  (( n )) && printf '󱃾 k8s %d' "$n"
+  return 0
+}
+
+show() {
+  [[ -s $CACHE/pods.tsv ]] || refresh
+  local n; n=$(failing | wc -l)
+  echo "Production pods failing ≥ $(( K8S_GRACE / 60 )) min: $n   (data $(( $(date +%s) - $(stat -c %Y "$CACHE/pods.tsv") ))s old)"
+  failing | awk -F'\t' -v now="$(date +%s)" '{printf "  %-22s %-18s %-55s %-9s restarts %-4s %-16s for %dm\n", $2, $3, $4, $6, $5, $7, (now - $14) / 60}'
+}
+
+pods() {
+  local age=999999
+  [[ -e $CACHE/pods.tsv ]] && age=$(( $(date +%s) - $(stat -c %Y "$CACHE/pods.tsv") ))
+  (( age < ${1:-$K8S_INTERVAL} )) || refresh || true
+  cat "$CACHE/pods.tsv" 2>/dev/null
+}
+
+watch_target() {   # cluster ns pod → "cluster|ns|owner" (a Deployment… outlives its pods), else the pod
+  pods >/dev/null
+  awk -F'\t' -v OFS='|' -v c="$1" -v n="$2" -v p="$3" '$2 == c && $3 == n && $4 == p {print c, n, ($13 != "" ? $13 : p); exit}' "$CACHE/pods.tsv"
+}
+watch_state() {   # "cluster|ns|owner-or-pod" → tm-watch line (from the cache, refreshed every K8S_INTERVAL)
+  local c n w
+  IFS='|' read -r c n w <<<"$1"
+  pods | awk -F'\t' -v c="$c" -v n="$n" -v w="$w" '
+    $2 == c && $3 == n && ($13 == w || $4 == w) {
+      t++; r += $5
+      if ($6 != "Running" && $6 != "Succeeded") down++; else if ($1 >= 2) crash++ }
+    END {
+      lvl = !t ? "gone" : down ? "bad" : crash ? "warn" : "ok"
+      txt = !t ? "no pods" : t " pod" (t > 1 ? "s" : "") (down ? ", " down " not running" : "") (crash ? ", " crash " restarting" : "") ", restarts " r+0
+      printf "%s\t%d/%d/%d/%d\t%s · %s\t0\n", lvl, t, down, crash, r, w, txt }'
+}
+
+case "${1:-}" in
+  "")       segment ;;
+  _state)   watch_state "${2:?cluster|ns|owner}" ;;   # tm-watch
+  _target)  watch_target "${2:?cluster}" "${3:?namespace}" "${4:?pod}" ;;
+  refresh)  refresh ;;
+  show)     show ;;
+  pods)     pods "${2:-}" ;;
+  _parse)   parse_pods "${2:?cluster}" ;;
+  *)        sed -n '2,17p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

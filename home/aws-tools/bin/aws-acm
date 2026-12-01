@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# aws-acm — ACM certificates: expiry, renewal, what uses them.
+#
+# Usage:
+#   aws-acm [filter]          certificates in this region
+#   aws-acm -A [filter]       every enabled region (in parallel)
+#   aws-acm expiring [DAYS]   certificates expiring within DAYS (default 60),
+#                             every region; also expired ones still in use or
+#                             expired in the last 30 days
+#
+# CloudFront only uses certificates from us-east-1.
+# Picker: enter full details · ctrl-y copy ARN
+#         LEFT is red under 30 days, orange under 60.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+KEYTYPES="keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1"
+
+# One region → TSV rows (id = certificate ARN). Column 10 = raw days left, for sorting.
+acm_region() {
+    local r="$1"
+    awsj acm list-certificates --region "$r" --includes "$KEYTYPES" 2>/dev/null \
+      | jqf -r --arg r "$r" '.CertificateSummaryList[]? | (.NotAfter | until_days) as $left
+        | [.CertificateArn, .DomainName,
+           "\(.SubjectAlternativeNameSummaries // [] | length)\(if .HasAdditionalSubjectAlternativeNames then "+" else "" end)",
+           (.Status | st), (.Type // "-" | sub("AMAZON_ISSUED"; "amazon") | sub("IMPORTED"; "imported") | sub("PRIVATE"; "private")),
+           $r, (.NotAfter | day),
+           (if $left == null then "-" elif $left < 0 then "expired" | red elif $left < 30 then "\($left)d" | red
+            elif $left < 60 then "\($left)d" | orange else "\($left)d" end),
+           (.RenewalEligibility // "-" | ascii_downcase), (if .InUse then "yes" else "no" | dim end),
+           ($left // 99999 | tostring)] | @tsv'
+}
+
+src_certs() {
+    local regions="$AWS_REGION"
+    [ -n "${ACM_ALL:-}" ] && regions="$(awsfz_regions)"
+    # shellcheck disable=SC2086
+    printf '%s\n' $regions | xargs -P 12 -I{} "$SELF" --_call acm_region {} \
+      | if [ -n "${ACM_DAYS:-}" ]; then awk -F'\t' -v d="$ACM_DAYS" '$11 < d && ($11 >= -30 || $10 == "yes")'; else cat; fi \
+      | sort -t$'\t' -k11,11n | cut -f1-10
+}
+H_ACM=$'DOMAIN\tSANS\tSTATUS\tTYPE\tREGION\tEXPIRES\tLEFT\tRENEWAL\tIN_USE'
+
+cert_json() {  # arn → describe-certificate (region from the ARN)
+    local r; r="$(cut -d: -f4 <<<"$1")"
+    cached "cert-$1" awsj acm describe-certificate --region "$r" --certificate-arn "$1"
+}
+
+prev_cert() {
+    local j; j="$(cert_json "$1")" || return
+    jqf -r '.Certificate | (.NotAfter | until_days) as $left | {
+        Domain: .DomainName, Status: (.Status | st), Type, Region: (.CertificateArn | split(":")[3]),
+        Issuer, KeyAlgorithm, "Not before": (.NotBefore | d), "Not after": (.NotAfter | d),
+        "Days left": (if $left == null then "-" elif $left < 30 then "\($left)" | red elif $left < 60 then "\($left)" | orange else "\($left)" end),
+        Validation: ([.DomainValidationOptions[]?.ValidationMethod] | unique | join(", ") | if . == "" then null else . end),
+        RenewalEligibility, Renewal: (.RenewalSummary | if . then "\(.RenewalStatus)\(if .RenewalStatusReason then " (" + .RenewalStatusReason + ")" else "" end), updated \(.UpdatedAt | d)" else null end),
+        FailureReason, "In use by": (.InUseBy | length), ARN: .CertificateArn} | kv' <<<"$j"
+    section "Names (SANs)"
+    jq -r '.Certificate.SubjectAlternativeNames[]? | "  " + .' <<<"$j"
+    section "In use by"
+    jq -r '.Certificate.InUseBy | if length == 0 then "  (nothing)" else .[] | "  " + (split(":")[2]) + "  " + (split(":")[5]) end' <<<"$j"
+    local v
+    v="$(jqf -r '.Certificate.DomainValidationOptions[]? | select(.ResourceRecord) | [.DomainName, (.ValidationStatus // "-" | st), .ResourceRecord.Type, .ResourceRecord.Name, .ResourceRecord.Value] | @tsv' <<<"$j")"
+    if [ -n "$v" ]; then
+        section "DNS validation records"
+        table $'DOMAIN\tSTATUS\tTYPE\tNAME\tVALUE' <<<"$v"
+    fi
+    jqf -r '.Certificate.RenewalSummary.DomainValidationOptions[]? | select(.ValidationStatus != "SUCCESS")
+        | "\("renewal pending validation" | orange)  \(.DomainName) \(.ValidationStatus)"' <<<"$j"
+}
+
+certs() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    local t="ACM"; [ -n "${ACM_ALL:-}" ] && t="ACM (all regions)"
+    [ -n "${ACM_DAYS:-}" ] && t="ACM expiring <${ACM_DAYS}d (all regions)"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_ACM" src_certs; return; fi
+    [ -n "${ACM_ALL:-}" ] && info "reading certificates in every enabled region…"
+    while awsfz_pick --source src_certs --header "$H_ACM" --title "$t" --preview prev_cert \
+            --keys "enter: details · ctrl-y: copy ARN"; do
+        prev_cert "$PICK_ID" | awsfz_page
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local args=()
+    for a in "$@"; do case "$a" in -A) export ACM_ALL=1 ;; *) args+=("$a") ;; esac; done
+    set -- "${args[@]}"
+    awsfz_init
+    case "${1:-}" in
+        expiring|exp)
+            local d="${2:-60}"; [[ "$d" =~ ^[0-9]+$ ]] || die "DAYS must be a number"
+            export ACM_ALL=1 ACM_DAYS="$d"; certs ;;
+        *) certs "$@" ;;
+    esac
+}
+awsfz_run "$@"

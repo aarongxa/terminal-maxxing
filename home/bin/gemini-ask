@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# gemini-ask — open Gemini CLI in a new tmux window, already briefed on something.
+#
+#   gemini-ask [-m MODEL] [-n NAME] [-d DIR] [-f FILE] PROMPT
+#   ... | gemini-ask -n "zbx web01" "Investigate this problem"
+#
+# Context (stdin or -f FILE; colour codes are stripped) is saved under
+# ~/.cache/gemini-ask/ and pasted into the prompt; when it is large, only the path is
+# given and Gemini reads the file itself. The window is named "✦ NAME".
+# Default model: gemini-4-neon (override with -m or GEMINI_MODEL).
+set -u
+
+model="${GEMINI_MODEL:-gemini-4-neon}" name="gemini" dir=$HOME file=""
+while getopts 'm:n:d:f:k:a:' o; do
+  case $o in
+    m) model=$OPTARG ;;
+    n) name=$OPTARG ;;
+    d) dir=$OPTARG ;;
+    f) file=$OPTARG ;;
+    k|a) ;;   # accepted for compatibility with claude-ask
+    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+prompt=${1:-}
+[[ -n $prompt ]] || { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+case "$model" in neon|Neon|NEON) model="gemini-4-neon" ;; esac
+
+# context -> file
+ctx=""
+if [[ -n $file ]]; then ctx=$(cat -- "$file")
+elif [[ ! -t 0 ]]; then ctx=$(cat); fi
+ctx=$(sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\x1b\][^\x07]*\x07//g; s/\r$//' <<<"$ctx")
+saved=""
+if [[ -n $ctx ]]; then
+  store=${XDG_CACHE_HOME:-$HOME/.cache}/gemini-ask
+  mkdir -p -m 700 "$store"
+  saved=$store/$(date +%Y%m%d-%H%M%S)-${name//[^A-Za-z0-9._-]/_}.md
+  printf '%s\n' "$ctx" > "$saved"
+  if (( ${#ctx} <= 24000 )); then
+    prompt+=$'\n\n'"Context (also saved at $saved):"$'\n\n'"$ctx"
+  else
+    prompt+=$'\n\n'"The context is long; read it from $saved (${#ctx} characters)."
+  fi
+fi
+
+gemini_bin=${GEMINI_BIN:-$(command -v gemini || echo "$HOME/.local/bin/gemini")}
+args=("$gemini_bin" -m "$model" -i "$prompt")
+[[ -d $dir ]] || dir=$HOME
+
+if [[ -n "${TMUX:-}" ]]; then
+  win=$(tmux new-window -P -F '#{window_index}' -n "✦ ${name:0:24}" -c "$dir" -- "${args[@]}") &&
+    tmux display-message -d 4000 "✦ Gemini ($model) is on it — window $win${saved:+ · context: ${saved/#$HOME/\~}}"
+else
+  cd "$dir" && exec "${args[@]}"
+fi

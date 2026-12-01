@@ -1,0 +1,299 @@
+#!/usr/bin/env bash
+# aws-cost — what this account costs (Cost Explorer) and commitment status.
+#
+# Usage:
+#   aws-cost [services]   cost by service: month-to-date, projected, last 2 months
+#                         enter = usage-type breakdown for that service
+#   aws-cost daily [N]    daily spend for the last N days (default 30)
+#   aws-cost accounts     cost by linked account (payer/management account)
+#   aws-cost tag KEY      cost by cost-allocation tag value
+#   aws-cost forecast     forecast for the rest of this month
+#   aws-cost sp [-A]      Savings Plans: expiry + utilisation (last 30 days);
+#                         -A = every profile in ~/.aws/config, in parallel
+#   aws-cost ri [-A]      reserved EC2 / RDS / ElastiCache / OpenSearch / Redshift,
+#                         every region; -A = every profile, in parallel
+#   aws-cost budgets      AWS Budgets: limit, actual, forecast (free API)
+#   aws-cost anomalies    Cost Anomaly Detection, last 30 days
+#   (EC2 list-price estimates: aws-ec2 cost · S3 sizes: aws-s3 sizes)
+#
+# Cost Explorer charges $0.01 per API request, so results are cached for 6 h
+# in ~/.cache/aws-tools (ctrl-r or -f refreshes). Amounts are unblended USD.
+# RI / Savings Plan lookups are cached 12 h. AWS_TOOLS_PROFILES (a regex)
+# limits which profiles -A checks.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+CE_TTL_MIN=360
+# ce_cached KEY <ce subcommand + args>  → JSON (persistent cache per profile)
+ce_cached() {
+    local key="$1"; shift
+    local f="$AWSFZ_CACHE/ce-${AWS_PROFILE:-env}-$key.json"
+    if [ -z "${CE_FRESH:-}" ] && [ -n "$(find "$f" -mmin -"$CE_TTL_MIN" 2>/dev/null)" ]; then cat "$f"; return; fi
+    awsj ce "$@" --region us-east-1 >"$f.part" || { rm -f "$f.part"; return 1; }
+    mv "$f.part" "$f"; cat "$f"
+}
+ce_age() { local f="$AWSFZ_CACHE/ce-${AWS_PROFILE:-env}-$1.json"; [ -f "$f" ] && echo "$(( ($(date +%s) - $(stat -c %Y "$f")) / 60 ))m ago"; }
+
+TODAY="$(date -u +%F)"
+M0="$(date -u +%Y-%m-01)"                                   # this month
+M1="$(date -u -d "$M0 -1 month" +%F)"                        # last month
+M2="$(date -u -d "$M0 -2 month" +%F)"
+NEXT="$(date -u -d "$M0 +1 month" +%F)"
+DOM="$(date -u +%-d)"; DIM="$(date -u -d "$NEXT -1 day" +%-d)"
+END="$TODAY"; [ "$TODAY" = "$M0" ] && END="$(date -u -d "$TODAY +1 day" +%F)"   # CE needs End > Start
+export TODAY M0 M1 M2 NEXT DOM DIM END
+
+# --- By service ---------------------------------------------------------------------------
+svc_json() { ce_cached "svc-$M0-$TODAY" get-cost-and-usage --time-period "Start=$M2,End=$END" \
+    --granularity MONTHLY --metrics UnblendedCost --group-by Type=DIMENSION,Key=SERVICE; }
+forecast_amt() {
+    [ "$DOM" -ge "$DIM" ] && return
+    ce_cached "fc-$TODAY" get-cost-forecast --time-period "Start=$TODAY,End=$NEXT" \
+        --metric UNBLENDED_COST --granularity MONTHLY 2>/dev/null | jq -r '.Total.Amount // empty'
+}
+src_services() {
+    svc_json >"$AWSFZ_TMP/svc.json" || return 1
+    jqf -r --arg m0 "$M0" --arg m1 "$M1" --arg m2 "$M2" --argjson dom "$DOM" --argjson dim "$DIM" '
+      [.ResultsByTime[] | .TimePeriod.Start as $s | .Groups[] | {s: $s, k: .Keys[0], a: (.Metrics.UnblendedCost.Amount | tonumber)}]
+      | group_by(.k)[] | . as $g
+      | ($g | map(select(.s == $m0)) | .[0].a // 0) as $c0
+      | ($g | map(select(.s == $m1)) | .[0].a // 0) as $c1
+      | ($g | map(select(.s == $m2)) | .[0].a // 0) as $c2
+      | select($c0 + $c1 + $c2 >= 0.005)
+      | ($c0 / $dom * $dim) as $proj
+      | [$g[0].k, $g[0].k, ($c0 | money | lpad(10)), ($proj | money | lpad(10)), ($c1 | money | lpad(10)), ($c2 | money | lpad(10)),
+         (if $c1 < 1 then "-" elif $proj > $c1 * 1.2 then "+\(($proj / $c1 - 1) * 100 | floor)%" | red
+          elif $proj < $c1 * 0.8 then "\(($proj / $c1 - 1) * 100 | floor)%" | green else "~" end), "\($c1)"] | @tsv' "$AWSFZ_TMP/svc.json" \
+      | sort -t$'\t' -k8,8gr | cut -f1-7
+}
+H_SVC="SERVICE"$'\t'"MTD"$'\t'"PROJECTED"$'\t'"$(date -u -d "$M1" +%b)"$'\t'"$(date -u -d "$M2" +%b)"$'\t'"TREND"
+
+totals_line() {
+    jqf -r --arg m0 "$M0" --arg m1 "$M1" --arg fc "$(forecast_amt)" --argjson dom "$DOM" --argjson dim "$DIM" '
+      [.ResultsByTime[] | {s: .TimePeriod.Start, a: ([.Groups[].Metrics.UnblendedCost.Amount | tonumber] | add // 0)}]
+      | (map(select(.s == $m0)) | .[0].a // 0) as $c0 | (map(select(.s == $m1)) | .[0].a // 0) as $c1
+      | "MTD $\($c0 | money) (day \($dom)/\($dim)) · forecast $\(if $fc != "" then ($c0 + ($fc | tonumber)) | money else ($c0 / $dom * $dim) | money end) · last month $\($c1 | money)"' "$AWSFZ_TMP/svc.json"
+}
+prev_service() {
+    jqf -r --arg k "$1" '[.ResultsByTime[] | {Month: .TimePeriod.Start[0:7], USD: (([.Groups[] | select(.Keys[0] == $k) | .Metrics.UnblendedCost.Amount | tonumber] | add // 0) | money)}]
+      | "\($k | pink)\n", (.[] | "  \(.Month)   $\(.USD)")' "$AWSFZ_TMP/svc.json"
+    printf '\n%senter: usage-type breakdown (1 Cost Explorer request, $0.01)%s\n' "$C_DIM" "$C_RST"
+}
+drill_service() {  # usage types for a service, this month + last month
+    local s="$1" j
+    j="$(ce_cached "ut-$(printf '%s' "$s" | md5sum | cut -c1-8)-$TODAY" get-cost-and-usage \
+        --time-period "Start=$M1,End=$END" --granularity MONTHLY --metrics UnblendedCost UsageQuantity \
+        --filter "{\"Dimensions\":{\"Key\":\"SERVICE\",\"Values\":[\"$s\"]}}" \
+        --group-by Type=DIMENSION,Key=USAGE_TYPE)" || return
+    {
+        printf '%s%s%s  by usage type\n\n' "$C_PINK$C_B" "$s" "$C_RST"
+        jqf -r --arg m0 "$M0" '[.ResultsByTime[] | .TimePeriod.Start as $s | .Groups[] | {s: $s, k: .Keys[0],
+              a: (.Metrics.UnblendedCost.Amount | tonumber), q: (.Metrics.UsageQuantity.Amount | tonumber), u: .Metrics.UsageQuantity.Unit}]
+          | group_by(.k)[] | (map(select(.s == $m0)) | .[0]) as $t | (map(select(.s != $m0)) | .[0]) as $l
+          | select(($t.a // 0) + ($l.a // 0) >= 0.005)
+          | [.[0].k, (($t.a // 0) | money), "\(($t.q // 0) * 100 | floor / 100) \(.[0].u)", (($l.a // 0) | money), ($l.a // 0)] | @tsv' <<<"$j" \
+          | sort -t$'\t' -k5,5gr | cut -f1-4 | table $'USAGE_TYPE\tMTD_USD\tMTD_QUANTITY\tLAST_MONTH_USD'
+    } | awsfz_page
+}
+services() {
+    [ "${1:-}" = -f ] && export CE_FRESH=1
+    svc_json >/dev/null || exit 1
+    if [ -n "$AWSFZ_PLAIN" ]; then
+        src_services >/dev/null
+        echo "$(totals_line)"; echo; awsfz_plain "$H_SVC" src_services; return
+    fi
+    local t; t="$(totals_line)"
+    while awsfz_pick --source src_services --header "$H_SVC" --title "Cost $t" --preview prev_service \
+            --bind "ctrl-r:execute-silent(rm -f '$AWSFZ_CACHE'/ce-'${AWS_PROFILE:-env}'-svc-*)+reload('$SELF' --_call awsfz_rows src_services)" \
+            --keys "enter: usage types · cached $(ce_age "svc-$M0-$TODAY")"; do
+        drill_service "$PICK_ID"
+    done
+}
+
+# --- Daily ----------------------------------------------------------------------------------
+daily() {
+    local n="${1:-30}" start
+    start="$(date -u -d "$TODAY -$n day" +%F)"
+    ce_cached "daily-$n-$TODAY" get-cost-and-usage --time-period "Start=$start,End=$END" \
+        --granularity DAILY --metrics UnblendedCost >"$AWSFZ_TMP/daily.json" || exit 1
+    {
+        printf '%sDaily spend · last %s days · %s%s\n\n' "$C_PINK$C_B" "$n" "$(awsfz_where)" "$C_RST"
+        jqf -r '[.ResultsByTime[] | {d: .TimePeriod.Start, a: (.Total.UnblendedCost.Amount | tonumber)}] as $r
+          | ($r | map(.a) | max // 1) as $mx | ($r | map(.a) | add / length) as $avg
+          | $r[] | "\(.d)  \(.a | money | lpad(10))  \(([range(0; (.a / (if $mx > 0 then $mx else 1 end) * 50 | floor))] | map("█") | join("")) | if .a > $avg * 1.3 then orange else purple end)"' "$AWSFZ_TMP/daily.json" 2>/dev/null \
+          || jqf -r '.ResultsByTime[] | "\(.TimePeriod.Start)  \(.Total.UnblendedCost.Amount | tonumber | money)"' "$AWSFZ_TMP/daily.json"
+        printf '\n%sorange = >30%% above the period average%s\n' "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+# --- Group-by reports (accounts, tags) -------------------------------------------------------------
+grouped() {  # title key group-by...
+    local title="$1" key="$2"; shift 2
+    ce_cached "$key-$M0-$TODAY" get-cost-and-usage --time-period "Start=$M1,End=$END" \
+        --granularity MONTHLY --metrics UnblendedCost "$@" >"$AWSFZ_TMP/grp.json" || exit 1
+    {
+        printf '%s%s · %s%s\n\n' "$C_PINK$C_B" "$title" "$(awsfz_where)" "$C_RST"
+        jqf -r --arg m0 "$M0" '
+          (.DimensionValueAttributes // [] | map({key: .Value, value: .Attributes.description}) | from_entries) as $desc
+          | [.ResultsByTime[] | .TimePeriod.Start as $s | .Groups[] | {s: $s, k: .Keys[0], a: (.Metrics.UnblendedCost.Amount | tonumber)}]
+          | group_by(.k)[] | ((map(select(.s == $m0)) | .[0].a) // 0) as $c0 | ((map(select(.s != $m0)) | .[0].a) // 0) as $c1
+          | [(.[0].k | sub("^[^$]*\\$"; "") | if . == "" then "(untagged)" else . end), ($desc[.[0].k] // "-"), ($c0 | money), ($c1 | money), $c1] | @tsv' "$AWSFZ_TMP/grp.json" \
+          | sort -t$'\t' -k5,5gr | cut -f1-4 | table $'KEY\tDESCRIPTION\tMTD_USD\tLAST_MONTH_USD'
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+forecast() {
+    svc_json >"$AWSFZ_TMP/svc.json" || exit 1
+    totals_line | awsfz_page
+}
+
+# --- Multi-account fan-out (lib/fanout.py: boto3, one role assumption per profile) -----------------
+# fan JOB [fanout args]  → TSV rows "profile account ...", cached 12 h.
+FAN_TTL_MIN=720
+fan_profiles() {
+    if [ -n "${ALL_ACCOUNTS:-}" ]; then
+        aws configure list-profiles 2>/dev/null | grep -v '^default$' | { if [ -n "${AWS_TOOLS_PROFILES:-}" ]; then grep -E "$AWS_TOOLS_PROFILES"; else cat; fi; } | paste -sd,
+    else
+        printf '%s' "${AWS_PROFILE:-default}"
+    fi
+}
+fan() {
+    local job="$1"; shift
+    local profiles key f
+    profiles="$(fan_profiles)"
+    key="$(printf '%s %s' "$profiles" "$*" | md5sum | cut -c1-10)"
+    f="$AWSFZ_CACHE/fan-$job-$key.tsv"
+    if [ -z "${AWSFZ_RELOAD:-}${CE_FRESH:-}" ] && [ -n "$(find "$f" -mmin -"$FAN_TTL_MIN" 2>/dev/null)" ]; then cat "$f"; return; fi
+    local n; n="$(tr ',' '\n' <<<"$profiles" | wc -l)"
+    [ "$n" -gt 1 ] && info "checking $n profiles in parallel (about 15-30 s, then cached 12 h)…"
+    python3 "$AWSFZ_LIB/fanout.py" "$job" --profiles "$profiles" --procs 10 "$@" >"$f.part" 2>"$f.err" || true
+    # one row per account: several profiles can point at the same account
+    awk -F'\t' '!seen[$2 FS $3]++' "$f.part" >"$f"; rm -f "$f.part"
+    if [ -s "$f.err" ]; then
+        local bad; bad="$(cut -f1 "$f.err" | sort -u | paste -sd' ')"
+        warn "skipped (no access / errors): $bad  — details: $f.err"
+    fi
+    cat "$f"
+}
+
+# --- Savings Plans ------------------------------------------------------------------------------------
+# rows: profile account id type state commit payment years start end region family
+src_sp() {
+    fan sp >"$AWSFZ_TMP/sp.tsv" || return 1
+    if [ -z "${ALL_ACCOUNTS:-}" ] && [ -s "$AWSFZ_TMP/sp.tsv" ]; then
+        local s30; s30="$(date -u -d "$TODAY -30 day" +%F)"
+        ce_cached "spu-$TODAY" get-savings-plans-utilization-details --time-period "Start=$s30,End=$TODAY" >"$AWSFZ_TMP/spu.json" 2>/dev/null \
+            || echo '{}' >"$AWSFZ_TMP/spu.json"
+    else
+        echo '{}' >"$AWSFZ_TMP/spu.json"
+    fi
+    jqf -R -r --slurpfile u "$AWSFZ_TMP/spu.json" '
+      ($u[0].SavingsPlansUtilizationDetails // []) as $ut
+      | split("\t") | . as $r | ($r[9] | until_days) as $left
+      | ($ut | map(select(.SavingsPlanArn | endswith("/" + $r[2]))) | .[0]) as $x
+      | [$r[2], $r[0], $r[1], $r[3], ($r[4] | st), "$\($r[5])/h", $r[6], "\($r[7])y", ($r[8] | day), ($r[9] | day),
+         (if $left == null then "-" elif $left < 30 then "\($left)d" | red elif $left < 90 then "\($left)d" | orange else "\($left)d" end),
+         ($x.Utilization.UtilizationPercentage // null | if . == null then "-" else (tonumber | if . < 90 then "\(. | floor)%" | orange else "\(. | floor)%" | green end) end),
+         ($x.Savings.NetSavings // null | if . == null then "-" else "$" + (tonumber | money) end), "\($left // 99999)"] | @tsv' "$AWSFZ_TMP/sp.tsv" \
+      | sort -t$'\t' -k14,14n | cut -f1-13
+}
+H_SP=$'PROFILE\tACCOUNT\tTYPE\tSTATE\tCOMMIT\tPAYMENT\tTERM\tSTART\tEND\tLEFT\tUTIL_30D\tNET_SAVED_30D'
+prev_sp() {
+    awk -F'\t' -v id="$1" '$3 == id' "$AWSFZ_TMP/sp.tsv" | jqf -R -r 'split("\t") | {Profile: .[0], Account: .[1], "Savings Plan": .[2], Type: .[3], State: .[4],
+        "Commitment": "$\(.[5])/hour  (~$\((.[5] | tonumber) * 730 | money)/month)", Payment: .[6], Term: "\(.[7]) year(s)",
+        Start: .[8], End: .[9], "Days left": (.[9] | until_days), Region: .[10], "Instance family": .[11]} | kv'
+    [ -n "${ALL_ACCOUNTS:-}" ] && printf '\n%sutilisation is shown for the current account only (Cost Explorer, $0.01/request)%s\n' "$C_DIM" "$C_RST"
+}
+sp() {
+    [ "${1:-}" = -A ] && export ALL_ACCOUNTS=1
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_SP" src_sp; return; fi
+    while awsfz_pick --source src_sp --header "$H_SP" --title "Savings Plans${ALL_ACCOUNTS:+ (all accounts)}" --preview prev_sp \
+            --keys "red <30d, orange <90d left${ALL_ACCOUNTS:- · -A = every profile}"; do
+        prev_sp "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Reserved instances ----------------------------------------------------------------------------------
+# rows: profile account id service region class count product offering start end state
+RI_SERVICES="${AWS_TOOLS_RI_SERVICES:-ec2,rds,elasticache,opensearch,redshift}"
+src_ri() {
+    local svc="$RI_SERVICES"
+    [ -n "${ALL_ACCOUNTS:-}" ] && svc="${AWS_TOOLS_RI_SERVICES:-ec2,rds,elasticache}"
+    fan ri --services "$svc" >"$AWSFZ_TMP/ri.tsv" || return 1
+    jqf -R -r 'split("\t") | . as $r | ($r[10] | until_days) as $left
+      | [$r[2], $r[0], $r[1], $r[3], $r[4], $r[5], $r[6], $r[7], $r[8], ($r[9] | day), ($r[10] | day),
+         (if $left == null then "-" elif $left < 30 then "\($left)d" | red elif $left < 90 then "\($left)d" | orange else "\($left)d" end),
+         ($r[11] | st), "\($left // 99999)"] | @tsv' "$AWSFZ_TMP/ri.tsv" \
+      | sort -t$'\t' -k14,14n | cut -f1-13
+}
+H_RI=$'PROFILE\tACCOUNT\tSERVICE\tREGION\tCLASS\tCOUNT\tPRODUCT\tOFFERING\tSTART\tEND\tLEFT\tSTATE'
+prev_ri() {
+    awk -F'\t' -v id="$1" '$3 == id' "$AWSFZ_TMP/ri.tsv" | jqf -R -r 'split("\t") | {Profile: .[0], Account: .[1], Reservation: .[2], Service: .[3],
+        Region: .[4], Class: .[5], Count: .[6], Product: .[7], Offering: .[8], Start: .[9], End: .[10], "Days left": (.[10] | until_days), State: .[11]} | kv'
+}
+ri() {
+    [ "${1:-}" = -A ] && export ALL_ACCOUNTS=1
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_RI" src_ri; return; fi
+    while awsfz_pick --source src_ri --header "$H_RI" --title "Reserved${ALL_ACCOUNTS:+ (all accounts)}" --preview prev_ri \
+            --keys "every region · red <30d, orange <90d left${ALL_ACCOUNTS:- · -A = every profile}"; do
+        prev_ri "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Budgets / anomalies ------------------------------------------------------------------------------
+budgets() {
+    local acct
+    acct="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)" || die "cannot read the account id"
+    awsj budgets describe-budgets --account-id "$acct" --region us-east-1 >"$AWSFZ_TMP/bud.json" || exit 1
+    {
+        printf '%sBudgets · %s%s\n\n' "$C_PINK$C_B" "$(awsfz_where)" "$C_RST"
+        jqf -r '(.Budgets // [])[] | (.BudgetLimit.Amount | tonumber) as $l
+          | (.CalculatedSpend.ActualSpend.Amount // "0" | tonumber) as $a
+          | (.CalculatedSpend.ForecastedSpend.Amount // "0" | tonumber) as $f
+          | [.BudgetName, .BudgetType, .TimeUnit, "$" + ($l | money), "$" + ($a | money),
+             (if $l > 0 then ($a / $l * 100 | floor | tostring) + "%" else "-" end
+              | if $l > 0 and $a > $l then red elif $l > 0 and $a > $l * 0.8 then orange else . end),
+             ("$" + ($f | money) | if $l > 0 and $f > $l then red else . end)] | @tsv' "$AWSFZ_TMP/bud.json" \
+          | table $'BUDGET\tTYPE\tPERIOD\tLIMIT\tACTUAL\tUSED\tFORECAST'
+        jq -e '(.Budgets // []) | length == 0' "$AWSFZ_TMP/bud.json" >/dev/null && echo "no budgets in this account"; true
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+anomalies() {
+    [ "${1:-}" = -f ] && export CE_FRESH=1
+    local s30; s30="$(date -u -d "$TODAY -30 day" +%F)"
+    ce_cached "anom-$TODAY" get-anomalies --date-interval "StartDate=$s30,EndDate=$TODAY" >"$AWSFZ_TMP/anom.json" || exit 1
+    {
+        printf '%sCost anomalies · last 30 days · %s%s\n\n' "$C_PINK$C_B" "$(awsfz_where)" "$C_RST"
+        jqf -r '(.Anomalies // []) | sort_by(-(.Impact.TotalImpact // 0))[]
+          | [(.AnomalyStartDate | day), (.AnomalyEndDate // "ongoing" | day),
+             ("$" + (.Impact.TotalImpact // 0 | money) | if (.Impact.TotalImpact // 0) > 100 then red else orange end),
+             ((.RootCauses // [])[0] | "\(.Service // "-") \(.Region // "") \(.UsageType // "")" | cell | .[0:70]),
+             (.Feedback // "-")] | @tsv' "$AWSFZ_TMP/anom.json" \
+          | table $'START\tEND\tIMPACT\tROOT_CAUSE\tFEEDBACK'
+        jq -e '(.Anomalies // []) | length == 0' "$AWSFZ_TMP/anom.json" >/dev/null \
+            && echo "no anomalies (or Cost Anomaly Detection has no monitors in this account)"; true
+        printf '\n%scached %s · 1 Cost Explorer request ($0.01) per refresh%s\n' "$C_DIM" "$(ce_age "anom-$TODAY")" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local cmd="${1:-services}"; [ $# -gt 0 ] && shift
+    awsfz_init global
+    case "$cmd" in
+        -f) CE_FRESH=1 services ;;
+        s|svc|service|services) services "$@" ;;
+        d|daily) daily "$@" ;;
+        a|acct|accounts) grouped "Cost by linked account" acct --group-by Type=DIMENSION,Key=LINKED_ACCOUNT ;;
+        tag) [ -n "${1:-}" ] || die "usage: aws-cost tag <tag-key>"
+             grouped "Cost by tag $1" "tag-$1" --group-by "Type=TAG,Key=$1" ;;
+        f|forecast) forecast ;;
+        sp|savings|savings-plans) sp "$@" ;;
+        b|budget|budgets) budgets ;;
+        anomalies|anomaly) anomalies "$@" ;;
+        ri|reserved|reservations) ri "$@" ;;
+        *) die "unknown command '$cmd' (services, daily, accounts, tag, forecast, sp, ri, budgets, anomalies)" ;;
+    esac
+}
+awsfz_run "$@"

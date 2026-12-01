@@ -1,0 +1,648 @@
+#!/usr/bin/env bash
+# jenkins-fzf — fzf front end for Jenkins (REST API: curl + jq, no Jenkins CLI).
+#
+#   jenkins-fzf               pick a job, Enter = run it (parameters prompted);
+#                             the build log is followed here, then back to the list
+#   jenkins-fzf -w            same, but the log opens in a new tmux window
+#                             (how the Alt+m menu / popup uses it)
+#   jenkins-fzf -r [-w]       running builds + queue (watch / abort)
+#   jenkins-fzf -c [-w]       both in one list: running / queued builds on top (live
+#                             log preview, refreshes itself), all jobs below
+#   jenkins-fzf -l            list jobs (status, path, last run) and exit
+#   jenkins-fzf follow URL    follow one build's console until it finishes
+#
+# Login: ~/.config/jenkins-fzf/credentials (chmod 600) or the same env vars:
+#   JENKINS_URL=https://jenkins.example.com
+#   JENKINS_USER=you@example.com    (your Jenkins user id; here: the e-mail address)
+#   JENKINS_TOKEN=...               (Jenkins → your name → Security → API Token)
+#
+# Job list:  Enter run · Ctrl-r rerun last build (same params) · Ctrl-b builds
+#            Ctrl-l last console · Ctrl-y copy job URL · Alt-r running/queue
+#            Alt-w auto-watch on/off (on: the log streams right after Run; saved in
+#            ~/.config/jenkins-fzf/settings) · Ctrl-u refresh · Esc quit
+# Builds:    Enter console (less) · Ctrl-f follow · Ctrl-r rerun · Ctrl-x abort
+# Running:   Enter follow · Ctrl-x abort / cancel · Ctrl-u refresh
+# Alt-v (builds, running, combined list) watches that build (a job: its last build) in the bar:
+#            tm-watch, 󰈈 in the status bar and a message when it finishes (Alt+W lists them).
+#            With auto-watch off, a build you start is watched there automatically.
+# Alt-c (job list, builds, combined list) hands that build (a job: its last build) to Claude:
+#            orchestrator in a new tmux window, with result, parameters and console tail.
+#            (in both lists the preview streams the selected build's log live)
+#
+# Before a build starts you get a summary of the parameters and a y/N.
+# Production-looking runs (CONFIRM_PRODUCTION / IS_PROD / PROD_CONFIRMATION = true,
+# or an environment / AWS profile / job path containing "prod") need "yes" typed.
+set -u
+
+self=$(readlink -f "$0")
+CRED_FILE="${JENKINS_CREDENTIALS:-$HOME/.config/jenkins-fzf/credentials}"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_DIM=$'\e[38;2;98;114;164m'
+C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme) override the Dracula defaults above
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+die()   { echo "jenkins-fzf: $*" >&2; exit 1; }
+pause() { read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+
+#--------------------------------------------------------------------------
+# login + API
+#--------------------------------------------------------------------------
+if [[ -r "$CRED_FILE" ]]; then        # KEY=value lines; only these three keys are read
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+    case "$k" in
+      JENKINS_URL)   : "${JENKINS_URL:=$v}" ;;
+      JENKINS_USER)  : "${JENKINS_USER:=$v}" ;;
+      JENKINS_TOKEN) : "${JENKINS_TOKEN:=$v}" ;;
+    esac
+  done < "$CRED_FILE"
+fi
+[[ -n "${JENKINS_URL:-}" && -n "${JENKINS_USER:-}" && -n "${JENKINS_TOKEN:-}" ]] ||
+  die "no login: create $CRED_FILE with JENKINS_URL, JENKINS_USER, JENKINS_TOKEN (see: jenkins-fzf -h)"
+JENKINS_URL=${JENKINS_URL%/}
+
+# The token goes to curl through a config "file" (process substitution), not argv,
+# so it does not show in `ps`. -g: [] in ?tree= are not globs. -s without -S: no raw
+# "curl: (22) ..." lines; callers say what failed (e.g. a job that was never built).
+api() {
+  curl -gsf --max-time 30 -K <(printf 'user = "%s:%s"\n' "$JENKINS_USER" "$JENKINS_TOKEN") "$@"
+}
+
+check_login() {
+  local code
+  code=$(curl -gs -o /dev/null -w '%{http_code}' --max-time 15 \
+         -K <(printf 'user = "%s:%s"\n' "$JENKINS_USER" "$JENKINS_TOKEN") "$JENKINS_URL/me/api/json")
+  case "$code" in
+    200) return 0 ;;
+    401|403) die "login rejected (HTTP $code). JENKINS_USER must be your e-mail address and JENKINS_TOKEN a current API token ($CRED_FILE)" ;;
+    000) die "cannot reach $JENKINS_URL (network / VPN?)" ;;
+    *)   die "unexpected HTTP $code from $JENKINS_URL" ;;
+  esac
+}
+
+# "Folder/Sub folder/Job" -> https://host/job/Folder/job/Sub%20folder/job/Job
+job_url() {
+  local u=$JENKINS_URL seg
+  local IFS=/
+  for seg in $1; do u+="/job/$(jq -rn --arg s "$seg" '$s|@uri')"; done
+  printf '%s\n' "$u"
+}
+
+# shared jq helpers: ago, dur, result colouring
+JQLIB='
+def ago: if . == null or . == 0 then "never" else (($now - ./1000)|floor) as $s |
+  (if $s < 120 then "\($s)s" elif $s < 7200 then "\($s/60|floor)m"
+   elif $s < 172800 then "\($s/3600|floor)h" else "\($s/86400|floor)d" end) + " ago" end;
+def dur: (./1000|floor) as $s | if $s < 60 then "\($s)s" elif $s < 3600 then "\($s/60|floor)m\($s%60)s"
+  else "\($s/3600|floor)h\(($s%3600)/60|floor)m" end;
+def pad($n): tostring | . + ((if ($n - length) > 0 then " " * ($n - length) else "" end));
+def esc: "\u001b[";
+def res: if .building then esc + "38;2;\($ENV.TM_ORANGE_RGB // "255;184;108")mRUNNING " + esc + "0m"
+  elif .result == "SUCCESS" then esc + "38;2;\($ENV.TM_GREEN_RGB // "80;250;123")mSUCCESS " + esc + "0m"
+  elif .result == "FAILURE" then esc + "38;2;\($ENV.TM_RED_RGB // "255;85;85")mFAILURE " + esc + "0m"
+  elif .result == "UNSTABLE" then esc + "38;2;\($ENV.TM_YELLOW_RGB // "241;250;140")mUNSTABLE" + esc + "0m"
+  else esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m" + ((.result // "-")|pad(8)) + esc + "0m" end;
+def icon: if test("_anime$") then esc + "38;2;\($ENV.TM_ORANGE_RGB // "255;184;108")m◐" + esc + "0m"
+  elif startswith("blue") then esc + "38;2;\($ENV.TM_GREEN_RGB // "80;250;123")m●" + esc + "0m"
+  elif startswith("red") then esc + "38;2;\($ENV.TM_RED_RGB // "255;85;85")m●" + esc + "0m"
+  elif startswith("yellow") then esc + "38;2;\($ENV.TM_YELLOW_RGB // "241;250;140")m●" + esc + "0m"
+  else esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m○" + esc + "0m" end;
+def cause: [.actions[]?.causes[]?.shortDescription] | first // "" | sub("^Started by ";"");
+'
+jqn() { jq -r --argjson now "$(date +%s)" "$JQLIB $1" "${@:2}"; }
+
+#--------------------------------------------------------------------------
+# listings (also used by fzf reload / preview through "$self _cmd")
+#--------------------------------------------------------------------------
+list_jobs() {   # path<TAB>display
+  local t='name,color,lastBuild[number,timestamp]' i
+  for i in 1 2 3 4 5 6 7; do t="name,color,lastBuild[number,timestamp],jobs[$t]"; done
+  api "$JENKINS_URL/api/json?tree=jobs[$t]" | jqn '
+    def w(p): .[] | (p + .name) as $n |
+      if .jobs then (.jobs | w($n + "/"))
+      else "\($n)\t\(.color // "" | icon) \($n|pad(70)) " + esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m"
+           + ((.lastBuild.timestamp | ago)|pad(9)) + (if .lastBuild then " #\(.lastBuild.number)" else "" end) + esc + "0m"
+      end;
+    .jobs | w("")'
+}
+
+preview_job() {
+  local u; u=$(job_url "$1")
+  api "$u/api/json?tree=description,builds[number,result,building,timestamp,duration,actions[causes[shortDescription]]]{0,12},property[parameterDefinitions[_class,name,choices,defaultParameterValue[value]]]" |
+  jqn '
+    esc + "1m" + $path + esc + "0m",
+    (.description // "" | gsub("<[^>]*>";"") | gsub("\\s+";" ") | .[0:300] | select(length > 0)),
+    "", esc + "38;2;\($ENV.TM_PURPLE_RGB // "189;147;249")mLast builds" + esc + "0m",
+    (if (.builds|length) == 0 then "  (none: never built)" else
+      (.builds[] | "  #\(.number|pad(5)) \(res)  \(.timestamp|ago|pad(9)) \((if .building then (($now*1000 - .timestamp)|dur) else (.duration|dur) end)|pad(7)) \(cause)") end),
+    "", esc + "38;2;\($ENV.TM_PURPLE_RGB // "189;147;249")mParameters" + esc + "0m",
+    ([.property[]?.parameterDefinitions[]?] as $p | if ($p|length) == 0 then "  (none)" else
+      ($p[] | . as $d | ($d._class | split(".") | last) as $c |
+      if $c == "ParameterSeparatorDefinition" then "  ── \($d.name) ──"
+      else "  \($d.name) = \(if $d.defaultParameterValue.value == null then "" else ($d.defaultParameterValue.value | tostring | gsub("\n";"⏎")) end)"
+           + (if $d.choices then "   " + esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m[" + ($d.choices|join(" | ")) + "]" + esc + "0m" else "" end)
+      end) end)' --arg path "$1"
+}
+
+events() {   # since until → epoch<TAB>jenkins<TAB>text<TAB>link   (builds started in the window; what-changed)
+  local t='name,builds[url,number,result,building,timestamp,duration,actions[causes[shortDescription],parameters[name,value]]]{0,15}' i
+  for i in 1 2 3 4 5; do t="name,builds[url,number,result,building,timestamp,duration,actions[causes[shortDescription],parameters[name,value]]]{0,15},jobs[$t]"; done
+  api "$JENKINS_URL/api/json?tree=jobs[$t]" | jq -r --argjson now "$(date +%s)" --argjson a "$1" --argjson b "$2" "$JQLIB"'
+    def w(p): .[] | (p + .name) as $n | (if .jobs then (.jobs | w($n + "/")) else empty end),
+      (.builds[]? | select(.timestamp / 1000 >= $a and .timestamp / 1000 <= $b)
+       | "\(.timestamp / 1000 | floor)\tjenkins\t\($n) #\(.number) \(if .building then "RUNNING" else .result // "?" end)"
+         + " (\(cause // "?"))"
+         + ([.actions[]?.parameters[]? | select(.name | test("ENV|ENVIRONMENT|CLUSTER|TARGET|VERSION|TAG|BRANCH|ACCOUNT|REGION|HOST"; "i"))
+             | "\(.name)=\(.value)"] | if length > 0 then " " + join(" ") else "" end)
+         + "\t\(.url)");
+    .jobs | w("")'
+}
+
+list_builds() {   # build_url<TAB>display
+  api "$(job_url "$1")/api/json?tree=builds[url,number,result,building,timestamp,duration,actions[causes[shortDescription]]]{0,50}" |
+  jqn '.builds[] | "\(.url)\t#\(.number|pad(5)) \(res)  \(.timestamp|ago|pad(9)) \((if .building then (($now*1000 - .timestamp)|dur) else (.duration|dur) end)|pad(7)) \(cause)"'
+}
+
+list_running() {  # kind<TAB>url-or-id<TAB>display
+  {
+    api "$JENKINS_URL/computer/api/json?tree=computer[displayName,executors[currentExecutable[url,fullDisplayName,timestamp]],oneOffExecutors[currentExecutable[url,fullDisplayName,timestamp]]]" |
+      jqn '.computer[] | .displayName as $node | (.executors + .oneOffExecutors)[] | .currentExecutable | select(. != null and .url != null) |
+           "build\t\(.url)\t" + esc + "38;2;\($ENV.TM_ORANGE_RGB // "255;184;108")m◐ running" + esc + "0m  \(.fullDisplayName|pad(60)) since \(.timestamp/1000|strflocaltime("%H:%M")) " + esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m\($node)" + esc + "0m"' |
+      sort -u -t$'\t' -k2,2
+    api "$JENKINS_URL/queue/api/json?tree=items[id,why,inQueueSince,task[name,url]]" |
+      jqn '.items[] | "queue\t\(.id)\t" + esc + "38;2;\($ENV.TM_YELLOW_RGB // "241;250;140")m… queued " + esc + "0m  \(.task.name|pad(60)) since \(.inQueueSince/1000|strflocaltime("%H:%M")) " + esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m\(.why // "")" + esc + "0m"'
+  } 2>/dev/null
+}
+
+#--------------------------------------------------------------------------
+# console: follow / view
+#--------------------------------------------------------------------------
+build_state() {   # build URL → tm-watch line: level state text final (nothing when unreachable)
+  api "${1%/}/api/json?tree=building,result,fullDisplayName,timestamp,duration" |
+    jq -r '[ (if .building then "run" elif .result == "SUCCESS" then "ok" elif .result == "UNSTABLE" then "warn" else "bad" end),
+             (if .building then "building" else (.result // "?") end),
+             (.fullDisplayName + " · " + (if .building then "running since \(.timestamp / 1000 | strflocaltime("%H:%M"))"
+                else "\(.result // "?") in \(.duration / 1000 | floor | if . < 120 then "\(.)s" else "\(. / 60 | floor)m" end)" end)),
+             (if .building then "0" else "1" end) ] | @tsv'
+}
+watch_it() {   # build URL [label] → tm-watch (bar pill + message when it finishes)
+  local u=${1%/}/ n
+  [[ -n ${2:-} ]] && n=$2 || n=$(sed -E 's#^https?://[^/]+/##; s#/?job/#/#g; s#^/##; s#/([0-9]+)/$# \#\1#' <<<"$u")
+  "$HOME/bin/tm-watch" add jenkins "$u" "$n"
+}
+
+hdr_val() { tr -d '\r' < "$1" | awk -F': *' -v k="$2" 'tolower($1) == k {print $2}'; }
+
+# stream_log BUILD_URL [BACKLOG_BYTES]: print the log (all of it, or only the last
+# BACKLOG_BYTES) and keep printing new output every 2s until the build finishes.
+stream_log() {
+  local b=${1%/}/ back=${2:-0} start=0 hdr size fails=0 skip=0
+  hdr=$(mktemp); trap "rm -f '$hdr'; trap - RETURN" RETURN
+  if (( back > 0 )); then   # asking past the end returns nothing but the real size
+    api -D "$hdr" -o /dev/null "${b}logText/progressiveText?start=999999999999" || return 1
+    size=$(hdr_val "$hdr" x-text-size)
+    if (( ${size:-0} > back )); then start=$((size - back)); skip=1; fi
+  fi
+  while :; do
+    # sed: drop Jenkins console notes (ESC[8m ha:////<base64> ESC[0m), hidden but copyable;
+    # skip=1 drops the first (cut-off) line when starting mid-log
+    if api -D "$hdr" "${b}logText/progressiveText?start=$start" |
+         sed -u -E $'s/\e\\[8mha:[^\e]*\e\\[0m//g' | { if (( skip )); then sed -u 1d; else cat; fi; }
+       [[ ${PIPESTATUS[0]} -eq 0 ]]; then
+      fails=0 skip=0
+      size=$(hdr_val "$hdr" x-text-size); [[ -n "$size" ]] && start=$size
+      tr -d '\r' < "$hdr" | grep -qi '^x-more-data: *true' || return 0
+    else
+      (( ++fails > 10 )) && { echo "${C_RED}lost the log stream (10 failed requests)${C_OFF}"; return 1; }
+    fi
+    sleep 2
+  done
+}
+
+# preview pane: tail + live stream, then the result line
+stream_preview() {
+  local b=${1%/}/ res
+  stream_log "$b" 30000 2>/dev/null || { echo "(no log)"; return; }
+  res=$(api "${b}api/json?tree=result" 2>/dev/null | jq -r '.result // "?"')
+  case "$res" in SUCCESS) echo $'\n'"${C_GRN}✔ SUCCESS${C_OFF}" ;; FAILURE) echo $'\n'"${C_RED}✘ FAILURE${C_OFF}" ;;
+                 *) echo $'\n'"${C_DIM}■ $res${C_OFF}" ;; esac
+}
+
+follow() {   # follow BUILD_URL — streams the log, then prints the result
+  local b=${1%/}/ info res tag name
+  info=$(api "${b}api/json?tree=fullDisplayName" | jq -r .fullDisplayName) && [[ -n "$info" ]] ||
+    { echo "${C_ORG}No build at ${b} (job never built, or the build was deleted).${C_OFF}"; return 1; }
+  name=${info##*» }
+  [[ -n "${TMUX:-}" && -n "${JF_WINDOW:-}" ]] && tmux rename-window -t "$TMUX_PANE" "◐ ${name:0:30}" 2>/dev/null
+  printf '%s%s── %s%s\n%s%s%s\n\n' "$C_PUR" "$C_BOLD" "$info" "$C_OFF" "$C_DIM" "${b}console" "$C_OFF"
+  stream_log "$b"
+  res=$(api "${b}api/json?tree=result,duration" | jqn '"\(.result // "?")\t\(.duration|dur)"')
+  case "${res%%$'\t'*}" in
+    SUCCESS) tag="${C_GRN}✔ SUCCESS" ;; FAILURE) tag="${C_RED}✘ FAILURE" ;;
+    UNSTABLE) tag="${C_YEL}▲ UNSTABLE" ;; *) tag="${C_DIM}■ ${res%%$'\t'*}" ;;
+  esac
+  printf '\n%s%s%s  %s  (%s)\n' "$C_BOLD" "$tag" "$C_OFF" "$info" "${res#*$'\t'}"
+  if [[ -n "${TMUX:-}" ]]; then
+    [[ -n "${JF_WINDOW:-}" ]] && tmux rename-window -t "$TMUX_PANE" "$(case "${res%%$'\t'*}" in SUCCESS) echo ✔;; FAILURE) echo ✘;; *) echo ■;; esac) ${name:0:30}" 2>/dev/null
+    tmux display-message "Jenkins: $info → ${res%%$'\t'*}" 2>/dev/null
+  fi
+  printf '\a'     # bell: the tab gets flagged if you are in another window
+}
+
+view_console() {   # full log in less, from the end
+  local log
+  if ! log=$(api "${1%/}/consoleText"); then
+    echo "${C_ORG}No console log: this job has no build there yet (never built?).${C_OFF}"; pause; return
+  fi
+  less -R +G <<<"$log"
+}
+
+# follow here, or in a new tmux window when -w
+watch_build() {
+  if [[ -n "$WINDOW" && -n "${TMUX:-}" ]]; then
+    tmux new-window -n "◐ jenkins" "JF_WINDOW=1 '$self' follow '$1'; echo; read -rp 'Enter = close · l + Enter = full log in less ' a; [ \"\$a\" = l ] && '$self' _console '$1'"
+  else
+    JF_WINDOW= follow "$1"; pause
+  fi
+}
+
+#--------------------------------------------------------------------------
+# run: prompt parameters, confirm, trigger, wait for the queue
+#--------------------------------------------------------------------------
+NAMES=() VALUES=()
+
+# prompt_params DEFS_JSON [PREV_JSON]   fills NAMES/VALUES; returns 1 on Esc
+prompt_params() {
+  local defs=$1 prev=${2:-'{}'} n i cls name def desc choices v tmp
+  NAMES=() VALUES=()
+  n=$(jq length <<<"$defs")
+  for ((i = 0; i < n; i++)); do
+    IFS=$'\t' read -r cls name < <(jq -r ".[$i] | [(._class|split(\".\")|last), .name] | @tsv" <<<"$defs")
+    desc=$(jq -r ".[$i].description // \"\" | gsub(\"<[^>]*>\";\"\") | gsub(\"\\\\s+\";\" \") | .[0:200]" <<<"$defs")
+    def=$(jq -r --arg n "$name" --argjson p "$prev" '(if $p | has($n) then $p[$n] else .['"$i"'].defaultParameterValue.value end) | if . == null then "" else tostring end' <<<"$defs")
+    case "$cls" in
+      ParameterSeparatorDefinition)
+        printf '\n%s── %s ──%s\n' "$C_PUR" "$name" "$C_OFF"; continue ;;
+      BooleanParameterDefinition)
+        v=$( { [[ "$def" == true ]] && printf 'true\nfalse\n' || printf 'false\ntrue\n'; } |
+             fz --height=6 --prompt "$name ❯ " --header "${desc:-boolean} · default $def") || return 1 ;;
+      ChoiceParameterDefinition)
+        choices=$(jq -r ".[$i].choices[]" <<<"$defs")
+        # previous value first (rerun), then the rest in Jenkins order (first = default)
+        v=$( { grep -Fx -- "$def" <<<"$choices"; grep -Fxv -- "$def" <<<"$choices"; } |
+             fz --height=~40% --prompt "$name ❯ " --header "${desc:-choice}") || return 1 ;;
+      TextParameterDefinition)
+        tmp=$(mktemp --suffix=.txt); printf '%s' "$def" > "$tmp"
+        printf '%s%s%s (multi-line: opens %s; save + quit to continue)\n' "$C_BOLD" "$name" "$C_OFF" "${EDITOR:-nvim}"
+        [[ -n "$desc" ]] && echo "  $C_DIM$desc$C_OFF"
+        read -rp "  Enter = edit · e = keep as is · Esc/q = cancel " a </dev/tty
+        [[ "$a" == q ]] && { rm -f "$tmp"; return 1; }
+        [[ "$a" != e ]] && "${EDITOR:-nvim}" "$tmp" </dev/tty >/dev/tty
+        v=$(cat "$tmp"); rm -f "$tmp" ;;
+      *)  # String, Password, Credentials, anything else: one line, default editable
+        [[ -n "$desc" ]] && echo "  $C_DIM$desc$C_OFF"
+        IFS= read -e -r -p "$C_BOLD$name$C_OFF: " -i "$def" v </dev/tty || return 1 ;;
+    esac
+    [[ "$cls" =~ Boolean|Choice ]] && printf '%s%s%s: %s\n' "$C_BOLD" "$name" "$C_OFF" "$v"
+    NAMES+=("$name") VALUES+=("$v")
+  done
+}
+
+is_prod() {   # $1 = job path; uses NAMES/VALUES
+  local i n v
+  [[ "${1,,}" == *prod* ]] && return 0
+  for i in "${!NAMES[@]}"; do
+    n=${NAMES[i]} v=${VALUES[i]}
+    [[ "$n" =~ ^(CONFIRM_PRODUCTION|IS_PROD|PROD_CONFIRMATION)$ && "$v" == true ]] && return 0
+    [[ "${n,,}" =~ ^(env|env_name|environment|aws_profile|target)$ && "${v,,}" == *prod* ]] && return 0
+  done
+  return 1
+}
+
+summary() {   # $1 = job path
+  local i
+  printf '\n%s%s▶ %s%s\n' "$C_PUR" "$C_BOLD" "$1" "$C_OFF"
+  for i in "${!NAMES[@]}"; do
+    printf '  %-34s %s\n' "${NAMES[i]}" "$(sed '2,$s/^/                                     /' <<<"${VALUES[i]}")"
+  done
+  [[ ${#NAMES[@]} -eq 0 ]] && echo "  (no parameters)"
+}
+
+# confirm JOB [allow_edit] → 0 run · 1 cancel · 2 edit
+confirm() {
+  local a hint="y = run · N = cancel"
+  [[ -n "${2:-}" ]] && hint="y = run · e = edit values · N = cancel"
+  if is_prod "$1"; then
+    printf '\n%s%s  PRODUCTION  %s  type %syes%s to run (%s)\n' $'\e[48;2;'"${TM_RED_RGB:-255;85;85}"'m' $'\e[38;2;'"${TM_BG_RGB:-40;42;54}"'m' "$C_OFF" "$C_BOLD" "$C_OFF" "${hint#y = run · }"
+    read -rp "  ❯ " a </dev/tty
+    [[ "$a" == yes ]] && return 0
+  else
+    read -rp $'\n'"  Run it? ($hint) ❯ " a </dev/tty
+    [[ "${a,,}" == y || "${a,,}" == yes ]] && return 0
+  fi
+  [[ -n "${2:-}" && "${a,,}" == e ]] && return 2
+  echo "  cancelled"; return 1
+}
+
+trigger() {   # $1 = job path; uses NAMES/VALUES; prints the build URL once it starts
+  local u q b hdr i args=() why last="" qfail=0
+  u=$(job_url "$1"); hdr=$(mktemp)
+  for i in "${!NAMES[@]}"; do args+=(--data-urlencode "${NAMES[i]}=${VALUES[i]}"); done
+  local ep=build code; [[ ${#NAMES[@]} -gt 0 ]] && ep=buildWithParameters
+  code=$(curl -gs --max-time 30 -K <(printf 'user = "%s:%s"\n' "$JENKINS_USER" "$JENKINS_TOKEN") \
+         -X POST -D "$hdr" -o "$hdr.body" -w '%{http_code}' "${args[@]}" "$u/$ep")
+  if [[ "$code" != 2* ]]; then
+    case "$code" in
+      400) echo "${C_RED}Jenkins rejected the parameters (HTTP 400).${C_OFF}" >&2 ;;
+      403) echo "${C_RED}No permission to build this job (HTTP 403).${C_OFF}" >&2 ;;
+      404) echo "${C_RED}Job not found (HTTP 404) — renamed or deleted? Ctrl-u refreshes the list.${C_OFF}" >&2 ;;
+      409) echo "${C_RED}Job is disabled (HTTP 409).${C_OFF}" >&2 ;;
+      000) echo "${C_RED}Cannot reach Jenkins.${C_OFF}" >&2 ;;
+      *)   echo "${C_RED}Trigger failed (HTTP $code).${C_OFF}" >&2 ;;
+    esac
+    [[ "$code" == 400 || "$code" == 5* ]] &&   # these carry Jenkins' own message
+      sed -e 's/<[^>]*>//g' "$hdr.body" 2>/dev/null | grep -v '^\s*$' | grep -v '[{}]' | head -4 | cut -c1-160 | sed 's/^/  /' >&2
+    rm -f "$hdr" "$hdr.body"; return 1
+  fi
+  rm -f "$hdr.body"
+  q=$(tr -d '\r' < "$hdr" | awk -F': *' 'tolower($1) == "location" {print $2}'); rm -f "$hdr"
+  [[ -z "$q" ]] && { echo "${C_RED}no queue item returned${C_OFF}" >&2; return 1; }
+  echo "  ${C_GRN}queued${C_OFF} ${C_DIM}${q}${C_OFF}" >&2
+  while :; do   # wait for the queue item to become a build (Ctrl-c to stop waiting)
+    b="" why=""
+    if ! IFS=$'\t' read -r b why < <(api "${q%/}/api/json?tree=executable[url],why,cancelled" |
+                               jq -r '[(.executable.url // ""), (if .cancelled then "cancelled" else (.why // "") end)] | @tsv'); then
+      (( ++qfail >= 5 )) && { echo "${C_RED}lost track of the queue item; see Alt-r (running) or the job's builds${C_OFF}" >&2; return 1; }
+      sleep 2; continue
+    fi
+    qfail=0
+    [[ -n "${b:-}" ]] && { echo "$b"; return 0; }
+    [[ "${why:-}" == cancelled ]] && { echo "${C_RED}cancelled in the queue${C_OFF}" >&2; return 1; }
+    [[ -n "${why:-}" && "$why" != "$last" ]] && { echo "  ${C_DIM}waiting: $why${C_OFF}" >&2; last=$why; }
+    sleep 1
+  done
+}
+
+param_defs() {   # $1 = job path → JSON array of parameter definitions
+  api "$(job_url "$1")/api/json?tree=property[parameterDefinitions[_class,name,description,choices,defaultParameterValue[value]]]" |
+    jq -c '[.property[]?.parameterDefinitions[]?]'
+}
+
+run_job() {   # run_job PATH [PREV_BUILD_URL]
+  local path=$1 prev_url=${2:-} defs prev='{}' rc b
+  defs=$(param_defs "$path") || { echo "cannot read $path"; pause; return; }
+  if [[ -n "$prev_url" ]]; then
+    prev=$(api "${prev_url%/}/api/json?tree=actions[parameters[name,value]]" |
+           jq -c '[.actions[]?.parameters[]? | select(.value != null) | {(.name): .value}] | add // {}')
+    # rerun: start from the previous values, confirm once; e = walk through them
+    mapfile -t NAMES  < <(jq -r --argjson p "$prev" '.[] | select((._class|test("Separator"))|not) | .name' <<<"$defs")
+    VALUES=(); for n in "${NAMES[@]}"; do
+      VALUES+=("$(jq -r --arg n "$n" --argjson p "$prev" '(if $p | has($n) then $p[$n] else (.[] | select(.name == $n) | .defaultParameterValue.value) end) | if . == null then "" else tostring end' <<<"$defs")")
+    done
+    clear; echo "${C_DIM}Rerun with the values of ${prev_url}${C_OFF}"
+    summary "$path"; confirm "$path" edit; rc=$?
+    [[ $rc -eq 1 ]] && { pause; return; }
+    [[ $rc -eq 2 ]] && { clear; prompt_params "$defs" "$prev" || return; summary "$path"; confirm "$path" || { pause; return; }; }
+  else
+    clear; printf '%s%s%s\n' "$C_BOLD" "$path" "$C_OFF"
+    prompt_params "$defs" || return
+    summary "$path"; confirm "$path" || { pause; return; }
+  fi
+  b=$(trigger "$path") || { pause; return; }
+  if [[ $AUTO_WATCH == on ]]; then
+    watch_build "$b"
+    [[ -n "$WINDOW" ]] && exit 0    # popup: close it, the log window is now in front
+  else
+    echo "  ${C_GRN}started${C_OFF} $b"
+    watch_it "$b" >/dev/null
+    echo "  ${C_DIM}auto-watch is off (Alt-w): it is in the bar's 󰈈 watches instead (Alt+W lists them)${C_OFF}"
+    pause
+  fi
+}
+
+#--------------------------------------------------------------------------
+# pickers
+#--------------------------------------------------------------------------
+builds_menu() {   # builds_menu JOB_PATH
+  local out key line url
+  if [[ -z "$(list_builds "$1" | head -1)" ]]; then
+    echo "${C_ORG}$1 has no builds yet.${C_OFF}"; pause; return
+  fi
+  while :; do
+    out=$(list_builds "$1" | fz -d $'\t' --with-nth 2 --expect=ctrl-f,ctrl-r,ctrl-x,alt-c,alt-v \
+      --prompt " $1 ❯ " --header 'Enter console · Ctrl-f follow · Ctrl-r rerun with these params · Ctrl-x abort · Alt-c ✻ Claude · Alt-v watch in the bar · Esc back' \
+      --preview "'$self' _stream {1}" --preview-window 'down,55%,follow') || return
+    key=$(head -1 <<<"$out"); line=$(sed -n 2p <<<"$out"); url=${line%%$'\t'*}
+    [[ -z "$url" ]] && return
+    case "$key" in
+      ctrl-f) watch_build "$url"; [[ -n "$WINDOW" ]] && exit 0 ;;
+      ctrl-r) run_job "$1" "$url" ;;
+      ctrl-x) abort_build "$url" ;;
+      alt-c)  ask_claude "$url" && exit 0 ;;
+      alt-v)  watch_it "$url" ;;
+      *)      view_console "$url" ;;
+    esac
+  done
+}
+
+ask_claude() {   # build URL → claude-ask with result, parameters and the console tail
+  local url=${1%/} info res
+  info=$(api "$url/api/json?tree=fullDisplayName,result,building,duration,timestamp,actions[parameters[name,value]]") ||
+    { echo "${C_ORG}cannot read $url${C_OFF}"; pause; return 1; }
+  res=$(jq -r 'if .building then "is still running" else "finished: \(.result // "?")" end' <<<"$info")
+  { echo "Build: $url/"
+    jq -r '"Name: \(.fullDisplayName)", "Started: \(.timestamp / 1000 | strflocaltime("%Y-%m-%d %H:%M:%S"))",
+           "Result: \(.result // "running")", "Duration: \(.duration / 1000 | floor)s", "Parameters:",
+           (.actions[]? | .parameters[]? | "  \(.name) = \(.value)")' <<<"$info"
+    echo; echo "Console (last 300 lines):"
+    api "$url/consoleText" 2>/dev/null | tail -n 300
+  } | "${self%/*}/claude-ask" -k jenkins -n "$(jq -r '.fullDisplayName | split(" » ") | last' <<<"$info")" "This Jenkins build $res. $(
+      case $res in
+        *SUCCESS*) echo "Summarise what it did and flag anything unusual (warnings, retries, slow steps, skipped stages)." ;;
+        *running*) echo "From the console so far, say what it is doing and whether it looks stuck, and why." ;;
+        *)         echo "From the console, find the step that failed, the root cause and the likely fix." ;;
+      esac) Read-only: do not rerun, abort or change anything."
+}
+
+abort_build() {
+  local a; read -rp "Abort ${1}? [y/N] " a </dev/tty
+  [[ "${a,,}" == y ]] && api -X POST -o /dev/null "${1%/}/stop" && echo "${C_ORG}abort sent${C_OFF}" && sleep 1
+}
+
+#--------------------------------------------------------------------------
+# combined view: running / queued builds pinned on top, every job below,
+# refreshed by itself when a build starts, finishes or leaves the queue
+#--------------------------------------------------------------------------
+list_combined() {   # kind<TAB>id<TAB>display   (jobs come from $JF_JOBS_CACHE)
+  list_running
+  if [[ -r "${JF_JOBS_CACHE:-}" ]]; then sed 's/^/job\t/' "$JF_JOBS_CACHE"; else list_jobs | sed 's/^/job\t/'; fi
+}
+
+preview_combined() {   # kind id
+  case "$1" in
+    build) stream_preview "$2" ;;
+    queue) api "$JENKINS_URL/queue/item/$2/api/json?tree=why,task[name]" 2>/dev/null |
+             jq -r '"queued: \(.task.name)\n\n\(.why // "waiting for an executor")"' ;;
+    job)   preview_job "$2" ;;
+  esac
+}
+
+# Background refresher. fzf listens on a random localhost port (secret API key
+# required, so other users on the box can't drive it). Every 4 s it compares the
+# running/queued set; only when that changes it reloads the list and puts the
+# cursor back on the row you were on.
+refresher() {   # port key
+  local u="http://127.0.0.1:$1" A=(-s -m 3 -H "X-API-Key: $2") last cur st id i n fails=0
+  last=$(list_running | cut -f1,2)
+  while sleep 4; do
+    if ! st=$(curl "${A[@]}" "$u?limit=0"); then (( ++fails > 3 )) && return; continue; fi
+    fails=0
+    cur=$(list_running | cut -f1,2)
+    [[ "$cur" == "$last" ]] && continue
+    last=$cur
+    id=$(jq -r '.current.text // ""' <<<"$st" | cut -f1,2)
+    curl "${A[@]}" -X POST "$u" -d "reload-sync('$self' _combined)" >/dev/null || continue
+    for n in 1 2 3 4 5 6 7 8 9 10; do
+      sleep 0.2
+      st=$(curl "${A[@]}" "$u?limit=2000") && [[ $(jq -r .reading <<<"$st") == false ]] && break
+    done
+    i=$(jq --arg id "$id" '[.matches[].text | split("\t")[0:2] | join("\t")] | index($id) // empty' <<<"$st" 2>/dev/null)
+    [[ -n "$i" ]] && curl "${A[@]}" -X POST "$u" -d "pos($((i + 1)))" >/dev/null
+  done
+}
+
+combined_menu() {
+  local out key line kind id port apikey rpid rc
+  JF_JOBS_CACHE=$(mktemp); export JF_JOBS_CACHE
+  trap 'rm -f "$JF_JOBS_CACHE"; [[ -n "${rpid:-}" ]] && kill "$rpid" 2>/dev/null' EXIT
+  list_jobs > "$JF_JOBS_CACHE"
+  while :; do
+    port=$(shuf -i 20000-60999 -n 1); apikey=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    refresher "$port" "$apikey" & rpid=$!
+    out=$(list_combined | FZF_API_KEY=$apikey fz --listen-unsafe="127.0.0.1:$port" -d $'\t' --with-nth 3 \
+      --expect=ctrl-x,ctrl-r,ctrl-b,ctrl-l,ctrl-y,alt-c,alt-w,alt-v \
+      --bind "ctrl-u:execute-silent('$self' _list > '$JF_JOBS_CACHE')+reload('$self' _combined)" \
+      --prompt ' Jenkins ❯ ' \
+      --header "◐ running / … queued on top (auto-refresh) · Enter run job / follow build · C-x abort/cancel
+C-r rerun last · C-b builds · C-l last console · C-y copy URL · A-c ✻ Claude · A-v watch in the bar · C-u refresh · A-w auto-watch: $( [[ $AUTO_WATCH == on ]] && echo "${C_GRN}ON${C_OFF}" || echo "${C_RED}OFF${C_OFF}" )" \
+      --preview "'$self' _cpreview {1} {2}" --preview-window 'right,50%,wrap,follow'); rc=$?
+    kill "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null; rpid=""
+    (( rc == 0 )) || return 0
+    key=$(head -1 <<<"$out"); line=$(sed -n 2p <<<"$out")
+    kind=$(cut -f1 <<<"$line"); id=$(cut -f2 <<<"$line")
+    [[ "$key" == alt-w ]] && { toggle_watch; continue; }
+    [[ -n "$id" ]] || return 0
+    case "$kind:$key" in
+      build:ctrl-x) abort_build "$id" ;;
+      build:alt-c)  ask_claude "$id" && exit 0 ;;
+      build:alt-v)  watch_it "$id" ;;
+      job:alt-v)    local lb; lb=$(api "$(job_url "$id")/lastBuild/api/json?tree=url" 2>/dev/null | jq -r '.url // empty')
+                    if [[ -n $lb ]]; then watch_it "$lb"; else echo "${C_ORG}$id has no build to watch.${C_OFF}"; sleep 1.5; fi ;;
+      job:alt-c)    ask_claude "$(job_url "$id")/lastBuild" && exit 0 ;;
+      queue:ctrl-x) api -X POST -o /dev/null "$JENKINS_URL/queue/cancelItem?id=$id"; echo "cancelled"; sleep 1 ;;
+      build:*)      watch_build "$id"; [[ -n "$WINDOW" ]] && exit 0 ;;
+      queue:*)      ;;
+      job:ctrl-r)   local last; last=$(api "$(job_url "$id")/lastBuild/api/json?tree=url" 2>/dev/null | jq -r .url)
+                    if [[ -n "$last" && "$last" != null ]]; then run_job "$id" "$last"; else echo "${C_ORG}$id has no previous build to rerun.${C_OFF}"; sleep 1.5; fi ;;
+      job:ctrl-b)   builds_menu "$id" ;;
+      job:ctrl-l)   view_console "$(job_url "$id")/lastBuild" ;;
+      job:ctrl-y)   local u; u=$(job_url "$id")/
+                    if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -- "$u"; tmux display-message "copied $u"; else echo "$u"; sleep 2; fi ;;
+      job:ctrl-x)   ;;
+      job:*)        run_job "$id" ;;
+    esac
+    list_jobs > "$JF_JOBS_CACHE"   # a run changes job status / last-build columns
+  done
+}
+
+running_menu() {
+  local out key line kind id
+  while :; do
+    out=$(list_running | fz -d $'\t' --with-nth 3 --expect=ctrl-x,alt-v \
+      --bind "ctrl-u:reload('$self' _running)" \
+      --prompt ' running ❯ ' --header 'Enter follow · Ctrl-x abort / cancel · Alt-v watch in the bar · Ctrl-u refresh · Esc back' \
+      --preview "[ {1} = build ] && '$self' _stream {2} || echo 'queued — waiting for an executor'" \
+      --preview-window 'down,60%,follow') || return
+    key=$(head -1 <<<"$out"); line=$(sed -n 2p <<<"$out")
+    kind=$(cut -f1 <<<"$line"); id=$(cut -f2 <<<"$line")
+    [[ -z "$id" ]] && return
+    if [[ "$key" == alt-v ]]; then
+      [[ "$kind" == build ]] && watch_it "$id"
+    elif [[ "$key" == ctrl-x ]]; then
+      if [[ "$kind" == queue ]]; then api -X POST -o /dev/null "$JENKINS_URL/queue/cancelItem?id=$id"; echo "cancelled"; sleep 1
+      else abort_build "$id"; fi
+    elif [[ "$kind" == build ]]; then
+      watch_build "$id"; [[ -n "$WINDOW" ]] && exit 0
+    fi
+  done
+}
+
+jobs_menu() {
+  local out key line path
+  while :; do
+    out=$(list_jobs | fz -d $'\t' --with-nth 2 --expect=ctrl-r,ctrl-b,ctrl-l,ctrl-y,alt-c,alt-r,alt-w \
+      --bind "ctrl-u:reload('$self' _list)" \
+      --prompt ' Jenkins ❯ ' \
+      --header "Enter run · C-r rerun last · C-b builds · C-l last console · C-y copy URL · A-c ✻ Claude · A-r running · C-u refresh
+A-w auto-watch after run: $( [[ $AUTO_WATCH == on ]] && echo "${C_GRN}ON${C_OFF}" || echo "${C_RED}OFF${C_OFF}" )" \
+      --preview "'$self' _preview {1}" --preview-window 'right,45%,wrap') || return 0
+    key=$(head -1 <<<"$out"); line=$(sed -n 2p <<<"$out"); path=${line%%$'\t'*}
+    [[ -z "$path" && "$key" != alt-[rw] ]] && return 0
+    case "$key" in
+      ctrl-r) local last; last=$(api "$(job_url "$path")/lastBuild/api/json?tree=url" 2>/dev/null | jq -r .url)
+              if [[ -n "$last" && "$last" != null ]]; then run_job "$path" "$last"; else echo "${C_ORG}$path has no previous build to rerun.${C_OFF}"; sleep 1.5; fi ;;
+      ctrl-b) builds_menu "$path" ;;
+      ctrl-l) view_console "$(job_url "$path")/lastBuild" ;;
+      alt-c)  ask_claude "$(job_url "$path")/lastBuild" && exit 0 ;;
+      ctrl-y) local u; u=$(job_url "$path")/
+              if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -- "$u"; tmux display-message "copied $u"; else echo "$u"; sleep 2; fi ;;
+      alt-r)  running_menu ;;
+      alt-w)  toggle_watch ;;
+      *)      run_job "$path" ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+WINDOW=""
+SETTINGS="$HOME/.config/jenkins-fzf/settings"
+AUTO_WATCH=on
+[[ -r "$SETTINGS" ]] && grep -q '^AUTO_WATCH=off' "$SETTINGS" && AUTO_WATCH=off
+toggle_watch() {
+  [[ $AUTO_WATCH == on ]] && AUTO_WATCH=off || AUTO_WATCH=on
+  mkdir -p "${SETTINGS%/*}" && { grep -v '^AUTO_WATCH=' "$SETTINGS" 2>/dev/null; echo "AUTO_WATCH=$AUTO_WATCH"; } > "$SETTINGS.tmp" &&
+    mv "$SETTINGS.tmp" "$SETTINGS"
+}
+case "${1:-}" in
+  _check)   j=$(api "$JENKINS_URL/me/api/json?tree=fullName,id") || { echo "login rejected or $JENKINS_URL unreachable (check $CRED_FILE / VPN)" >&2; exit 1; }   # tm-doctor
+            jq -r '"\(.fullName) (\(.id))"' <<<"$j" ;;
+  _list)    list_jobs ;;
+  _events)  events "${2:?since}" "${3:-$(date +%s)}" ;;
+  _preview) preview_job "$2" ;;
+  _running) list_running ;;
+  _tail)    api "${2%/}/consoleText" 2>/dev/null | tail -n 200 ;;
+  _stream)  stream_preview "$2" ;;
+  _combined) list_combined ;;
+  _cpreview) preview_combined "$2" "$3" ;;
+  _console) view_console "$2" ;;
+  follow)   follow "${2:?build URL}" ;;
+  _state)   build_state "${2:?build URL}" ;;   # tm-watch
+  -l)       list_jobs | cut -f2 ;;
+  -h|--help) sed -n '2,34p' "$self" | sed 's/^# \{0,1\}//' ;;
+  *)
+    mode=jobs
+    for a in "$@"; do
+      case "$a" in
+        -w) WINDOW=1 ;;
+        -r) mode=running ;;
+        -c) mode=combined ;;
+        *)  die "unknown option $a (see -h)" ;;
+      esac
+    done
+    command -v fzf >/dev/null && command -v jq >/dev/null || die "needs fzf and jq"
+    check_login
+    case $mode in running) running_menu ;; combined) combined_menu ;; *) jobs_menu ;; esac ;;
+esac

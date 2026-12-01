@@ -1,0 +1,141 @@
+#!/usr/bin/env bash
+# bconn-fzf — fzf front end for bastion connections (same actions as
+# /usr/local/bin/bconn, which is left untouched).
+#
+#   bconn-fzf          pick a bastion, then an action; runs here
+#   bconn-fzf -w       same, but the action opens in a new tmux window
+#                      (how the Alt+m menu / popup uses it)
+#   bconn-fzf -l       list bastions (name, user@host, key) and exit
+#
+# Bastion list: $BCONN_CSV (default /opt/shared/bconn/bastions.csv)
+#   name,hostname,user,keyfile      (header line skipped)
+# In the pickers: Enter = choose, Esc = back / quit, type to filter.
+# Actions: SSH · k9s · sftp (local dir ~/Downloads) · deployment info
+#          · SSH to an etcd / control-plane / worker node (node list fetched
+#            from the bastion, picked in fzf).
+set -u
+
+CSV_FILE="${BCONN_CSV:-/opt/shared/bconn/bastions.csv}"
+self=$(readlink -f "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme) override the Dracula defaults above
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+die() { echo "bconn-fzf: $*" >&2; exit 1; }
+pause() { read -rp "Press Enter to continue..." _; }
+fz() { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+
+[[ -r "$CSV_FILE" ]] || die "cannot read $CSV_FILE"
+
+# name<TAB>host<TAB>user<TAB>key  (key with ~ expanded)
+bastions() {
+  tail -n +2 "$CSV_FILE" | awk -F, -v home="$HOME" 'NF >= 3 && $1 != "" {
+      key = $4; sub(/^~/, home, key); gsub(/\r/, "", key)
+      printf "%s\t%s\t%s\t%s\n", $1, $2, $3, key }'
+}
+
+lookup() {  # name -> sets host user key
+  local line
+  line=$(bastions | awk -F'\t' -v n="$1" '$1 == n {print; exit}')
+  [[ -n "$line" ]] || die "no bastion named '$1' in $CSV_FILE"
+  IFS=$'\t' read -r _ host user key <<<"$line"
+}
+
+ACTIONS=$'ssh\tSSH session
+k9s\tk9s on the bastion
+sftp\tsftp (local dir ~/Downloads)
+deploy\tDeployment info: versions, deployments, statefulsets, ingresses
+etcd\tSSH to an etcd node
+cp\tSSH to a control-plane node
+workers\tSSH to a worker node'
+
+# ---- actions (remote commands copied verbatim from bconn) -----------------
+node_ssh() {  # type-name remote-cmd
+  local kind=$1 cmd=$2 out pick target
+  echo "Fetching $kind nodes from $name..."
+  out=$(ssh -i "$key" "$user@$host" "$cmd" 2>/dev/null | grep -E 'awssh[[:space:]]+')
+  if [[ -z "$out" ]]; then echo "No $kind nodes found."; pause; return; fi
+  # label<TAB>awssh target: "name [i-..] (ip)" when parseable, else the raw line
+  pick=$(while IFS= read -r l; do
+      t=$(sed -E 's/.*awssh[[:space:]]+//' <<<"$l")
+      n=$(awk '{print $1}' <<<"$l")
+      id=$(grep -oE '\[i-[a-f0-9]+\]' <<<"$l" | tr -d '[]')
+      ip=$(grep -oE 'ip-[0-9]+-[0-9]+-[0-9]+-[0-9]+' <<<"$t" | sed 's/^ip-//; s/-/./g')
+      if [[ -n "$n" && -n "$id" && -n "$ip" ]]; then lab="$n [$id] ($ip)"; else lab=$l; fi
+      printf '%s\t%s\n' "$lab" "$t"
+    done <<<"$out" | fz -d $'\t' --with-nth 1 --prompt " $name · $kind ❯ " --header 'Enter = SSH via the bastion · Esc = back')
+  [[ -n "$pick" ]] || return
+  target=$(cut -f2 <<<"$pick")
+  echo "Connecting to $(cut -f1 <<<"$pick")..."
+  ssh -i "$key" "$user@$host" -t "bash -ic 'awssh $target'"
+}
+
+run_action() {
+  case "$1" in
+    ssh)  ssh -i "$key" "$user@$host" ;;
+    k9s)  ssh -i "$key" "$user@$host" -t k9s ;;
+    sftp)
+      mkdir -p ~/Downloads && cd ~/Downloads || return
+      echo "SFTP to $name — local ~/Downloads, remote ~"
+      echo "  ls/lls · cd/lcd <dir> · get/put <file> · pwd/lpwd · exit"
+      sftp -i "$key" "$user@$host" ;;
+    deploy)
+      ssh -i "$key" "$user@$host" -t "
+        echo '=== Deployment Versions ===';
+        kubectl get secret deployment-information -o jsonpath='{.data.value}' -n kube-system 2>/dev/null | base64 --decode | python3 -c 'import json,sys; d=json.load(sys.stdin); print(\"Cloud Deploy Version:\", d.get(\"cloud-deploy-version\",\"N/A\")); print(\"Config Commit:\", d.get(\"config-commit\",\"N/A\")); print(\"Config Repository:\", d.get(\"config-repository\",\"N/A\"))' 2>/dev/null || echo 'Deployment information not available';
+        echo '';
+        echo '=== Deployments ===';
+        kubectl get deployments -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,READY:.status.readyReplicas,DESIRED:.spec.replicas' --no-headers | awk '{printf \"%-20s %-40s %s/%s\n\", \$1, \$2, (\$3 ? \$3 : 0), \$4}';
+        echo '';
+        echo '=== StatefulSets ===';
+        kubectl get statefulsets -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,READY:.status.readyReplicas,DESIRED:.spec.replicas' --no-headers | awk '{printf \"%-20s %-40s %s/%s\n\", \$1, \$2, (\$3 ? \$3 : 0), \$4}';
+        echo '';
+        echo '=== Ingresses ===';
+        kubectl get ingresses -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,HOSTS:.spec.rules[*].host,ADDRESS:.status.loadBalancer.ingress[0].hostname' --no-headers | awk '{hosts=\$3; if(length(hosts)>60) hosts=substr(hosts,1,57)\"...\"; printf \"%-15s %-40s %-60s %s\n\", \$1, \$2, hosts, \$4}';
+        echo '';
+        read -p 'Press Enter to continue...'
+      " ;;
+    etcd)    node_ssh "etcd" "get-etcd" ;;
+    cp)      node_ssh "control plane" "get-cp" ;;
+    workers) node_ssh "worker" "get-workers" ;;
+    *) die "unknown action '$1'" ;;
+  esac
+}
+
+# ---- pickers ----------------------------------------------------------------
+pick_bastion() {
+  bastions | fz -d $'\t' --with-nth 1 --prompt ' bastion ❯ ' \
+      --header 'Enter = choose · Esc = quit' \
+      --preview 'printf "\033[1;35m%s\033[0m\n\n  host  %s\n  user  %s\n  key   %s\n" {1} {2} {3} {4}; if [ -r {4} ]; then printf "        \033[32m✓ readable\033[0m\n"; else printf "        \033[31m✗ missing or unreadable\033[0m\n"; fi' \
+      --preview-window 'right,45%,border-left' | cut -f1
+}
+
+pick_action() {
+  fz -d $'\t' --with-nth 2 --prompt " $name ❯ " \
+      --header "$user@$host · Enter = run · Esc = back to bastions" <<<"$ACTIONS" | cut -f1
+}
+
+# ---- main -------------------------------------------------------------------
+new_window=false
+case "${1:-}" in
+  -l) bastions | awk -F'\t' '{printf "%-28s %s@%s  %s\n", $1, $3, $2, $4}'; exit ;;
+  -w) new_window=true ;;
+  --run) name=$2; lookup "$name"; [[ -r "$key" ]] || echo "Warning: SSH key not readable: $key"
+         run_action "$3"; exit ;;
+  -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit ;;
+esac
+
+while true; do
+  name=$(pick_bastion); [[ -n "$name" ]] || exit 0
+  lookup "$name"
+  while true; do
+    action=$(pick_action); [[ -n "$action" ]] || break
+    if $new_window && [[ -n "${TMUX:-}" ]]; then
+      tmux new-window -n "$(tr -c 'A-Za-z0-9_-' '_' <<<"$name" | sed 's/_*$//'):$action" \
+        "$(printf '%q --run %q %q' "$self" "$name" "$action"); echo; read -rp 'Done — press Enter to close' _"
+      exit 0
+    fi
+    [[ -r "$key" ]] || echo "Warning: SSH key not readable: $key"
+    run_action "$action"
+  done
+done

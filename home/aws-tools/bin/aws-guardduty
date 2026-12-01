@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# aws-guardduty — GuardDuty findings, highest severity first.
+#
+# Usage:
+#   aws-guardduty [-A] [-a] [-m SEV]
+#     -A       every enabled region (default: current region)
+#     -a       include archived findings
+#     -m SEV   minimum severity: 1-8.9 (default 1; 4 = medium+, 7 = high+)
+#
+# Picker: enter full finding JSON · ctrl-x archive selected findings (Tab marks)
+# Severity: HIGH ≥ 7 (red) · MEDIUM ≥ 4 (orange) · LOW
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+fetch_region() {  # region → findings JSON array on stdout
+    local r="$1" det ids crit
+    det="$(aws guardduty list-detectors --region "$r" --output text --query 'DetectorIds[0]' 2>/dev/null)"
+    [ -n "$det" ] && [ "$det" != None ] || { [ -z "$GD_ALL" ] && warn "GuardDuty is not enabled in $r"; echo '[]'; return; }
+    crit="{\"Criterion\":{\"severity\":{\"Gte\":${GD_MIN%%.*}}$([ -z "$GD_ARCH" ] && echo ',"service.archived":{"Eq":["false"]}')}}"
+    ids="$(aws guardduty list-findings --region "$r" --detector-id "$det" --finding-criteria "$crit" \
+            --sort-criteria AttributeName=severity,OrderBy=DESC --max-items 500 \
+            --query 'FindingIds' --output text 2>/dev/null | tr '\t' '\n' | grep -v '^None$')"
+    [ -n "$ids" ] || { echo '[]'; return; }
+    # get-findings takes 50 ids at a time
+    printf '%s\n' "$ids" | xargs -n 50 | while read -r batch; do
+        # shellcheck disable=SC2086
+        awsj guardduty get-findings --region "$r" --detector-id "$det" --finding-ids $batch | jq --arg det "$det" '.Findings | map(. + {DetectorId: $det})'
+    done | jq -s 'add // []'
+}
+
+src_findings() {
+    local regions="$AWS_REGION"
+    [ -n "$GD_ALL" ] && regions="$(awsfz_regions)"
+    for r in $regions; do fetch_region "$r"; done | jq -s 'add // [] | sort_by(-.Severity)' >"$AWSFZ_TMP/findings.json"
+    jqf -r '.[] | [.Id,
+        (.Severity | if . >= 7 then "HIGH \(.)" | red elif . >= 4 then "MED \(.)" | orange else "LOW \(.)" | dim end),
+        .Region, (.Service.Count // 1 | tostring), (.UpdatedAt | d), .Type,
+        (.Resource | (.InstanceDetails.InstanceId // .AccessKeyDetails.UserName // .S3BucketDetails[0].Name
+            // .EksClusterDetails.Name // .RdsDbInstanceDetails.DbInstanceIdentifier // .ResourceType // "-")),
+        (if .Service.Archived then "archived" | dim else "-" end),
+        (.Title | .[0:80])] | @tsv' "$AWSFZ_TMP/findings.json"
+}
+H_GD=$'SEVERITY\tREGION\tCOUNT\tUPDATED\tTYPE\tRESOURCE\tARCHIVED\tTITLE'
+
+fd() { jq --arg id "$1" '.[] | select(.Id == $id)' "$AWSFZ_TMP/findings.json"; }
+prev_finding() {
+    fd "$1" | jqf -r '"\(.Title | pink)\n", (.Description | dim), "",
+      ({Severity: .Severity, Type, Region, Account: .AccountId, Count: .Service.Count,
+        First: .Service.EventFirstSeen, Last: .Service.EventLastSeen, Archived: .Service.Archived,
+        ResourceType: .Resource.ResourceType,
+        Instance: (.Resource.InstanceDetails | if . then "\(.InstanceId) \(.InstanceType) \((.Tags // []) | map(select(.Key == "Name")) | .[0].Value // "")" else null end),
+        AccessKey: (.Resource.AccessKeyDetails | if . then "\(.AccessKeyId) \(.UserName) (\(.UserType))" else null end),
+        Action: .Service.Action.ActionType,
+        RemoteIP: (.Service.Action | (.NetworkConnectionAction.RemoteIpDetails // .AwsApiCallAction.RemoteIpDetails // .PortProbeAction.PortProbeDetails[0].RemoteIpDetails // .KubernetesApiCallAction.RemoteIpDetails)
+            | if . then "\(.IpAddressV4) \(.Organization.Org // "") \(.Country.CountryName // "")" else null end),
+        Api: (.Service.Action.AwsApiCallAction | if . then "\(.Api) via \(.ServiceName)" else null end),
+        LocalPort: .Service.Action.NetworkConnectionAction.LocalPortDetails.Port} | kv)'
+}
+
+archive() {
+    local by_det
+    by_det="$(for id in "${PICK_IDS[@]}"; do fd "$id" | jq -r '"\(.Region) \(.DetectorId) \(.Id)"'; done | sort)"
+    awsfz_confirm "Archive ${#PICK_IDS[@]} finding(s)? (they stop showing as active; reversible with unarchive)" || return
+    awk '{ k = $1 " " $2; a[k] = a[k] " " $3 } END { for (k in a) print k a[k] }' <<<"$by_det" |
+    while read -r r det ids; do
+        # shellcheck disable=SC2086
+        awsj guardduty archive-findings --region "$r" --detector-id "$det" --finding-ids $ids >/dev/null \
+            && ok "archived $(wc -w <<<"$ids") in $r"
+    done
+    awsfz_rows src_findings >/dev/null; awsfz_pause
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    GD_ALL="" GD_ARCH="" GD_MIN=1
+    local o OPTIND=1
+    while getopts ":Aam:" o; do
+        case "$o" in A) GD_ALL=1 ;; a) GD_ARCH=1 ;; m) GD_MIN="$OPTARG" ;; *) die "bad option (see -h)" ;; esac
+    done
+    export GD_ALL GD_ARCH GD_MIN
+    awsfz_init
+    [ -n "$GD_ALL" ] && info "scanning GuardDuty in every enabled region…"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_GD" src_findings; exit; fi
+    while awsfz_pick --source src_findings --header "$H_GD" --title "GuardDuty${GD_ALL:+ (all regions)}" \
+            --multi --preview prev_finding --expect ctrl-x --keys "enter: JSON · tab: mark · ctrl-x: archive"; do
+        case "$PICK_KEY" in
+            ctrl-x) archive ;;
+            *) fd "$PICK_ID" | awsfz_json ;;
+        esac
+    done
+}
+awsfz_run "$@"

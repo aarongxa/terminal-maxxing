@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# aws-security — security findings from Security Hub, IAM Access Analyzer,
+#                AWS Config and Inspector in one list, worst first.
+#
+# Usage:
+#   aws-security [-m SEV]     every source (SOURCE column)
+#   aws-security hub          Security Hub: active findings, MEDIUM and up
+#   aws-security analyzer     IAM Access Analyzer: active findings (external /
+#                             unused access)
+#   aws-security config       AWS Config rules that are NON_COMPLIANT;
+#                             enter = the non-compliant resources
+#   aws-security inspector    Inspector v2: active CRITICAL/HIGH vulnerabilities
+#     -m SEV   minimum severity: LOW, MEDIUM (default), HIGH, CRITICAL
+#
+# A source that is not enabled in this account/region shows a one-line notice.
+# Picker: enter details · ctrl-x archive the marked Access Analyzer findings
+# (asks first) · tab marks several · ctrl-y copy resource
+# For GuardDuty use aws-guardduty; for a posture checklist use aws-audit.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+SEV_RANK='def rank: ({"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFORMATIONAL": 0}[. // "LOW"] // 1);'
+
+note() { printf '%s\n' "$*" >>"$AWSFZ_TMP/notes"; }
+
+# Each fetcher writes a normalised array: [{id, src, sev, title, res, type, updated, raw}]
+fetch_hub() {
+    local f="$AWSFZ_TMP/f.hub" sev filt
+    sev="$(jq -cn --arg m "$SEC_MIN" "$SEV_RANK"'["LOW","MEDIUM","HIGH","CRITICAL"] | map(select(rank >= ($m | rank))) | map({Value: ., Comparison: "EQUALS"})')"
+    filt="{\"RecordState\":[{\"Value\":\"ACTIVE\",\"Comparison\":\"EQUALS\"}],\"WorkflowStatus\":[{\"Value\":\"NEW\",\"Comparison\":\"EQUALS\"},{\"Value\":\"NOTIFIED\",\"Comparison\":\"EQUALS\"}],\"SeverityLabel\":$sev}"
+    if ! aws securityhub get-findings --filters "$filt" --max-items 500 --output json >"$f.raw" 2>"$f.err"; then
+        grep -qiE 'not subscribed|InvalidAccess|AccessDenied' "$f.err" && note "Security Hub is not enabled in $AWS_REGION" || note "Security Hub: $(head -c 200 "$f.err")"
+        echo '[]' >"$f"; return
+    fi
+    jq '[.Findings[] | {id: .Id, src: "hub", sev: .Severity.Label, title: .Title,
+         res: (.Resources[0].Id | split(":")[-1] | split("/")[-1]), type: (.ProductFields.ControlId // .GeneratorId | split("/")[-1]),
+         updated: .UpdatedAt, raw: .}]' "$f.raw" >"$f"
+}
+fetch_analyzer() {
+    local f="$AWSFZ_TMP/f.aa" arns
+    arns="$(aws accessanalyzer list-analyzers --query 'analyzers[?status==`ACTIVE`].arn' --output text 2>"$f.err" | tr '\t' '\n' | grep -v '^None$')"
+    if [ -z "$arns" ]; then note "IAM Access Analyzer has no active analyzer in $AWS_REGION"; echo '[]' >"$f"; return; fi
+    while read -r a; do
+        aws accessanalyzer list-findings --analyzer-arn "$a" --filter '{"status":{"eq":["ACTIVE"]}}' --max-items 500 --output json 2>/dev/null \
+            | jq --arg a "$a" '[.findings[] | {id: .id, src: "analyzer", analyzer: $a,
+                sev: (if .isPublic then "HIGH" else "MEDIUM" end),
+                title: "\(.resourceType) \(if .isPublic then "public" else "shared with " + ((.principal // {}) | to_entries | map(.value) | join(",")) end) \((.action // []) | join(",") | .[0:60])",
+                res: (.resource | split(":")[-1]), type: .resourceType, updated: .updatedAt, raw: .}]'
+    done <<<"$arns" | jq -s 'add // []' >"$f"
+}
+fetch_config() {
+    local f="$AWSFZ_TMP/f.cfg" rec
+    rec="$(aws configservice describe-configuration-recorder-status --query 'ConfigurationRecordersStatus[?recording==`true`] | length(@)' --output text 2>/dev/null)"
+    if [ "${rec:-0}" = 0 ]; then note "AWS Config is not recording in $AWS_REGION"; echo '[]' >"$f"; return; fi
+    aws configservice describe-compliance-by-config-rule --compliance-types NON_COMPLIANT --output json 2>/dev/null \
+        | jq '[.ComplianceByConfigRules[] | {id: ("cfg:" + .ConfigRuleName), src: "config", rule: .ConfigRuleName,
+               sev: "MEDIUM", title: "\(.ConfigRuleName): \(.Compliance.ComplianceContributorCount.CappedCount // "?") non-compliant resource(s)",
+               res: "\(.Compliance.ComplianceContributorCount.CappedCount // "?") resources", type: "config-rule", updated: null, raw: .}]' >"$f" \
+        || echo '[]' >"$f"
+    if [ "$(jq length "$f")" = 0 ] && [ "$(aws configservice describe-config-rules --query 'length(ConfigRules)' --output text 2>/dev/null)" = 0 ]; then
+        note "AWS Config records but has no rules in $AWS_REGION"
+    fi
+}
+fetch_inspector() {
+    local f="$AWSFZ_TMP/f.insp" sev
+    sev="$(jq -cn --arg m "$SEC_MIN" "$SEV_RANK"'["HIGH","CRITICAL"] + (if ($m | rank) <= 2 then ["MEDIUM"] else [] end) + (if ($m | rank) <= 1 then ["LOW"] else [] end)
+        | map(select(rank >= ($m | rank))) | map({comparison: "EQUALS", value: .})')"
+    if ! aws inspector2 list-findings --filter-criteria "{\"findingStatus\":[{\"comparison\":\"EQUALS\",\"value\":\"ACTIVE\"}],\"severity\":$sev}" \
+            --max-items 500 --output json >"$f.raw" 2>"$f.err"; then
+        note "Inspector is not enabled in $AWS_REGION (or no access)"; echo '[]' >"$f"; return
+    fi
+    jq '[.findings[] | {id: .findingArn, src: "inspector", sev: .severity, title: .title,
+         res: (.resources[0].id | split("/")[-1]), type: .type, updated: .updatedAt, raw: .}]' "$f.raw" >"$f"
+}
+
+src_findings() {
+    rm -f "$AWSFZ_TMP/notes"
+    local s pids=()
+    for s in $SEC_SOURCES; do "fetch_$s" & pids+=($!); done
+    wait "${pids[@]}"
+    local files=()
+    for s in $SEC_SOURCES; do
+        case "$s" in hub) files+=("$AWSFZ_TMP/f.hub") ;; analyzer) files+=("$AWSFZ_TMP/f.aa") ;;
+                     config) files+=("$AWSFZ_TMP/f.cfg") ;; inspector) files+=("$AWSFZ_TMP/f.insp") ;; esac
+    done
+    jq -s "$SEV_RANK"'add // [] | sort_by(.updated // "") | reverse | sort_by(-(.sev | rank))' "${files[@]}" >"$AWSFZ_TMP/findings.json" || return 1
+    jqf -r "$SEV_RANK"'to_entries[] | .key as $i | .value | select((.sev | rank) >= ($ENV.SEC_MIN | rank) or .src == "config")
+      | [($i | tostring), .src,
+         (.sev | if . == "CRITICAL" or . == "HIGH" then red elif . == "MEDIUM" then orange else dim end),
+         (.updated | d), (.res | cell | .[0:45]), (.type | cell | .[0:30]), (.title | cell | .[0:90])] | @tsv' "$AWSFZ_TMP/findings.json"
+}
+H_SEC=$'SOURCE\tSEVERITY\tUPDATED\tRESOURCE\tTYPE\tTITLE'
+
+fd() { jq --argjson i "$1" '.[$i]' "$AWSFZ_TMP/findings.json"; }
+prev_finding() {
+    fd "$1" | jqf -r '. as $f | .raw |
+      if $f.src == "hub" then
+        "\(.Title | pink)\n", (.Description | dim), "",
+        ({Severity: .Severity.Label, Control: .ProductFields.ControlId, Standard: (.ProductFields.StandardsArn // .ProductFields.StandardsGuideArn // null),
+          Product: .ProductName, Status: .Compliance.Status, Workflow: .Workflow.Status,
+          Resources: [.Resources[] | "\(.Type) \(.Id)"], Region, FirstSeen: (.FirstObservedAt | d), Updated: (.UpdatedAt | d),
+          Fix: (.Remediation.Recommendation | if . then "\(.Text) \(.Url // "")" else null end)} | kv)
+      elif $f.src == "analyzer" then
+        ($f.title | pink), "",
+        ({Resource: .resource, Type: .resourceType, Public: .isPublic, Principal: .principal, Actions: .action,
+          Condition: .condition, Sources: .sources, Owner: .resourceOwnerAccount, Created: (.createdAt | d), Analyzed: (.analyzedAt | d)} | kv),
+        "", ("ctrl-x archives it (marks as intended access)" | dim)
+      elif $f.src == "config" then
+        ($f.rule | pink), "", "\($f.title)", "", ("enter: list the non-compliant resources" | dim)
+      else
+        "\(.title | pink)\n", (.description | dim), "",
+        ({Severity: .severity, Type: .type, Status: .status, Exploit: .exploitAvailable, FixAvailable: .fixAvailable,
+          Score: .inspectorScore, Resources: [.resources[] | "\(.type) \(.id)"],
+          Packages: [.packageVulnerabilityDetails.vulnerablePackages[]? | "\(.name) \(.version) -> \(.fixedInVersion // "no fix")"],
+          CVE: .packageVulnerabilityDetails.vulnerabilityId, FirstSeen: (.firstObservedAt | d),
+          Fix: .remediation.recommendation.text} | kv)
+      end'
+}
+res_of() { fd "$1" | jq -r '.raw.Resources[0].Id // .raw.resource // .raw.resources[0].id // .rule'; }
+
+config_resources() {
+    local rule; rule="$(fd "$1" | jq -r .rule)"
+    awsj configservice get-compliance-details-by-config-rule --config-rule-name "$rule" --compliance-types NON_COMPLIANT --limit 100 \
+        | jqf -r --arg r "$rule" '"\($r | pink)  non-compliant resources\n",
+            (.EvaluationResults[] | .EvaluationResultIdentifier.EvaluationResultQualifier
+              | "  \(.ResourceType)  \(.ResourceId)"), "",
+            (.EvaluationResults[0].Annotation // empty | "note: " + .)' | awsfz_page
+}
+
+archive() {
+    local ids=() i
+    for i in "${PICK_IDS[@]}"; do
+        [ "$(fd "$i" | jq -r .src)" = analyzer ] && ids+=("$i")
+    done
+    [ "${#ids[@]}" -gt 0 ] || { warn "only IAM Access Analyzer findings can be archived here"; awsfz_pause; return; }
+    awsfz_confirm "Archive ${#ids[@]} Access Analyzer finding(s)? (marks the access as intended; reversible)" || return
+    for i in "${ids[@]}"; do
+        fd "$i" | jq -r '"\(.analyzer) \(.id)"'
+    done | while read -r a id; do
+        awsj accessanalyzer update-findings --analyzer-arn "$a" --status ARCHIVED --ids "$id" >/dev/null && ok "archived $id"
+    done
+    awsfz_rows src_findings >/dev/null; awsfz_pause
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    SEC_MIN=MEDIUM SEC_SOURCES="hub analyzer config inspector"
+    local a=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            -m) SEC_MIN="$(tr '[:lower:]' '[:upper:]' <<<"${2:-}")"; shift 2 ;;
+            hub|securityhub) SEC_SOURCES=hub; shift ;;
+            analyzer|access-analyzer|aa) SEC_SOURCES=analyzer; shift ;;
+            config) SEC_SOURCES=config; shift ;;
+            inspector) SEC_SOURCES=inspector; shift ;;
+            *) a+=("$1"); shift ;;
+        esac
+    done
+    case "$SEC_MIN" in LOW|MEDIUM|HIGH|CRITICAL) ;; *) die "-m takes LOW, MEDIUM, HIGH or CRITICAL" ;; esac
+    export SEC_MIN SEC_SOURCES
+    awsfz_init
+    [ "${#a[@]}" -gt 0 ] && PICK_QUERY="${a[*]}"
+    info "reading findings ($SEC_SOURCES)…"
+    awsfz_rows src_findings >/dev/null
+    local notes=""
+    [ -s "$AWSFZ_TMP/notes" ] && notes="$(paste -sd';' "$AWSFZ_TMP/notes" | sed 's/;/ · /g')"
+    if [ -n "$AWSFZ_PLAIN" ]; then
+        [ -n "$notes" ] && printf '%s\n\n' "$notes"
+        awsfz_plain "$H_SEC" "cat_rows"; exit
+    fi
+    [ -n "$notes" ] && warn "$notes"
+    [ -s "$AWSFZ_TMP/rows.src_findings" ] || { awsfz_pause; exit 0; }
+    while awsfz_pick --source src_findings --header "$H_SEC" --title "Security" --multi --preview prev_finding \
+            --copy res_of --expect ctrl-x --keys "${notes:+$notes · }enter: details · tab: mark · ctrl-x: archive (Access Analyzer)"; do
+        case "$PICK_KEY" in
+            ctrl-x) archive ;;
+            *) if [ "$(fd "$PICK_ID" | jq -r .src)" = config ]; then config_resources "$PICK_ID"
+               else { prev_finding "$PICK_ID"; echo; fd "$PICK_ID" | jq -C .raw; } | awsfz_page; fi ;;
+        esac
+    done
+}
+cat_rows() { cat "$AWSFZ_TMP/rows.src_findings"; }
+awsfz_run "$@"

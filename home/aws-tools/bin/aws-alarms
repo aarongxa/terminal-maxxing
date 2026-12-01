@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# aws-alarms — CloudWatch alarms (metric + composite): what is firing, what has
+#              no data, which alarms notify nobody.
+#
+# Usage:
+#   aws-alarms [-a] [filter]   every alarm, ALARM first (-a = only those in ALARM)
+#   aws-alarms nodata          alarms in INSUFFICIENT_DATA
+#   aws-alarms noactions       alarms with no actions, or actions disabled
+#   aws-alarms history [HOURS] every change to ALARM in the last HOURS (default 24)
+#
+# Picker: enter details + history · ctrl-h full history (50) · ctrl-y copy name
+#         ctrl-d disable / enable the alarm's actions (asks first)
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# Shared jq: one-line metric summary and condition of an alarm
+JQ_ALARM='
+def op: {GreaterThanOrEqualToThreshold: ">=", GreaterThanThreshold: ">", LessThanThreshold: "<",
+         LessThanOrEqualToThreshold: "<=", LessThanLowerOrGreaterThanUpperThreshold: "outside band",
+         LessThanLowerThreshold: "< band", GreaterThanUpperThreshold: "> band"}[.] // .;
+def per(s): if s == null then "" elif s >= 3600 then "\(s / 3600)h" elif s >= 60 then "\(s / 60)m" else "\(s)s" end;
+def metric:
+  if .AlarmRule then "rule: " + (.AlarmRule | gsub("arn:aws:cloudwatch:[^:]*:[0-9]*:alarm:"; ""))
+  elif .MetricName then "\(.Namespace) \(.MetricName)"
+  elif .Metrics then ([.Metrics[] | select(.ReturnData == true)][0] // .Metrics[0]) as $m
+    | if $m.Expression then "math: " + $m.Expression else "\($m.MetricStat.Metric.Namespace) \($m.MetricStat.Metric.MetricName)" end
+  else "-" end;
+def dims:
+  ((.Dimensions // ([.Metrics[]?.MetricStat.Metric.Dimensions[]?])) | map(.Value) | unique | join(",")) | if . == "" then "-" else . end;
+def cond:
+  if .AlarmRule then "composite"
+  else "\(.ComparisonOperator | op) \(.Threshold // .ThresholdMetricId) \(.Statistic // .ExtendedStatistic // "") \(.DatapointsToAlarm // .EvaluationPeriods)/\(.EvaluationPeriods)x\(per(.Period // ([.Metrics[]?.MetricStat.Period // empty][0])))" end;
+def targets: [(.AlarmActions // [])[] | split(":") | .[-1] | sub("^[^/]*/"; "")] | unique | join(",") | if . == "" then "-" else . end;
+def scol: if . == "ALARM" then red elif . == "INSUFFICIENT_DATA" then "NO_DATA" | orange else green end;
+'
+
+src_alarms() {
+    local f=()
+    [ "${ALARM_FILTER:-}" = alarm ] && f=(--state-value ALARM)
+    [ "${ALARM_FILTER:-}" = nodata ] && f=(--state-value INSUFFICIENT_DATA)
+    awsj cloudwatch describe-alarms --alarm-types MetricAlarm CompositeAlarm "${f[@]}" >"$AWSFZ_TMP/alarms.json" || return 1
+    jqf -r --arg flt "${ALARM_FILTER:-}" "$JQ_ALARM"'
+      [.MetricAlarms[]?, .CompositeAlarms[]?]
+      | map(select($flt != "noactions" or (.ActionsEnabled | not) or ((.AlarmActions // []) | length) == 0))
+      | .[] | [(.StateValue | {ALARM: 0, INSUFFICIENT_DATA: 1}[.] // 2 | tostring), .AlarmName, (.AlarmName | cell | .[0:70]),
+         (.StateValue | scol), (if .AlarmRule then "composite" | purple else "metric" end), (metric | cell | .[0:45]), (dims | .[0:40]),
+         (cond | cell), (if .ActionsEnabled then (if ((.AlarmActions // []) | length) > 0 then "on" else "none" | orange end) else "OFF" | red end),
+         (targets | .[0:40]), (.StateUpdatedTimestamp | ago)] | @tsv' "$AWSFZ_TMP/alarms.json" \
+      | sort -t$'\t' -k1,1 -k2,2f | cut -f2-
+}
+H_AL=$'ALARM\tSTATE\tKIND\tMETRIC\tDIMENSIONS\tCONDITION\tACTIONS\tNOTIFIES\tSINCE'
+
+alarm_json() { jq --arg n "$1" '[.MetricAlarms[]?, .CompositeAlarms[]?] | map(select(.AlarmName == $n)) | .[0]' "$AWSFZ_TMP/alarms.json"; }
+
+history_of() {  # name count
+    awsj cloudwatch describe-alarm-history --alarm-name "$1" --history-item-type StateUpdate --max-records "${2:-10}" \
+        --no-paginate | jqf -r '.AlarmHistoryItems | if length == 0 then "  (no state changes in the last 30 days)" | dim else .[] end | if type == "string" then . else "\(.Timestamp | d | dim)  \(.HistorySummary
+            | if test("to ALARM") then red elif test("to OK") then green else orange end)" end'
+}
+
+prev_alarm() {
+    alarm_json "$1" | jqf -r "$JQ_ALARM"'
+      {Alarm: .AlarmName, State: "\(.StateValue | scol) since \(.StateUpdatedTimestamp | d) (\(.StateUpdatedTimestamp | ago))",
+       Reason: .StateReason, Description: .AlarmDescription, Metric: metric, Dimensions: ((.Dimensions // []) | map({(.Name): .Value}) | add),
+       Condition: cond, MissingData: .TreatMissingData, ActionsEnabled,
+       AlarmActions: [(.AlarmActions // [])[] | split(":") | .[-1]], OKActions: [(.OKActions // [])[] | split(":") | .[-1]],
+       InsufficientDataActions: [(.InsufficientDataActions // [])[] | split(":") | .[-1]],
+       ConfigUpdated: (.AlarmConfigurationUpdatedTimestamp | d)} | kv'
+    section "Last 10 state changes"
+    cached "hist-$1" history_of "$1" 10
+}
+
+toggle_actions() {
+    local en
+    en="$(alarm_json "$1" | jq -r .ActionsEnabled)"
+    if [ "$en" = true ]; then
+        awsfz_confirm "Disable actions of '$1' (it stops notifying/acting)?" || return
+        awsj cloudwatch disable-alarm-actions --alarm-names "$1" >/dev/null && ok "actions disabled: $1"
+    else
+        awsfz_confirm "Enable actions of '$1'?" || return
+        awsj cloudwatch enable-alarm-actions --alarm-names "$1" >/dev/null && ok "actions enabled: $1"
+    fi
+    rm -f "$AWSFZ_TMP/rows.src_alarms"; awsfz_pause
+}
+
+alarms() {
+    export ALARM_FILTER
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_AL" src_alarms; return; fi
+    while awsfz_pick --source src_alarms --header "$H_AL" --title "Alarms${ALARM_FILTER:+ ($ALARM_FILTER)}" --preview prev_alarm \
+            --expect ctrl-h,ctrl-d --keys "enter: details · ctrl-h: history · ctrl-d: disable/enable actions"; do
+        case "$PICK_KEY" in
+            ctrl-h) { printf '%s%s%s\n\n' "$C_PINK$C_B" "$PICK_ID" "$C_RST"; history_of "$PICK_ID" 50; } | awsfz_page ;;
+            ctrl-d) toggle_actions "$PICK_ID" ;;
+            *) prev_alarm "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+history_all() {
+    local h="${1:-24}"
+    [[ "$h" =~ ^[0-9]+$ ]] || die "HOURS must be a number"
+    awsj cloudwatch describe-alarm-history --history-item-type StateUpdate \
+        --start-date "$(date -u -d "-$h hour" +%FT%TZ)" --end-date "$(date -u +%FT%TZ)" >"$AWSFZ_TMP/hist.json" || exit 1
+    {
+        printf '%sChanges to ALARM · last %sh · %s%s\n\n' "$C_PINK$C_B" "$h" "$(awsfz_where)" "$C_RST"
+        jqf -r '.AlarmHistoryItems | map(select(.HistorySummary | test("to ALARM"))) | sort_by(.Timestamp) | reverse
+          | if length == 0 then "nothing went into ALARM" else (.[] | [(.Timestamp | d), .AlarmName, (.HistorySummary | sub("Alarm updated from "; ""))] | @tsv) end' \
+          "$AWSFZ_TMP/hist.json" | table $'TIME\tALARM\tCHANGE'
+        printf '\n%sMost frequent:%s\n' "$C_DIM" "$C_RST"
+        jqf -r '.AlarmHistoryItems | map(select(.HistorySummary | test("to ALARM"))) | group_by(.AlarmName)
+          | map([(length | tostring), .[0].AlarmName]) | sort_by(.[0] | tonumber) | reverse | .[0:10][] | "  \(.[0] | lpad(4))  \(.[1])"' "$AWSFZ_TMP/hist.json"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        -a|alarm|firing) shift; ALARM_FILTER=alarm; alarms "$@" ;;
+        nodata|insufficient) ALARM_FILTER=nodata; alarms ;;
+        noactions|silent) ALARM_FILTER=noactions; alarms ;;
+        history|hist) shift; history_all "$@" ;;
+        *) alarms "$@" ;;
+    esac
+}
+awsfz_run "$@"

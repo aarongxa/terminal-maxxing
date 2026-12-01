@@ -1,0 +1,493 @@
+#!/usr/bin/env bash
+#-----------------------------------------------------------------------------
+# myhelp — cheat sheet for the Terminal setup.
+#   myhelp                 full guide (paged if it doesn't fit)
+#   myhelp <topic>...      just those topics, e.g.  myhelp nvim   myhelp tmux fzf
+#   myhelp -l | --list     list topics
+#   myhelp --login         short summary that .bash_profile runs at SSH login
+#   myhelp --status        status block only
+#   Ctrl+b h               full guide in a tmux popup
+# Topics match by prefix or alias (vim→nvim, lg→git, ai→claude, ec2→getinstances).
+# Disable the login banner:  touch ~/.config/myhelp/no-login
+#-----------------------------------------------------------------------------
+case "${LC_ALL:-${LC_CTYPE:-$LANG}}" in *[Uu][Tt][Ff]*8*) ;; *) export LC_ALL=C.UTF-8 ;; esac
+B=$'\e[1m' D=$'\e[2m' R=$'\e[0m'
+C=$'\e[38;5;75m' G=$'\e[38;5;114m' Y=$'\e[38;5;179m' O=$'\e[38;5;215m' P=$'\e[38;5;204m' M=$'\e[38;5;176m'
+
+AWSCONF="$HOME/.ssh/config.d/aws.conf"
+KEYMAP="$HOME/.config/ec2-fzf/keymap"
+
+h()  { printf '\n%s%s━━ %s %s%s\n' "$B" "$C" "$1" "$(printf '━%.0s' $(seq 1 $((70 - ${#1}))))" "$R"; }
+k()  { local pad=$((26 - ${#1})); [ $pad -lt 1 ] && pad=1        # key/command + description
+       printf '  %s%s%s%*s %s\n' "$O" "$1" "$R" "$pad" "" "$2"; }   # (pads by chars, not bytes)
+n()  { printf '  %s%s%s\n' "$D" "$*" "$R"; }               # note
+
+status() {
+    local now age days hosts maps sess
+    now=$(date +%s)
+    printf '%s%s  %s · %s%s\n' "$B" "$M" "$(hostname -s)" "$(date '+%a %d %b %Y %H:%M %Z')" "$R"
+
+    # AWS context
+    if [ -n "$AWS_PROFILE" ]; then
+        printf '  AWS      %s%s%s / %s\n' "$G" "$AWS_PROFILE" "$R" "${AWS_REGION:-no region}"
+    else
+        printf '  AWS      %sno profile selected%s — run %sasp%s\n' "$Y" "$R" "$O" "$R"
+    fi
+
+    # Generated SSH config freshness
+    if [ -f "$AWSCONF" ]; then
+        age=$(stat -c %Y "$AWSCONF"); days=$(( (now - age) / 86400 ))
+        hosts=$(grep -c '^Host ' "$AWSCONF")
+        if [ "$days" -ge 7 ]; then
+            printf '  SSH map  %s%s hosts, %d days old%s — run %sssh-config-gen%s\n' "$Y" "$hosts" "$days" "$R" "$O" "$R"
+        else
+            printf '  SSH map  %s%s hosts%s, updated %s\n' "$G" "$hosts" "$R" "$(date -d @"$age" '+%d %b %H:%M')"
+        fi
+    else
+        printf '  SSH map  %smissing%s — run %sssh-config-gen%s\n' "$P" "$R" "$O" "$R"
+    fi
+
+    maps=$(grep -cv '^\s*#\|^\s*$' "$KEYMAP" 2>/dev/null); maps=${maps:-0}
+    printf '  Keymap   %s override(s) in ~/.config/ec2-fzf/keymap\n' "$maps"
+
+    # tmux
+    sess=$(tmux list-sessions 2>/dev/null | wc -l)
+    if [ "$sess" -gt 0 ]; then
+        printf '  tmux     %s%s session(s) running%s — %st%s to attach\n' "$G" "$sess" "$R" "$O" "$R"
+    else
+        printf '  tmux     no sessions — %snt%s to start one\n' "$O" "$R"
+    fi
+}
+
+#-----------------------------------------------------------------------------
+# Short summary for SSH login
+#-----------------------------------------------------------------------------
+quick() {
+    h "Quick keys"
+    k "nt  ·  asp / asr"           "tmux session  ·  pick AWS profile / region"
+    k "GetInstances  ·  Alt+i"     "EC2 picker → SSH  (shell  ·  tmux popup)"
+    k "Alt+a  ·  aws-<Tab>"        "AWS lookup menu: cost, IAM, GuardDuty, ECS, RDS…"
+    k "prefix h  ·  Ctrl+f"        "full help popup  ·  tmux-fzf menu"
+    k "Alt+c  ·  prefix g"         "Claude popup  ·  lazygit popup"
+    k "Alt+j  ·  jira-fzf KEY"     "Jira: C-o comment · C-t transition · C-a assign · C-w log work · C-n new"
+    k "Alt+J  (Alt+Shift+j)"       "look up any Jira issue: key, browse link or words (A-s inside jira-fzf)"
+    k "  ◆ epics (in jira-fzf)"     "A-e the epic's issues · A-E open epics · C-e put in / take out of an epic (Tab: several)"
+    k "Alt+k  ·  confluence-fzf"   "Confluence: search/link/id · Enter read · C-e edit (Markdown) · C-o comment · C-n new"
+    k "Alt+w"                      "jump to the Claude window waiting longest (bar: ✻ N waiting · ✻ N done)"
+    k "Alt+m E  ·  shift-summary"  "end-of-shift handoff: Jira, Zabbix, incident.io, recordings, git → docs-scribe"
+    k "Alt+B  ·  morning-brief"    "what happened while you were away (A-c: Claude triages it)"
+    k "tm-doctor [-q|-n]"          "health check: logins, MCP services, key ages, files others can read (Alt+m !)"
+    k "tm-setup  ·  Alt+m F"       "first-time setup: logins (each tested), clipboard history, bar + menu, health check"
+    k "Alt+W  ·  tm-watch"         "󰈈 watches: A-v in Jenkins/Jira/Zabbix/incident/k8s pickers adds one; C-n a command"
+    k "Alt+y  ·  clip-history"     "clipboard history (encrypted): Enter copy · A-p paste · A-a paste in all panes · C-x del"
+    k "Alt+l  ·  loki-fzf"         "Loki logs US+EU: pick cluster, type to search · A-e errors · A-p pod · Enter context"
+    k "Alt+K  ·  k8s-fzf"          "prod pods, failing first: Enter Loki logs · A-b via bastion · A-h CPU/mem · A-k kubectl"
+    k "k8s-fzf -b [BASTION]"       "kubectl on a bconn bastion: logs, follow, shell, describe, A-k k9s"
+    k "Alt+t  ·  what-changed"     "2 h timeline: CloudTrail, k8s, Jenkins, Jira, Zabbix, incident.io (A-j Jira ticket · A-t in zabbix/incident)"
+    k "Alt+n"                      "✎ note into the pane's recording (C-t in recordings copies the UTC timeline)"
+    k "aws-console [i-…|svc|arn]"  "console sign-in link in the right account (C-o in ec2-fzf, A-o in what-changed)"
+    k "aws-console -w  /  ec2!"    "the link is read-only by default; -w or a trailing ! = full access"
+    k "aws-console -g NAME"        "guest link: read-only, 30 min, CloudTrail session guest-NAME (Alt+m U)"
+    k "  -t MIN  ·  -s ec2,logs"   "how long it lasts (15+)  ·  only these services"
+    k "prefix P  ·  Alt+m L"       "record pane → ~/incident-logs (toggle) · recordings (A-s ≡ summary, A-c postmortem)"
+    k "A-c in any picker"          "✻ hand to Claude: jira→/jira-ticket-run · zabbix→observability · incident→IC · jenkins"
+    k "Alt+C  (Alt+Shift+c)"       "Claude sessions: Enter jump/resume · C-v split · A-n new · C-y id"
+    k "Alt+o  ·  prefix V"         "dev window: nvim │ claude (picker · current dir)"
+    k "Alt+m  ·  Alt+m Z"          "launcher menu (every tool) · Z cycles its size: large / medium / small"
+    k "bconn-fzf  ·  Alt+m b"      "fzf bastion picker (bconn actions; -w = new window)"
+    k "jenkins-fzf  ·  pfx J · Alt+m j"  "Jenkins jobs: Enter run (params) · C-r rerun · C-b builds · A-r running"
+    k "jenkins-fzf -c  ·  Alt+m d"  "jobs + running builds in one list, live log preview, auto-refresh"
+    k "zabbix-fzf  ·  pfx Z"       "Zabbix problems: C-a ack · C-z suppress · Enter details · A-h hosts"
+    k "incident-fzf  ·  Alt+m x"   "incident.io active incidents: details, updates, links"
+    k "Alt+m O  ·  Alt+m T"        "Options (bar, separators, mouse, alerts…)  ·  theme picker"
+    k "git-fzf  ·  pfx G · gf"     "git combos: a add+commit · A +push · s pick · i Claude msg · y sync · f fixup"
+    k "Claude mods"                "blast-radius 1=Proceed 2=Cancel · /replay (r, n/p) · token-weather line"
+    k "Ctrl+R  ·  Alt+C"           "fuzzy history  ·  fuzzy cd"
+    k "nvim  ·  Space (wait)"      "editor  ·  menu of every command"
+    n "More: myhelp <topic>  —  $(topic_names)"
+}
+
+#-----------------------------------------------------------------------------
+# Topics
+#-----------------------------------------------------------------------------
+t_start() {
+    h "Start here"
+    k "nt"                         "attach to tmux, or create a session (4 windows)"
+    k "t  /  tl"                   "attach (detach others)  /  list sessions"
+    k "asp  /  asr"                "pick AWS profile (fzf)  /  pick region — shown in tmux bar"
+    k "clearprofile"               "unset AWS profile + region"
+    k "GetInstances"               "fzf list of EC2 in current profile → SSH"
+}
+
+t_getinstances() {
+    h "GetInstances  (ec2-fzf)"
+    k "Enter"                      "SSH — 1 host: this pane · several: a window each"
+    k "Tab"                        "mark multiple hosts"
+    k "Ctrl-w"                     "each marked host in its own tmux window"
+    k "Ctrl-s"                     "all marked hosts in ONE window, tiled + synchronized"
+    k "Ctrl-t"                     "SCP: copy files to or from the marked hosts (scp-fzf)"
+    k "Ctrl-r  /  ?"               "refresh from AWS  /  toggle detail preview"
+    k "Ctrl-y"                     "copy instance ID to tmux buffer (Ctrl+p pastes)"
+    k "GetInstances redis"         "start with a filter"
+    k "GetInstancesAll"            "include stopped instances (-a)"
+    k "GetInstances -u ubuntu"     "force login user  (-p public IP, -k KEYFILE key)"
+    k "GetInstances | grep x"      "piped = plain table (old behaviour); GetInstancesTable"
+    k "Alt+i  /  prefix I"         "same picker in a tmux popup (running / all states)"
+    n "Window + bar show the instance Name while connected; restored on exit."
+    n "No profile/region selected? It runs asp (or asr) first; cancel = abort."
+    n "SSM profiles (prod_acct-admin) connect with gotoaws instead of ssh — Enter,"
+    n "Ctrl-w and Ctrl-s alike; prompt shows · SSM.  Force for any profile: -s"
+}
+
+t_ssh() {
+    h "SSH by name  (~/.ssh/config.d/aws.conf)"
+    k "ssh <env>.<name>"           "e.g. ssh prod_acct.prod-bastion"
+    k "ssh i-0abc / ssh 10.x.y.z"  "instance ID, or unique private IP, works too"
+    k "ssh bastion.<env>.<TAB>"    "bastions; <env> = AWS profile minus -admin"
+    k "ssh <TAB><TAB>"             "tab-complete every generated host"
+    n "Hosts behind a bastion jump automatically (ProxyJump) with the"
+    n "fingerprint-matched key and AMI user (ec2-user/ubuntu/admin/centos)."
+    k "scp-fzf  ·  Alt+s"          "copy files to / from any of these (or any typed host)"
+    k "scp-fzf -u HOST  /  -d HOST" "straight to upload / download for one server"
+    k "ssh-config-gen"             "rescan all AWS profiles → rebuild (~6 min)"
+    k "ssh-config-gen --offline"   "rebuild from last scan (instant), e.g. after keymap edit"
+    k "ssh-config-gen --probe"     "also re-test which hosts are directly reachable"
+    k "ssh prod_acct.<name>"        "SSM-only profile → opens gotoaws ec2 session instead"
+    n "SSM profiles are listed in ~/.config/ec2-fzf/ssm-profiles (globs ok); after"
+    n "editing it, run ssh-config-gen --offline."
+    n "Check how a host will be reached:"
+    n "    ssh -G <host> | grep -E '^(hostname|user|proxyjump|identityfile) '"
+}
+
+t_keys() {
+    h "Keys"
+    n "Matched by AWS fingerprint against ~/.ssh and /opt/shared/bconn."
+    k "~/.config/ec2-fzf/keymap"   "overrides:  KeyName=~/.ssh/file  or  i-0abc=~/.ssh/file"
+    n "Hosts with no local key say so in aws.conf — add a keymap line, then"
+    n "ssh-config-gen --offline. GetInstances asks once and saves it for you."
+}
+
+t_bconn() {
+    h "bconn  (shared team bastion menu)"
+    k "bconn"                      "menu: SSH · k9s · sftp · deploy info · cluster nodes"
+    n "Bastions come from /opt/shared/bconn/bastions.csv — ssh-config-gen"
+    n "uses the same CSV, so 'ssh bastion.<env>…' == bconn option 1."
+}
+
+t_alerts() {
+    h "Alerts  (Zabbix + incident.io)"
+    k "status bar"                 "󰀦 D1 H2 A1 W5 ●3 │ 󰈸 2  — severity counts, ●unacked, incidents"
+    k "click right of bar"         "menu: Zabbix problems / hosts / maintenance / incident.io"
+    k "zabbix-fzf  ·  pfx Z"       "problems, worst first; refreshes every 30 s"
+    k "  Enter · Tab"              "details (trigger, value, acks, history, host) · mark several"
+    k "  C-a · A-u · C-n"          "acknowledge · unacknowledge · add message"
+    k "  C-z · A-z · C-x"          "suppress (1h/4h/1d/1w/until resolved) · unsuppress · close"
+    k "  C-r"                      "re-check now (Execute now) — problem: its trigger's items · host: all"
+    k "  A-j"                      "Jira ticket: Task assigned to you, problem details filled in"
+    k "  C-s · C-y"                "ssh to host (new window) · copy Zabbix link"
+    k "  A-k · A-a · A-s"          "unacked only · all severities · show suppressed"
+    k "  A-h · A-m"                "hosts (availability, worst problem) · maintenance"
+    k "  A-t"                      "what changed in the 2 h before it (what-changed)"
+    k "zabbix-fzf host NAME"       "problems of one host"
+    k "incident-fzf  ·  Alt+m x"   "active incidents; A-a post-incident; C-y link · C-s Teams link"
+    k "alerts-status show"         "plain summary in the shell"
+    n "Logins: ~/.config/zabbix-fzf/credentials (ZABBIX_URL, ZABBIX_TOKEN)"
+    n "        ~/.config/incident-fzf/credentials (INCIDENT_API_KEY)"
+    n "Tuning: ~/.config/alerts-status/settings (alerts-status -h)"
+}
+
+t_theme() {
+    h "Themes and options"
+    k "Alt+m T  ·  tm-theme"       "theme picker: Enter apply · Tab try on the bar · Esc keep"
+    k "tm-theme apply NAME"        "dark: dracula catppuccin tokyonight gruvbox nord rosepine kanagawa everforest"
+    n "  black: oxocarbon kanagawa-dragon vesper moonfly void"
+    n "  light: catppuccin-latte github-light solarized-light rosepine-dawn gruvbox-light"
+    k "Alt+m O  ·  tm-options"     "Options menu: theme, bar position, segments, separators,"
+    n "  mode label, clock, dim panes, borders, theme colours in panes, Claude icons,"
+    n "  mouse, status refresh, alerts, alert pop-ups, Jenkins auto-watch, login cheat sheet"
+    n "One theme colours: tmux bar + pane background + 16 terminal colours, every picker,"
+    n "Neovim (open ones switch too), starship, lazygit (next start), fzf/bat (next prompt)."
+    n "Saved in ~/.config/terminal-maxxing/ (theme, options.conf). Own theme: copy a file in"
+    n "themes/, edit the colours, then  tm-theme build && tm-theme apply <name>."
+}
+
+t_tmux() {
+    h "tmux  (prefix = Ctrl+b)"
+    k "Alt+i  /  prefix I"         "EC2 picker popup (running / all states)"
+    k "Alt+a"                      "AWS menu popup — every aws-* lookup (myhelp aws)"
+    k "prefix h"                   "this guide in a popup"
+    k "Ctrl+t"                     "prompt: SSH to host in a new window"
+    k "Alt+s"                      "SCP to or from any server: pick server, direction, files"
+    k "Ctrl+e"                     "cluster SSH: hosts/aliases/IDs → tiled synced panes"
+    k "Ctrl+f"                     "tmux-fzf menu (sessions, windows, panes…)"
+    k "prefix a"                   "toggle synchronize-panes (bar shows SYNC)"
+    k "prefix |  /  prefix -"      "split side-by-side / stacked (keeps dir; on ssh → same server)"
+    k "Ctrl+h/j/k/l"               "move between panes AND Neovim splits"
+    k "prefix Ctrl+l / Ctrl+k"     "clear screen / kill-line (since Ctrl+l/k move panes)"
+    k "prefix z  ·  prefix x"      "zoom pane (bar shows Z)  ·  kill pane"
+    k "Alt+Left/Right  ·  F9"      "prev/next window  ·  rename window"
+    k "prefix c  ·  prefix /"      "new window (named host)  ·  man page split"
+    k "Alt+c  ·  prefix C"         "Claude popup  ·  Claude in a right split"
+    k "Alt+C"                      "Claude sessions picker (running + past, resume)"
+    k "Alt+o  ·  prefix V"         "dev window: nvim left │ claude --ide right"
+    k "prefix g"                   "lazygit popup"
+    k "Ctrl+p"                     "paste buffer"
+    k "prefix d  ·  prefix r"      "detach  ·  reload ~/.tmux.conf"
+    n "Bar: session │ SYNC │ AWS profile/region ... tabs ... EC2 host │ host │ time"
+    n "Tab icon (Oasis): 󰚩 Claude working · 󰂞 needs input · 󰗠 done"
+    n "Bar right: ✻ 5h N% · wk N% = Claude plan usage (green <50, yellow <80, red)"
+    n "Bar right: ✻ N waiting (yellow) · ✻ N done (green) = Claude windows that need you; Alt+w jumps"
+    n "Bar right: 󱃾 k8s N (red) = prod pods failing ≥ 5 min; Alt+K shows them (off: Alt+m O)"
+    n "Copy mode: prefix [  then v select, y copy → local clipboard. Mouse is on."
+}
+
+t_nvim() {
+    h "Neovim  (nvim · leader = Space — press Space and wait for the menu)"
+    k "Esc"                        "back to Normal mode — press whenever lost"
+    k "i / a / o"                  "type before cursor / after / on new line"
+    k ":w  :q  :wq  :q!"           "save · quit · save+quit · quit, discard"
+    k "w b · 0 $ · gg G"           "word fwd/back · line start/end · file top/bottom"
+    k "Ctrl+d / Ctrl+u"            "half page down / up"
+    k "s + 2 chars"                "jump anywhere on screen (flash)"
+    k "/text  then n / N"          "search, next / previous match"
+    k "dd yy p · u Ctrl+r · ."     "cut/copy line, paste · undo/redo · repeat last change"
+    k "ciw  ci\"  ci("             "change word / inside quotes / inside parens"
+    k "v / V  ·  gcc"              "select chars / lines  ·  toggle comment"
+    k "> / <  (in v/V)"            "indent / unindent selection"
+    k "Space Space · Space /"      "find file · grep project (fzf)"
+    k "Space , · Space fr"         "open buffers · recent files"
+    k "Space e · Space sr"         "file explorer · search & replace in project"
+    k "Shift+h/l · Space bd"       "prev/next buffer tab · close buffer"
+    k "K · gd · gr"                "docs · go to definition · references"
+    k "Space ca · cr · cf"         "code action · rename · format"
+    k "]d [d · Space xx"           "next/prev diagnostic · list all problems"
+    k "Space - · Space |"          "split below / right   (Ctrl+h/j/k/l to move)"
+    k "Space gg · ]h [h"           "lazygit · next/prev git change"
+    k "Space ac · as · aa/ad"      "Claude toggle · send selection · accept/deny diff"
+    k "Space sk · :Tutor"          "search all keymaps · 20-min built-in lesson"
+    k ":Lazy (q closes) · :Mason"  "plugins (U = update) · language servers"
+    k "Space un"                   "dismiss notifications"
+    n "Config: ~/.config/nvim (LazyVim) — extras in lazyvim.json, own tweaks in lua/plugins/"
+}
+
+t_fzf() {
+    h "fzf  (fuzzy finder — shell, tmux, Neovim)"
+    k "Ctrl+R"                     "fuzzy search shell history"
+    k "Alt+C"                      "fuzzy cd into a subdirectory"
+    k "nvim **<Tab>"               "fuzzy-pick files for any command (cat, less, scp…)"
+    k "cd **<Tab>"                 "fuzzy-pick a directory"
+    k "ssh **<Tab>"                "fuzzy-pick a host from ssh config / known_hosts"
+    k "kill -9 **<Tab>"            "fuzzy-pick a process"
+    n "Inside any fzf list:"
+    k "Ctrl+j/k  or  arrows"       "move"
+    k "Tab  /  Shift+Tab"          "mark / unmark (multi-select lists)"
+    k "Enter  ·  Esc"              "accept  ·  cancel"
+    k "'word  ^start  end\$  !not"  "exact · prefix · suffix · exclude  (space = AND, | = OR)"
+    n "Where else it shows up:"
+    k "GetInstances / Alt+i"       "EC2 picker            (myhelp ec2)"
+    k "asp  /  asr"                "AWS profile / region picker"
+    k "Ctrl+f"                     "tmux-fzf: sessions, windows, panes, keys"
+    k "Space Space · Space /"      "Neovim files / grep  (myhelp nvim)"
+    n "Ctrl+T is taken by tmux's SSH prompt — use **<Tab> for files instead."
+}
+
+t_git() {
+    h "lazygit  (lg · prefix g · Space gg in Neovim)"
+    k "1-5  ·  [ ]"                "jump to panel (status/files/branches/commits/stash) · tabs"
+    k "Space  ·  a"                "stage/unstage file  ·  stage all"
+    k "Enter"                      "open file to stage individual lines/hunks"
+    k "c  ·  A"                    "commit  ·  amend last commit"
+    k "P  ·  p  ·  f"              "push  ·  pull  ·  fetch"
+    k "b  ·  n  (branches)"        "checkout / new branch"
+    k "d  ·  z"                    "discard changes  ·  undo last action"
+    k "e  ·  o"                    "edit file in nvim  ·  open in browser/default app"
+    k "/  ·  ?  ·  q"              "filter  ·  all keys for this panel  ·  quit"
+    n "Diffs render through delta (Dracula). Config: ~/.config/lazygit/config.yml"
+}
+
+t_claude() {
+    h "Claude Code"
+    k "Alt+c"                      "popup per project (toggle) — keeps running when hidden"
+    k "Alt+o"                      "fzf: open/jump to dev window (nvim │ claude --ide) per repo"
+    k "prefix V"                   "dev window for current dir; <leader>as sends selection to Claude"
+    n "dev windows reopen last session, else git changed/untracked files + explorer (<leader>qd = don't save)"
+    k "prefix C"                   "Claude in a right split, current dir"
+    k "claude  ·  claude -c"       "new session  ·  continue last one here"
+    k "Alt+w"                      "jump to the Claude window that needs you (questions first, then finished)"
+    k "prefix A"                   "Claude agents sidebar (opens by itself when Claude launches agents)"
+    k "  j/k · Enter · g · q"      "select agent · full stream popup · grid window of all agents · close"
+    k "shift-summary [-s 8h] [-p]" "end-of-shift handoff note → ~/shift-notes (docs-scribe; -p just prints)"
+    n "Tab icon (Oasis): 󰚩 working · 󰂞 needs input (also a tmux message) · 󰗠 done"
+    n "In Neovim:"
+    k "Space ac  ·  Space af"      "toggle Claude split  ·  focus it"
+    k "Space as  (visual)"         "send selection to Claude"
+    k "Space ab"                   "add current file to Claude's context"
+    k "Space aa  ·  Space ad"      "accept / deny the diff Claude proposes"
+    n "Hook: ~/.claude/hooks/tmux-claude-state.sh · popup: ~/bin/tmux-claude-popup"
+}
+
+t_gemini() {
+    h "Gemini CLI  (default model: gemini-4-neon / neon)"
+    k "Alt+g"                      "persistent Gemini popup for this project (toggle)"
+    k "prefix E"                   "Gemini split to the right (gemini -m gemini-4-neon)"
+    k "Alt+G  ·  gemini-fzf"       "Gemini sessions picker: live panes + past projects"
+    k "Alt+m → 0  ·  tmux-dev -g"  "dev window: Neovim left │ Gemini CLI right"
+    k "gemini-ask PROMPT"          "open Gemini in a new window briefed with stdin / -f FILE"
+    k "gf → I"                     "git-fzf: add all + commit with Gemini-drafted subject"
+    k "Alt+m O → Default AI CLI"   "switch default dev/ask AI between claude and gemini (@tm_ai)"
+    n "Shell wrapper sets -m gemini-4-neon automatically (override: GEMINI_MODEL=... or -m)."
+    n "Hook: ~/.gemini/hooks/tmux-gemini-state.sh · popup: ~/bin/tmux-gemini-popup"
+}
+
+t_fail() {
+    h "When SSH fails"
+    k "kex_exchange_identification" "via a bastion → bastion host key changed. Check, then:"
+    n "    ssh-keygen -R <bastion-hostname> && ssh-keygen -R <bastion-ip>"
+    k "no mutual signature"        "old server wants ssh-rsa:  ssh -o PubkeyAcceptedAlgorithms=+ssh-rsa"
+    k "Permission denied"          "wrong user/key: check ssh -G, fix keymap or -u/-k"
+    k "UNKNOWN ROUTE in aws.conf"  "no public bastion and not directly reachable"
+    k "AccessDenied AssumeRole"    "profiles your user can't assume — ask for IAM access"
+    n "Direct private-IP access from this box is flaky; prefer bastion routes."
+}
+
+t_aws() {
+    h "AWS lookups  (~/aws-tools · Alt+a menu · every tool takes -h)"
+    k "Alt+a  /  aws-menu"         "searchable menu of everything below"
+    n "Compute"
+    k "aws-ec2"                    "type, VPC, AMI, SGs · cost volumes eips amis type T"
+    k "aws-asg"                    "Auto Scaling groups · activities · ctrl-s desired"
+    k "aws-ecs"                    "services → tasks · logs · exec · force deploy"
+    k "aws-eks"                    "clusters, support end · nodegroups addons upgrade kubeconfig"
+    k "aws-lambda"                 "runtime EOL, triggers, errors · runtimes errors logs FN"
+    k "aws-ecr"                    "repos/images, CVEs · scan REPO:TAG · login"
+    k "aws-ssm"                    "managed nodes, shell · patches commands sessions run"
+    n "Network / edge"
+    k "aws-vpc"                    "vpcs subnets sg ip <IP> vpn tgw nat endpoints flowlogs peering"
+    k "aws-elb"                    "listeners, rules, target health · unused  tg"
+    k "aws-r53"                    "zones/records · find test health domains resolver"
+    k "aws-cloudfront"             "distributions, cert expiry · certs functions invalidate"
+    k "aws-acm / aws-waf"          "cert expiry (expiring, -A) · web ACLs, blocked requests"
+    k "aws-apigw"                  "REST/HTTP APIs, stages · domains"
+    n "Data / messaging"
+    k "aws-rds / aws-dynamodb"     "endpoints, backups, events · tables, capacity, PITR"
+    k "aws-elasticache"            "Redis/Valkey/Memcached nodes and endpoints"
+    k "aws-opensearch / aws-efs"   "domains, health, storage · file systems, cost"
+    k "aws-s3"                     "buckets: size, cost, security · sizes  expire"
+    k "aws-sqs / aws-sns"          "queue depth, DLQs (dlq) · topics, subs (pending)"
+    k "aws-ses"                    "SES identities + DNS check · account (sandbox, quota) · stats · suppressed"
+    k "aws-sfn / aws-events"       "Step Functions executions · EventBridge rules, schedules"
+    k "aws-secrets / aws-kms"      "Secrets Manager, params (SSM) · keys, rotation"
+    k "aws-backup"                 "jobs failed plans vaults points"
+    n "Cost"
+    k "aws-cost"                   "by service, forecast · daily accounts tag budgets anomalies"
+    k "aws-cost sp -A / ri -A"     "Savings Plans / RIs in EVERY account (parallel, cached 12h)"
+    k "aws-rightsize"              "Compute Optimizer savings · ebs lambda rds idle all"
+    n "Security / ops"
+    k "aws-audit [-A]"             "posture checklist: MFA, old keys, public S3, open SGs…"
+    k "aws-security"               "Security Hub, Access Analyzer, Config, Inspector"
+    k "aws-guardduty"              "findings, worst first (-A every region)"
+    k "aws-trail"                  "CloudTrail: -u USER -k AKIA… -e EVENT -H hrs -w -E -S"
+    k "aws-iam"                    "users/MFA/key age, disable · reset  stale  roles"
+    k "aws-alarms / aws-cfn"       "alarms firing, nodata, noactions · stacks, failed, drift"
+    k "aws-health"                 "maintenance/retirements · quotas · advisor"
+    k "aws-logs"                   "groups · tail · follow · search PATTERN"
+    k "aws-whoami"                 "identity · accounts (all profiles) · support"
+    k "aws-each -g GLOB -- CMD"    "run any of these across many profiles"
+    n "Pickers: ? preview · ctrl-r refresh · ctrl-y copy · esc back.  -l = plain table."
+    n "Uses the asp/asr profile+region; -p PROFILE -r REGION override. Old: ~/aws-tools/legacy"
+}
+
+t_files() {
+    h "Files"
+    k "~/bin/ec2-fzf"              "GetInstances picker          (-h for help)"
+    k "~/bin/ssh-config-gen"       "SSH config generator         (-h for help)"
+    k "~/aws-tools/bin/aws-*"      "AWS lookup tools + aws-menu (-h on each)"
+    k "~/clssh.sh [-s] h1 h2…"     "cluster SSH; gotoaws for SSM hosts (-s forces)"
+    k "~/.config/ec2-fzf/ssm-profiles" "profiles that use gotoaws/SSM instead of ssh"
+    k "~/.ssh/config"              "Include config.d/*.conf at top, then your manual rules"
+    k "~/asp_fzf_tmux.sh"          "asp / asr / tmux AWS status"
+    k "~/.tmux.conf · ~/.bashrc · ~/.zshrc" "tmux keys/theme · Bash & Zsh integration (shell.zsh)"
+    k "~/.config/nvim"             "Neovim (LazyVim)"
+    k "~/.config/lazygit"          "lazygit theme + delta"
+    k "~/.config/herdr"            "herdr (theme = dracula)"
+    k "~/.dotfile-backups/"        "backups of tmux/bash/ssh config before changes"
+}
+
+#-----------------------------------------------------------------------------
+# Topic registry:  name|aliases|function|description   (order = full guide order)
+#-----------------------------------------------------------------------------
+TOPICS=(
+  "start||t_start|first commands: tmux, AWS profile, EC2"
+  "ec2|getinstances gi ec2-fzf|t_getinstances|GetInstances / ec2-fzf picker keys"
+  "aws|menu cost iam guardduty ecs eks lambda rds security lookups|t_aws|Alt+a menu and aws-* lookup tools"
+  "ssh||t_ssh|SSH by name, bastions, ssh-config-gen"
+  "keys|key keymap|t_keys|SSH key matching and overrides"
+  "bconn||t_bconn|shared team bastion menu"
+  "alerts|zabbix incident incident.io problems|t_alerts|Zabbix + incident.io: status bar, ack, suppress"
+  "theme|themes options colours colors|t_theme|themes and the Options menu"
+  "tmux||t_tmux|tmux keys and status bar"
+  "nvim|vim neovim vi editor|t_nvim|Neovim basics + LazyVim keys"
+  "fzf|fuzzy|t_fzf|fuzzy finder keys in shell, tmux, Neovim"
+  "git|lazygit lg|t_git|lazygit keys"
+  "claude|ai cc|t_claude|Claude Code in tmux and Neovim"
+  "gemini|gem neon|t_gemini|Gemini CLI in tmux (default model: gemini-4-neon)"
+  "fail|trouble errors debug|t_fail|when SSH fails"
+  "files|config dotfiles|t_files|where everything lives"
+)
+
+topic_names() { local t; for t in "${TOPICS[@]}"; do printf '%s ' "${t%%|*}"; done; }
+
+# Resolve a word to a topic function: exact name/alias first, then prefix.
+resolve() {
+    local w="${1,,}" t name aliases fn a
+    for t in "${TOPICS[@]}"; do
+        IFS='|' read -r name aliases fn _ <<<"$t"
+        [ "$w" = "$name" ] && { echo "$fn"; return; }
+        for a in $aliases; do [ "$w" = "$a" ] && { echo "$fn"; return; }; done
+    done
+    for t in "${TOPICS[@]}"; do
+        IFS='|' read -r name aliases fn _ <<<"$t"
+        case "$name $aliases" in "$w"*|*" $w"*) echo "$fn"; return ;; esac
+    done
+}
+
+list_topics() {
+    local t name aliases fn desc
+    printf '%sUsage:%s myhelp [topic...]   (no topic = everything)\n\n' "$B" "$R"
+    for t in "${TOPICS[@]}"; do
+        IFS='|' read -r name aliases fn desc <<<"$t"
+        printf '  %s%-8s%s %-38s %s%s%s\n' "$O" "$name" "$R" "$desc" "$D" "${aliases:+(${aliases// /, })}" "$R"
+    done
+    printf '\n  %s--login%s short summary · %s--status%s status only · %s-l%s this list\n' \
+        "$O" "$R" "$O" "$R" "$O" "$R"
+}
+
+guide() { local t; for t in "${TOPICS[@]}"; do t="${t#*|*|}"; "${t%%|*}"; done; }
+
+page() { if [ -t 1 ] && [ -z "$MYHELP_NOPAGER" ]; then less -RFX; else cat; fi; }
+
+case "$1" in
+    --login)
+        [ -e "$HOME/.config/myhelp/no-login" ] && exit 0
+        echo; status; quick; echo ;;
+    --status)
+        status ;;
+    -l|--list|list|topics)
+        list_topics ;;
+    -h|--help|help)
+        list_topics ;;
+    "")
+        { echo; status; guide; echo; } | page ;;
+    *)
+        fns=() bad=()
+        for w in "$@"; do
+            fn=$(resolve "$w")
+            if [ -n "$fn" ]; then fns+=("$fn"); else bad+=("$w"); fi
+        done
+        if [ ${#bad[@]} -gt 0 ]; then
+            printf '%sUnknown topic:%s %s\n\n' "$P" "$R" "${bad[*]}" >&2
+            list_topics >&2
+            exit 1
+        fi
+        { for fn in "${fns[@]}"; do "$fn"; done; echo; } | page ;;
+esac

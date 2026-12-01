@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# aws-whoami — who/where am I, and an overview of every configured profile.
+#
+# Usage:
+#   aws-whoami                identity, account alias, profile, region
+#   aws-whoami accounts       every profile in ~/.aws/config: account id, alias,
+#                             whether the credentials work (runs in parallel)
+#   aws-whoami support        AWS Support plan per profile (Business/Enterprise
+#                             vs Basic) — replaces aws-support-check.sh
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+me() {
+    local id alias
+    id="$(awsj sts get-caller-identity)" || exit 1
+    alias="$(aws iam list-account-aliases --query 'AccountAliases[0]' --output text 2>/dev/null)"
+    jq --arg a "${alias/None/}" --arg p "${AWS_PROFILE:-}" --arg r "$AWS_REGION" \
+        '{Profile: $p, Region: $r, Account: .Account, Alias: (if $a == "" then null else $a end), Arn, UserId}' <<<"$id" | kv | awsfz_page
+}
+
+profiles() { aws configure list-profiles 2>/dev/null | sort -u; }
+
+accounts() {
+    local mode="${1:-ids}"
+    info "checking $(profiles | wc -l) profiles (parallel, 15s timeout each)…"
+    profiles | xargs -P 8 -I{} bash -c '
+        p="$1" mode="$2"
+        out="$(timeout 15 aws sts get-caller-identity --profile "$p" --output json 2>&1)" || {
+            why="$(printf "%s" "$out" | grep -oiE "expired|AccessDenied|InvalidClientTokenId|could not be found|sso" | head -1)"
+            printf "%s\t-\t-\tFAIL %s\n" "$p" "${why:-error}"; exit 0; }
+        acct="$(printf "%s" "$out" | jq -r .Account)"
+        alias="$(timeout 10 aws iam list-account-aliases --profile "$p" --query "AccountAliases[0]" --output text 2>/dev/null)"
+        case "$alias" in ""|None) alias="-" ;; esac
+        s=ok
+        if [ "$mode" = support ]; then
+            if timeout 15 aws support describe-trusted-advisor-checks --language en --profile "$p" --region us-east-1 >/dev/null 2>&1
+            then s="Business/Enterprise"; else s="Basic (or no support API access)"; fi
+        fi
+        printf "%s\t%s\t%s\t%s\n" "$p" "$acct" "$alias" "$s"
+    ' _ {} "$mode" | sort -f \
+      | sed -E "s/\t(ok|Business\/Enterprise)\$/\t${C_GREEN}\1${C_RST}/; s/\t(FAIL.*)\$/\t${C_RED}\1${C_RST}/" | {
+        if [ "$mode" = support ]; then table $'PROFILE\tACCOUNT\tALIAS\tSUPPORT'; else table $'PROFILE\tACCOUNT\tALIAS\tCREDENTIALS'; fi
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    case "${1:-}" in
+        accounts|profiles|all) accounts ids ;;
+        support) accounts support ;;
+        *) awsfz_init; me ;;
+    esac
+}
+awsfz_run "$@"

@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# claude-fzf — Claude Code sessions in fzf: the ones running now, then past conversations.
+#
+#   claude-fzf [CLIENT PANE]   picker (Alt+Shift+c / Alt+m l pass the tmux client and pane)
+#   claude-fzf -l              print the list and exit
+#
+# Running (● busy / ○ idle) come from ~/.claude/sessions; past ones from the transcripts in
+# ~/.claude/projects (newest first, titled by /rename, else Claude's own title, else the
+# last prompt). The header shows plan usage (claude-usage).
+#
+# Keys:  Enter    running → jump to its pane (a hidden Alt+c session opens as a popup)
+#                 past    → `claude --resume` in a new window, in the conversation's directory
+#        C-v      past → resume in a split to the right of the pane you came from
+#        A-n      new claude window in the selected row's directory
+#        C-y      copy the session id      C-u refresh      Esc quit
+set -u
+
+self=$(readlink -f "$0")
+BIN=${self%/*}
+MAX=${CLAUDE_FZF_MAX:-300}
+CDIR=${CLAUDE_CONFIG_DIR:-$HOME/.claude}
+claude_bin=$(command -v claude || echo "$HOME/.local/bin/claude")
+CACHE=${XDG_CACHE_HOME:-$HOME/.cache}/claude-fzf
+mkdir -p -m 700 "$CACHE/meta" 2>/dev/null
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+rgb() { local h=${1#\#}; printf '\e[38;2;%d;%d;%dm' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+C_ORG=$(rgb "${TM_ORANGE:-#ffb86c}") C_GRN=$(rgb "${TM_GREEN:-#50fa7b}") C_CYN=$(rgb "${TM_CYAN:-#8be9fd}")
+C_DIM=$(rgb "${TM_COMMENT:-#6272a4}") C_OFF=$'\e[0m'
+
+ago() {   # epoch seconds → "5m" / "3h" / "2d"
+  local s=$(( $(date +%s) - $1 ))
+  if (( s < 3600 )); then echo "$((s/60))m"
+  elif (( s < 86400 )); then echo "$((s/3600))h"
+  else echo "$((s/86400))d"; fi
+}
+short() { local p=${1/#$HOME/\~}; echo "${p##*/}"; }
+trunc() { local s=$1 n=$2; (( ${#s} > n )) && s="${s:0:n-1}…"; printf "%-${n}s" "$s"; }
+
+# meta for a transcript, cached by mtime:  title <TAB> cwd <TAB> entrypoint (cli / sdk-cli = claude -p)
+meta() {   # file id mtime
+  local f=$1 id=$2 mt=$3 c=$CACHE/meta/$2 title cwd ep
+  if [[ -f $c ]] && [[ $(head -1 "$c") == "$mt" ]]; then sed -n 2p "$c"; return; fi
+  title=$(tac "$f" | grep -m1 -E '"type":"(custom-title|ai-title)"' | jq -r '.customTitle // .aiTitle // empty' 2>/dev/null)
+  [[ -z $title ]] && title=$(tac "$f" | grep -m1 '"type":"last-prompt"' | jq -r '.lastPrompt // empty' 2>/dev/null)
+  [[ -z $title ]] && title=$(grep -m1 '"type":"user"' "$f" | jq -r '.message.content | if type == "string" then . else (map(.text? // empty) | join(" ")) end' 2>/dev/null)
+  title=$(tr '\n\t' '  ' <<<"${title:-(empty)}" | tr -s ' ')
+  cwd=$(grep -m1 -o '"cwd":"[^"]*"' "$f" | sed 's/^"cwd":"//; s/"$//')
+  ep=$(grep -m1 -o '"entrypoint":"[^"]*"' "$f" | sed 's/^"entrypoint":"//; s/"$//')
+  printf '%s\n%s\t%s\t%s\n' "$mt" "$title" "$cwd" "${ep:-cli}" > "$c"
+  printf '%s\t%s\t%s\n' "$title" "$cwd" "${ep:-cli}"
+}
+
+# rows:  kind <TAB> session-id <TAB> cwd <TAB> tmux-target <TAB> shown text
+list() {
+  local f j pid id cwd name st tm live=" " mark col title mt ep
+  for j in "$CDIR"/sessions/*.json; do
+    [[ -f $j ]] || continue
+    IFS=$'\t' read -r pid id cwd name st tm < <(jq -r '[.pid, .sessionId, .cwd, (.name // ""), (.status // "?"), (.tmux // "")] | @tsv' "$j" 2>/dev/null)
+    [[ -n ${pid:-} ]] && kill -0 "$pid" 2>/dev/null || continue
+    live+="$id "
+    if [[ $st == busy ]]; then mark="●"; col=$C_ORG; else mark="○"; col=$C_GRN; fi
+    title=$(meta "$CDIR/projects/${cwd//[^A-Za-z0-9]/-}/$id.jsonl" "$id" "$(stat -c %Y "$CDIR/projects/${cwd//[^A-Za-z0-9]/-}/$id.jsonl" 2>/dev/null || echo 0)" 2>/dev/null | cut -f1)
+    printf 'live\t%s\t%s\t%s\t%s%s %-5s%s %s %s%s%s  %s%s%s\n' "$id" "$cwd" "$tm" \
+      "$col" "$mark" "$st" "$C_OFF" "$(trunc "$(short "$cwd")" 18)" "$C_CYN" "$(trunc "$name" 22)" "$C_OFF" \
+      "$C_DIM" "${title:-}${tm:+  [tmux ${tm%%.*}]}" "$C_OFF"
+  done
+  while IFS= read -r f; do
+    id=${f##*/}; id=${id%.jsonl}
+    [[ $live == *" $id "* ]] && continue
+    mt=$(stat -c %Y "$f")
+    IFS=$'\t' read -r title cwd ep < <(meta "$f" "$id" "$mt")
+    [[ $ep == sdk* ]] && continue   # headless `claude -p` runs (git-fzf commit messages etc.)
+    printf 'past\t%s\t%s\t\t%s  %4s%s %s %s\n' "$id" "$cwd" "$C_DIM" "$(ago "$mt")" "$C_OFF" \
+      "$(trunc "$(short "$cwd")" 18)" "$title"
+  done < <(ls -t "$CDIR"/projects/*/*.jsonl 2>/dev/null | head -n "$MAX")
+}
+
+preview() {   # kind id cwd tmux
+  local f
+  echo "${C_DIM}id  $2"; echo "dir ${3/#$HOME/\~}${C_OFF}"
+  if [[ $1 == live && -n $4 ]]; then
+    echo "${C_DIM}── pane ${4##*.} ─────────────${C_OFF}"
+    tmux capture-pane -p -e -t "${4##*.}" 2>/dev/null | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}' | tail -n "${FZF_PREVIEW_LINES:-40}"
+    return
+  fi
+  f=$(ls "$CDIR"/projects/*/"$2".jsonl 2>/dev/null | head -1)
+  [[ -n $f ]] || return
+  echo "${C_DIM}$(du -h "$f" | cut -f1) · $(date -r "$f" '+%a %d %b %H:%M')${C_OFF}"
+  echo
+  tail -n 600 "$f" | jq -r --arg u "$C_GRN" --arg a "$C_ORG" --arg o "$C_OFF" '
+    select(.type == "user" or .type == "assistant") | select(.isMeta != true)
+    | (.message.content | if type == "string" then . else (map(select(.type == "text") | .text) | join("\n")) end) as $t
+    | select($t != "" and ($t | startswith("<") | not))
+    | (if .type == "user" then $u + "› you" else $a + "✻ claude" end) + $o + "\n" + ($t | .[0:700]) + "\n"
+  ' 2>/dev/null | tail -n 80
+}
+
+copy() {
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied $1"; else echo "$1"; fi
+}
+
+open_row() {   # action kind id cwd tmux
+  local act=$1 kind=$2 id=$3 cwd=$4 tm=$5 sess pane dir
+  dir=$cwd; [[ -d $dir ]] || dir=$HOME
+  if [[ $act == new ]]; then
+    tmux new-window -c "$dir" -n "✻ $(short "$dir")" "$claude_bin"; return
+  fi
+  if [[ $kind == live ]]; then
+    [[ -n $tm ]] || { tmux display-message "claude-fzf: that session is not in tmux (pid only)"; return; }
+    sess=${tm%%:*} pane=${tm##*.}
+    if [[ $sess == claude-* ]]; then   # hidden Alt+c session: reopen it as a popup once this one closes
+      tmux run-shell -b "sleep 0.15; tmux display-popup -c '$CLIENT' -E -w 85% -h 85% -b rounded -T ' ✻ Claude · $(short "$cwd") ' \"env -u TMUX tmux attach-session -t '=$sess'\""
+    else
+      tmux switch-client -c "$CLIENT" -t "$pane" \; select-window -t "${tm#*:}" 2>/dev/null
+      tmux select-window -t "$pane" \; select-pane -t "$pane"
+    fi
+    return
+  fi
+  case $act in
+    split) tmux split-window -h -l 42% -t "$PANE" -c "$dir" "$claude_bin" --resume "$id" ;;
+    *)     tmux new-window -c "$dir" -n "✻ $(short "$dir")" "$claude_bin" --resume "$id" ;;
+  esac
+}
+
+since() {   # epoch → "HH:MM <TAB> cwd <TAB> title" for conversations active since then (shift-summary)
+  local f id mt title cwd ep
+  while IFS= read -r f; do
+    mt=$(stat -c %Y "$f"); (( mt >= $1 )) || break
+    id=${f##*/}; id=${id%.jsonl}
+    IFS=$'\t' read -r title cwd ep < <(meta "$f" "$id" "$mt")
+    [[ $ep == sdk* ]] && continue
+    printf '%s\t%s\t%s\n' "$(date -d "@$mt" +%H:%M)" "$cwd" "$title"
+  done < <(ls -t "$CDIR"/projects/*/*.jsonl 2>/dev/null)
+}
+
+case "${1:-}" in
+  _since)    since "${2:?epoch}"; exit ;;
+  -l)        list | cut -f5 | sed 's/\x1b\[[0-9;]*m//g'; exit ;;
+  _list)     list; exit ;;
+  _preview)  shift; preview "$@"; exit ;;
+  _copy)     copy "$2"; exit ;;
+  -h|--help) sed -n '2,17p' "$self" | sed 's/^# \{0,1\}//'; exit ;;
+esac
+
+CLIENT=${1:-$(tmux display -p '#{client_name}' 2>/dev/null)}
+PANE=${2:-$(tmux display -p '#{pane_id}' 2>/dev/null)}
+command -v fzf >/dev/null || { echo "claude-fzf: needs fzf" >&2; exit 1; }
+
+usage=$("$BIN/claude-usage" -l 2>/dev/null)
+out=$(list | fzf --reverse --no-sort --ansi --color "$FZF_COLORS" \
+  --delimiter $'\t' --with-nth 5 --prompt '✻ ' \
+  --header "plan usage: ${usage:-?}
+Enter jump/resume · C-v resume in split · A-n new claude here · C-y copy id · C-u refresh" \
+  --preview "'$self' _preview {1} {2} {3} {4}" --preview-window 'right,50%,wrap,<100(down,45%,wrap)' \
+  --expect 'ctrl-v,alt-n' \
+  --bind "ctrl-y:execute-silent('$self' _copy {2})" \
+  --bind "ctrl-u:reload('$self' _list)") || exit 0
+
+key=$(head -1 <<<"$out"); row=$(sed -n 2p <<<"$out")
+[[ -n $row ]] || exit 0
+IFS=$'\t' read -r kind id cwd tm _ <<<"$row"
+case $key in
+  ctrl-v) open_row split "$kind" "$id" "$cwd" "$tm" ;;
+  alt-n)  open_row new   "$kind" "$id" "$cwd" "$tm" ;;
+  *)      open_row open  "$kind" "$id" "$cwd" "$tm" ;;
+esac

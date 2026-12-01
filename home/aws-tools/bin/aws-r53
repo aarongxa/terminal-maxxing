@@ -1,0 +1,205 @@
+#!/usr/bin/env bash
+# aws-r53 — Route 53 hosted zones and records.
+#
+# Usage:
+#   aws-r53                    zone picker → records picker
+#   aws-r53 ZONE_ID|DOMAIN     straight to that zone's records
+#   aws-r53 find NAME          which zone/record answers for a name (all zones)
+#   aws-r53 test NAME [TYPE]   ask Route 53 what it answers (test-dns-answer)
+#   aws-r53 health             health checks + current status from every checker
+#   aws-r53 domains            registered domains: expiry, auto-renew, lock
+#   aws-r53 resolver           Resolver endpoints, forwarding rules + VPCs (this region)
+#
+# Records: enter full record · ctrl-y copy value · ctrl-d dig it (if installed)
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+src_zones() {
+    awsj route53 list-hosted-zones >"$AWSFZ_TMP/zones.json" || return 1
+    jqf -r '.HostedZones[] | [(.Id | split("/")[-1]), .Name, (.Id | split("/")[-1]),
+        (if .Config.PrivateZone then "private" | purple else "public" end), (.ResourceRecordSetCount | tostring),
+        (.Config.Comment | cell | .[0:50])] | @tsv' "$AWSFZ_TMP/zones.json" | sort -t$'\t' -k2,2f
+}
+H_Z=$'ZONE\tID\tTYPE\tRECORDS\tCOMMENT'
+
+zone_records() { cached "rr-$1" awsj route53 list-resource-record-sets --hosted-zone-id "$1"; }
+src_records() {
+    zone_records "$ZONE" >"$AWSFZ_TMP/rr.json" || return 1
+    jqf -r '.ResourceRecordSets | to_entries[] | .key as $i | .value
+      | [($i | tostring), (.Name | gsub("\\\\052"; "*")), (.Type | cyan), (.TTL // "alias" | tostring),
+         ((.AliasTarget.DNSName // ([.ResourceRecords[]?.Value] | join(" "))) | .[0:90]),
+         ([.SetIdentifier, (.Weight | if . then "w=\(.)" else null end), .Region, (.Failover // null)] | map(select(. != null)) | join(" ") | cell)] | @tsv' "$AWSFZ_TMP/rr.json"
+}
+H_RR=$'NAME\tTYPE\tTTL\tVALUE\tROUTING'
+rr() { jq --argjson i "$1" '.ResourceRecordSets[$i]' "$AWSFZ_TMP/rr.json"; }
+prev_rr() { rr "$1" | jq -C .; }
+rr_value() { rr "$1" | jq -r '.AliasTarget.DNSName // ([.ResourceRecords[]?.Value] | join("\n"))'; }
+
+records() {
+    export ZONE; rm -f "$AWSFZ_TMP/rows.src_records"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_RR" src_records; return; fi
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_records --header "$H_RR" --title "R53 $ZONE_NAME" --preview prev_rr \
+            --copy rr_value --expect ctrl-d --keys "enter: JSON · ctrl-y: copy value · ctrl-d: dig"; do
+        case "$PICK_KEY" in
+            ctrl-d) local n t; n="$(rr "$PICK_ID" | jq -r .Name)"; t="$(rr "$PICK_ID" | jq -r .Type)"
+                    { command -v dig >/dev/null && dig +noall +answer "$n" "$t" || getent hosts "$n"; } 2>&1 | awsfz_page ;;
+            *) rr "$PICK_ID" | awsfz_json ;;
+        esac
+    done
+    PICK_QUERY="$q"
+}
+
+zone_of() {  # id or domain → sets ZONE, ZONE_NAME
+    awsj route53 list-hosted-zones >"$AWSFZ_TMP/zones.json" || exit 1
+    local m
+    m="$(jq -r --arg q "$1" --arg d "${1%.}." '.HostedZones[] | select((.Id | endswith("/" + $q)) or .Name == $d) | "\(.Id | split("/")[-1]) \(.Name)"' "$AWSFZ_TMP/zones.json")"
+    [ -n "$m" ] || die "no hosted zone matches '$1'"
+    [ "$(wc -l <<<"$m")" -gt 1 ] && { m="$(fzf --reverse --height=40% --header="several zones (public/private) match" <<<"$m")" || exit 0; }
+    ZONE="${m%% *}" ZONE_NAME="${m#* }"
+}
+
+find_name() {
+    local n="${1%.}."
+    awsj route53 list-hosted-zones >"$AWSFZ_TMP/zones.json" || exit 1
+    jq -r '.HostedZones[] | "\(.Id | split("/")[-1]) \(.Name)"' "$AWSFZ_TMP/zones.json" | while read -r id zn; do
+        [[ "$n" == *"$zn" ]] || continue
+        zone_records "$id" | jqf -r --arg n "$n" --arg z "$zn" '.ResourceRecordSets[] | (.Name | gsub("\\\\052"; "*")) as $rn | select($rn == $n or $rn == ("*." + ($n | split(".")[1:] | join("."))))
+          | "\($z | pink)  \($rn)  \(.Type | cyan)  \(.TTL // "alias")  \(.AliasTarget.DNSName // ([.ResourceRecords[]?.Value] | join(" ")))"'
+    done
+}
+
+# --- test-dns-answer --------------------------------------------------------------------------
+test_answer() {  # name [type]
+    local n="${1%.}." t="${2:-A}" z
+    awsj route53 list-hosted-zones >"$AWSFZ_TMP/zones.json" || exit 1
+    # longest matching public zone
+    z="$(jq -r --arg n "$n" '[.HostedZones[] | select(.Config.PrivateZone | not) | select(.Name as $z | $n == $z or ($n | endswith("." + $z)))]
+          | sort_by(.Name | length) | last | select(.) | "\(.Id | split("/")[-1]) \(.Name)"' "$AWSFZ_TMP/zones.json")"
+    [ -n "$z" ] || die "no public hosted zone in this account contains $n"
+    info "zone ${z#* } (${z%% *})"
+    awsj route53 test-dns-answer --hosted-zone-id "${z%% *}" --record-name "$n" --record-type "$t" \
+      | jqf -r '{Name: .RecordName, Type: .RecordType, Response: (.ResponseCode | if . == "NOERROR" then green else red end),
+                 Answer: (.RecordData | if length == 0 then "(empty)" else join("  ") end), Nameserver, Protocol} | kv'
+}
+
+# --- Health checks ----------------------------------------------------------------------------
+hc_status() {  # id → "ok/total<TAB>first failure"
+    aws route53 get-health-check-status --health-check-id "$1" --output json 2>/dev/null \
+      | jq -r '.HealthCheckObservations as $o | ($o | map(select(.StatusReport.Status | startswith("Success"))) | length) as $ok
+          | "\($ok)/\($o | length)\t\([$o[] | select(.StatusReport.Status | startswith("Success") | not) | .StatusReport.Status][0] // "-")"' \
+      || printf 'n/a\t-'
+}
+src_health() {
+    awsj route53 list-health-checks >"$AWSFZ_TMP/hc.json" || return 1
+    local ids; ids="$(jq -r '.HealthChecks[].Id' "$AWSFZ_TMP/hc.json")"
+    [ -n "$ids" ] || return 0
+    # names (tags) in batches of 10, status in parallel
+    xargs -n 10 <<<"$ids" | while read -r -a b; do
+        aws route53 list-tags-for-resources --resource-type healthcheck --resource-ids "${b[@]}" --output json 2>/dev/null \
+          | jq -r '.ResourceTagSets[] | [.ResourceId, ([.Tags[] | select(.Key == "Name") | .Value][0] // "-")] | @tsv'
+    done >"$AWSFZ_TMP/hc-names.tsv"
+    xargs -P 8 -I{} sh -c 'printf "%s\t%s\n" "$1" "$("$2" --_call hc_status "$1")"' _ {} "$SELF" <<<"$ids" >"$AWSFZ_TMP/hc-status.tsv"
+    jqf -r --rawfile nm "$AWSFZ_TMP/hc-names.tsv" --rawfile stt "$AWSFZ_TMP/hc-status.tsv" '
+      ($nm | split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: .[1]}) | from_entries) as $names
+      | ($stt | split("\n") | map(select(. != "") | split("\t") | {key: .[0], value: {ok: .[1], err: .[2]}}) | from_entries) as $s
+      | .HealthChecks[] | .HealthCheckConfig as $c | ($s[.Id] // {ok: "n/a", err: "-"}) as $x
+      | ($x.ok | split("/")) as $p
+      | [.Id, ($names[.Id] // "-"), $c.Type,
+         (($c.FullyQualifiedDomainName // $c.IPAddress // (if $c.Type == "CALCULATED" then "\($c.ChildHealthChecks | length) children" elif $c.AlarmIdentifier then "alarm " + $c.AlarmIdentifier.Name else "-" end))
+           + (if $c.Port then ":\($c.Port)" else "" end) + ($c.ResourcePath // "")),
+         (if $c.Disabled then "disabled" | dim
+          elif ($p | length) < 2 then $x.ok
+          elif $p[0] == $p[1] then "healthy " + $x.ok | green
+          elif ($p[0] | tonumber) * 2 > ($p[1] | tonumber) then "degraded " + $x.ok | orange
+          else "FAILING " + $x.ok | red end),
+         ($x.err | .[0:70] | cell), .Id] | @tsv' "$AWSFZ_TMP/hc.json"
+}
+H_HC=$'NAME\tTYPE\tTARGET\tSTATUS\tFIRST_FAILURE\tID'
+prev_hc() {
+    jqf -r --arg id "$1" '.HealthChecks[] | select(.Id == $id) | .HealthCheckConfig | del(.Regions) | kv' "$AWSFZ_TMP/hc.json"
+    section "Checkers"
+    awsj route53 get-health-check-status --health-check-id "$1" \
+      | jqf -r '.HealthCheckObservations | sort_by(.Region)[] | [.Region, .IPAddress, (.StatusReport.CheckedTime | d),
+            (.StatusReport.Status | .[0:90] | if startswith("Success") then green else red end)] | @tsv' \
+      | table $'REGION\tCHECKER_IP\tCHECKED\tSTATUS'
+}
+health() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_HC" src_health; return; fi
+    while awsfz_pick --source src_health --header "$H_HC" --title "R53 health checks" --preview prev_hc --keys "enter: details"; do
+        prev_hc "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Registered domains -----------------------------------------------------------------------
+src_domains() {
+    awsj route53domains list-domains --region us-east-1 >"$AWSFZ_TMP/domains.json" || return 1
+    jqf -r '.Domains[] | (.Expiry | until_days) as $l |
+        [.DomainName, .DomainName, (.Expiry | day),
+         (if $l == null then "-" elif $l < 30 then "\($l)d" | red elif $l < 60 then "\($l)d" | orange else "\($l)d" end),
+         (if .AutoRenew then "yes" else "NO" | (if $l != null and $l < 60 then red else orange end) end),
+         (if .TransferLock then "locked" else "unlocked" | orange end), ($l // 99999 | tostring)] | @tsv' "$AWSFZ_TMP/domains.json" \
+      | sort -t$'\t' -k7,7n | cut -f1-6
+}
+H_DOM=$'DOMAIN\tEXPIRES\tLEFT\tAUTO_RENEW\tTRANSFER_LOCK'
+prev_domain() {
+    awsj route53domains get-domain-detail --region us-east-1 --domain-name "$1" \
+      | jqf -r '{Domain: .DomainName, Registrar: .RegistrarName, Created: (.CreationDate | d), Expires: (.ExpirationDate | d),
+          Updated: (.UpdatedDate | d), AutoRenew, Status: .StatusList, Nameservers: [.Nameservers[].Name],
+          DNSSEC: ([.DnssecKeys[]?] | length | if . > 0 then "\(.) keys" else "off" end),
+          AdminPrivacy, RegistrantPrivacy, TechPrivacy, AbuseContact: .AbuseContactEmail} | kv'
+}
+domains() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_DOM" src_domains; return; fi
+    while awsfz_pick --source src_domains --header "$H_DOM" --title "R53 domains" --preview prev_domain --keys "enter: details"; do
+        prev_domain "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Resolver -------------------------------------------------------------------------------
+resolver() {
+    local r="$AWS_REGION" e rl as
+    e="$(awsj route53resolver list-resolver-endpoints --region "$r")" || exit 1
+    rl="$(awsj route53resolver list-resolver-rules --region "$r")" || exit 1
+    as="$(awsj route53resolver list-resolver-rule-associations --region "$r" 2>/dev/null || echo '{}')"
+    {
+        printf '%sRoute 53 Resolver · %s · %s%s\n' "$C_PINK$C_B" "${AWS_PROFILE:-env}" "$r" "$C_RST"
+        section "Endpoints"
+        jqf -r '.ResolverEndpoints[]? | [(.Name // .Id), .Id, .Direction, (.Status | st), .HostVPCId, (.IpAddressCount | tostring),
+            ((.ResolverEndpointType // "IPV4") | ascii_downcase)] | @tsv' <<<"$e" \
+          | table $'NAME\tID\tDIRECTION\tSTATUS\tVPC\tIPS\tTYPE'
+        local ids; ids="$(jq -r '.ResolverEndpoints[]?.Id' <<<"$e")"
+        for id in $ids; do
+            printf '\n  %s%s%s\n' "$C_CYAN" "$id" "$C_RST"
+            aws route53resolver list-resolver-endpoint-ip-addresses --region "$r" --resolver-endpoint-id "$id" --output json 2>/dev/null \
+              | jq -r '.IpAddresses[]? | "    \(.Ip // .Ipv6)  \(.SubnetId)  \(.Status)"'
+        done
+        section "Rules"
+        jqf -r --argjson a "$as" '
+          ($a.ResolverRuleAssociations // [] | group_by(.ResolverRuleId) | map({key: .[0].ResolverRuleId, value: map(.VPCId)}) | from_entries) as $vpcs
+          | .ResolverRules[]? | [(.Name // "-" | cell), .DomainName, .RuleType,
+             ([.TargetIps[]? | "\(.Ip // .Ipv6):\(.Port)"] | join(" ") | cell), (.ResolverEndpointId // "-"),
+             (.ShareStatus | ascii_downcase), (($vpcs[.Id] // []) | if length == 0 then "-" else join(" ") end)] | @tsv' <<<"$rl" \
+          | table $'NAME\tDOMAIN\tTYPE\tTARGETS\tENDPOINT\tSHARED\tVPCS'
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init global
+    case "${1:-}" in
+        find) [ -n "${2:-}" ] || die "usage: aws-r53 find NAME"; find_name "$2" | awsfz_page; exit ;;
+        test) [ -n "${2:-}" ] || die "usage: aws-r53 test NAME [TYPE]"; test_answer "$2" "${3:-A}"; exit ;;
+        health|hc) health; exit ;;
+        domains|domain|registered) domains; exit ;;
+        resolver|resolvers) resolver; exit ;;
+        "") ;;
+        *) zone_of "$1"; records; exit ;;
+    esac
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_Z" src_zones; exit; fi
+    while awsfz_pick --source src_zones --header "$H_Z" --title "Route 53" --keys "enter: records"; do
+        ZONE="$PICK_ID"; ZONE_NAME="$(jq -r --arg z "/hostedzone/$PICK_ID" '.HostedZones[] | select(.Id == $z) | .Name' "$AWSFZ_TMP/zones.json")"
+        local q="$PICK_QUERY"; records; PICK_QUERY="$q"
+    done
+}
+awsfz_run "$@"

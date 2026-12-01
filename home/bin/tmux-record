@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# tmux-record — record a pane to a timestamped text log (for incident timelines).
+#
+#   tmux-record toggle [PANE]   start / stop recording PANE (prefix P, Alt+m P)
+#   tmux-record list            fzf over recordings (Alt+m L):
+#                                 Enter view (less) · A-c hand to Claude (docs-scribe:
+#                                 postmortem timeline, notes included) · C-y copy path · C-o open in nvim
+#                                 C-t copy the notes timeline · A-s summary by Claude (shown when done;
+#                                 ≡ marks recordings that have one; A-S writes it again)
+#   tmux-record summary FILE    Claude writes a few sentences on the work performed to a
+#                               separate file: FILE without .log + .summary.md (claude -p, no tools)
+#   tmux-record stop-all        stop every recording
+#   tmux-record note [PANE]     add a timestamped note "✎ …" (Alt+n): to the pane's recording, else
+#                               the newest live one, else ~/incident-logs/DATE/notes.log
+#   tmux-record timeline FILE   the notes (and start / stop) as a UTC timeline, for incident.io /
+#                               Slack / Teams (C-t in the list copies it to the clipboard)
+#
+# Files: ~/incident-logs/YYYY-MM-DD/HHMMSS_<session>_<window>_<pane>.log (dir mode 700).
+# Each line gets an HH:MM:SS stamp; colour codes, cursor moves and carriage-return
+# redraws are stripped. A start includes the last 500 lines of scrollback, marked, so
+# what you ran before you thought to record is kept. Bar shows ⏺ REC N while any pane
+# records; a recording pane's header shows ⏺. Everything on screen is logged —
+# including secrets you print — so the folder stays private to you.
+set -u
+self=$(readlink -f "$0")
+LOGROOT=${TMUX_RECORD_DIR:-$HOME/incident-logs}
+SCROLLBACK=${TMUX_RECORD_SCROLLBACK:-500}
+
+recount() {
+  local n
+  n=$(tmux list-panes -a -F '#{@recording}' 2>/dev/null | grep -c '^1$')
+  if (( n )); then tmux set -g @rec_count "$n"; else tmux set -gu @rec_count; fi
+  tmux refresh-client -S 2>/dev/null
+}
+
+clean() {   # terminal stream → stamped plain lines
+  exec perl -MPOSIX=strftime -e '
+    $| = 1; my $buf = "";
+    sub out { my $l = shift;
+      $l =~ s/\e\][^\a\e]*(?:\a|\e\\)//g;          # OSC (titles, hyperlinks)
+      $l =~ s/\e\[[0-?]*[ -\/]*[@-~]//g;           # CSI (colours, cursor)
+      $l =~ s/\e[()][0-9A-Za-z]//g; $l =~ s/\e[=>78DEMc]//g;
+      1 while $l =~ s/[^\x08\r]\x08//;  $l =~ s/\x08//g;  # backspaces
+      $l =~ s/.*\r(?=.)//;  $l =~ s/\r//g;                # carriage-return redraws
+      $l =~ s/[\x00-\x1f\x7f]//g;
+      print strftime("%H:%M:%S ", localtime), $l, "\n" if $l =~ /\S/;
+    }
+    while (sysread(STDIN, my $chunk, 4096)) {
+      $buf .= $chunk;
+      while ($buf =~ s/^(.*?)\n//s) { out($1) }
+    }
+    out($buf) if length $buf;
+    print "# ---- recording stopped ", strftime("%Y-%m-%d %H:%M:%S %Z", localtime), " ----\n";
+  '
+}
+
+start() {   # pane
+  local p=$1 meta day f
+  meta=$(tmux display -p -t "$p" '#{session_name}	#{window_name}	#{pane_index}	#{pane_current_command}	#{pane_current_path}	#{pane_title}')
+  IFS=$'\t' read -r s w i cmd path title <<<"$meta"
+  day=$LOGROOT/$(date +%F)
+  mkdir -p -m 700 "$LOGROOT" "$day"
+  f=$day/$(date +%H%M%S)_$(printf '%s_%s_%s' "$s" "$w" "$i" | tr -c 'A-Za-z0-9._-' '_').log
+  ( umask 077
+    { echo "# ---- recording started $(date '+%Y-%m-%d %H:%M:%S %Z') ----"
+      echo "# local host: $(hostname)  tmux: $s:$w.$i  running: $cmd  title: $title"
+      echo "# dir: $path"
+      if (( SCROLLBACK > 0 )); then
+        echo "# ---- last $SCROLLBACK lines of scrollback before recording (no timestamps) ----"
+        tmux capture-pane -p -J -t "$p" -S "-$SCROLLBACK" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+        echo "# ---- live from here ----"
+      fi
+    } > "$f" )
+  tmux pipe-pane -t "$p" "exec '$self' _clean >> '$f'"
+  tmux set -p -t "$p" @recording 1
+  tmux set -p -t "$p" @recording_file "$f"
+  recount
+  tmux display-message "⏺ recording → ${f/#$HOME/\~}   (prefix P stops)"
+}
+
+stop() {   # pane
+  local p=$1 f
+  f=$(tmux display -p -t "$p" '#{@recording_file}')
+  tmux pipe-pane -t "$p"
+  tmux set -pu -t "$p" @recording; tmux set -pu -t "$p" @recording_file
+  recount
+  tmux display-message "⏹ saved ${f/#$HOME/\~}   (Alt+m L: recordings)"
+}
+
+toggle() {
+  local p=${1:-$(tmux display -p '#{pane_id}')}
+  if [[ $(tmux display -p -t "$p" '#{@recording}') == 1 ]]; then stop "$p"; else start "$p"; fi
+}
+
+note() {   # [pane] — asks for the text (runs in a small popup), appends "HH:MM:SS ✎ NOTE: text"
+  local p=${1:-} f txt day
+  [[ $p == %* ]] || p=$(tmux display -p '#{pane_id}')
+  f=$(tmux display -p -t "$p" '#{@recording_file}' 2>/dev/null)
+  if [[ -z $f ]]; then   # newest live recording anywhere
+    f=$(tmux list-panes -a -F '#{@recording_file}' 2>/dev/null | grep . | xargs -r ls -t 2>/dev/null | head -1)
+  fi
+  if [[ -z $f ]]; then
+    day=$LOGROOT/$(date +%F); mkdir -p -m 700 "$LOGROOT" "$day"; f=$day/notes.log
+    [[ -e $f ]] || ( umask 077; echo "# ---- notes $(date '+%Y-%m-%d %Z') (no pane was recording) ----" > "$f" )
+  fi
+  printf '✎ note → %s\n' "${f/#$HOME/\~}"
+  IFS= read -r -e -p '> ' txt </dev/tty || return 0
+  [[ -n ${txt// } ]] || return 0
+  printf '%s ✎ NOTE: %s\n' "$(date +%H:%M:%S)" "$txt" >> "$f"
+  tmux display-message -d 2500 "✎ noted ($(date +%H:%M)) in ${f##*/}"
+}
+
+timeline() {   # file → "- HH:MM UTC (HH:MM local) — text" lines
+  local f=$1 day
+  day=$(basename "$(dirname "$f")"); [[ $day =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]] || day=$(date -r "$f" +%F)
+  grep -E '^[0-9]{2}:[0-9]{2}:[0-9]{2} ✎ NOTE: |^# ---- recording (started|stopped)' "$f" | while IFS= read -r l; do
+    if [[ $l == "# ---- recording started "* ]]; then t=${l#*started }; t=${t% ----}; e=$(date -d "$t" +%s 2>/dev/null) || continue; txt="recording started (${f##*/})"
+    elif [[ $l == "# ---- recording stopped "* ]]; then t=${l#*stopped }; t=${t% ----}; e=$(date -d "$t" +%s 2>/dev/null) || continue; txt="recording stopped"
+    else e=$(date -d "$day ${l:0:8}" +%s) || continue; txt=${l#*NOTE: }; fi
+    printf -- '- %s UTC (%s local) — %s\n' "$(date -u -d "@$e" +%H:%M)" "$(date -d "@$e" +%H:%M)" "$txt"
+  done
+}
+
+summary() {   # file → <file>.summary.md: a few sentences by claude -p (no tools; the log goes on stdin)
+  local f=$1 out tmp claude_bin sz max=400000 txt rc err
+  [[ -r $f ]] || { echo "tmux-record: no such recording: $f" >&2; return 1; }
+  out=${f%.log}.summary.md
+  claude_bin=${CLAUDE_BIN:-$(command -v claude || echo "$HOME/.local/bin/claude")}   # CLAUDE_BIN: tests
+  sz=$(stat -c %s "$f")
+  err=$(mktemp) || return 1
+  # A summariser only: no tools, no MCP servers (e.g. CloudTrail), no skills, no user settings
+  # (hooks, output style: only "project" settings, and the log folder has none), its own system
+  # prompt. Runs from the log's folder so no project CLAUDE.md applies. (--bare would skip more,
+  # but it accepts only an API key, not your Claude login.)
+  txt=$(cd "$(dirname "$f")" && { (( sz > max )) && echo "# (only the last $max of $sz bytes are included)"; tail -c "$max" "$f"; } |
+    "$claude_bin" -p --no-session-persistence --tools "" --strict-mcp-config --disable-slash-commands \
+      --setting-sources project ${TMUX_RECORD_SUMMARY_MODEL:+--model "$TMUX_RECORD_SUMMARY_MODEL"} \
+      --system-prompt "You summarise terminal recordings. You have no tools and you do not investigate, advise or review; you only describe what the log shows. Reply with one plain paragraph of 3 to 5 sentences and nothing else: no headings, bullets, bold, code blocks, warnings or next steps." \
+      "The input is a timestamped terminal recording of a tmux pane (an engineer's shell session; lines with ✎ NOTE: are their own notes). Summarise the work performed in 3 to 5 plain sentences: what was looked at, what was found, what was changed, and how it ended. Name hosts, services, tickets and commands as they appear. Do not invent anything that is not in the log, and never repeat secrets, tokens or passwords. Output only the sentences." 2>"$err"); rc=$?
+  if (( rc != 0 )) || [[ -z ${txt//[[:space:]]/} ]]; then
+    echo "tmux-record: no summary from Claude: $(head -c 300 "$err") ${txt:0:300}" >&2; rm -f "$err"; return 1
+  fi
+  rm -f "$err"
+  tmp=$(umask 077; mktemp "$out.XXXXXX") || return 1
+  { echo "# Summary — ${f##*/}"; echo
+    echo "_Recording: ${f/#$HOME/\~} · summarised $(date '+%Y-%m-%d %H:%M %Z') by Claude_"; echo
+    printf '%s\n' "$txt"; } >"$tmp" && mv "$tmp" "$out" && echo "$out"
+}
+
+summary_show() {   # file — from the list (A-s): runs in the popup, then shows the summary
+  local f=$1 out pid i=0 sp='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏' res
+  clear
+  printf '\n  ≡ Claude is summarising %s …  (usually 15–60 s; Ctrl+c cancels)\n\n' "${f##*/}"
+  res=$(mktemp) || return 1
+  summary "$f" >"$res" 2>&1 & pid=$!
+  while kill -0 "$pid" 2>/dev/null; do printf '\r  %s %ds ' "${sp:i%10:1}" $((i / 5)); sleep 0.2; ((i++)); done
+  wait "$pid"; local rc=$?
+  out=$(<"$res"); rm -f "$res"
+  if (( rc == 0 )); then
+    tmux display-message -d 5000 "≡ summary saved: ${out/#$HOME/\~}"
+    less -R "$out"
+  else
+    printf '\r  ✖ %s\n\n  Press a key…' "$out"; read -rsn1 </dev/tty
+  fi
+}
+
+list_files() {
+  [[ -d $LOGROOT ]] || return 0
+  find "$LOGROOT" -name '*.log' -printf '%T@\t%p\t%s\n' | sort -rn | while IFS=$'\t' read -r _ f sz; do
+    local live=" " sm=" "; tmux list-panes -a -F '#{@recording_file}' 2>/dev/null | grep -qxF "$f" && live="⏺"
+    [[ -e ${f%.log}.summary.md ]] && sm="≡"
+    printf '%s\t%s%s %s  %6s  %s\n' "$f" "$live" "$sm" "$(date -r "$f" '+%a %d %b %H:%M')" "$(numfmt --to=iec "$sz")" "${f#$LOGROOT/}"
+  done
+}
+
+list_menu() {
+  local out key f
+  while :; do
+    out=$(list_files | fzf --reverse --no-sort --ansi -d $'\t' --with-nth 2 --prompt ' recordings ❯ ' \
+      --header 'Enter view · A-s ≡ summary (Claude; A-S redo) · A-c ✻ Claude: postmortem timeline (docs-scribe) · C-t copy notes timeline · C-o nvim · C-y copy path · Esc quit' \
+      --expect=alt-c,alt-s,alt-S,ctrl-o,ctrl-y,ctrl-t \
+      --preview 's={1}; s=${s%.log}.summary.md; if [ -e "$s" ]; then sed 1,4d "$s" | fold -s -w "$FZF_PREVIEW_COLUMNS"; echo "────────"; fi; tail -n 200 {1}' \
+      --preview-window 'down,60%,follow') || return 0
+    key=$(head -1 <<<"$out"); f=$(sed -n 2p <<<"$out" | cut -f1)
+    [[ -n $f ]] || return 0
+    case $key in
+      alt-c)  "${self%/*}/claude-ask" -k recording -n "rec $(basename "$f" .log | cut -c1-18)" -d "$(dirname "$f")" \
+                "Read the terminal recording at $f (timestamped shell session from an incident or investigation). Build a UTC-converted timeline of what was checked, what was found and what was changed (lines with ✎ NOTE: are the engineer's own notes — use them as anchors), note open questions, and draft the postmortem timeline section. Quote commands exactly; do not invent steps that are not in the log."
+              return 0 ;;
+      alt-s)  if [[ -e ${f%.log}.summary.md ]] && [[ ${f%.log}.summary.md -nt $f ]]; then less -R "${f%.log}.summary.md"   # up to date: just show it
+              else summary_show "$f"; fi ;;
+      alt-S)  summary_show "$f" ;;
+      ctrl-o) ${EDITOR:-nvim} "$f" ;;
+      ctrl-y) tmux set-buffer -w -- "$f"; tmux display-message "copied $f" ;;
+      ctrl-t) local tl; tl=$(timeline "$f")
+              if [[ -z $tl ]]; then tmux display-message "no notes in ${f##*/} (Alt+n adds one)"
+              else tmux set-buffer -w -- "$tl"; tmux display-message "copied $(wc -l <<<"$tl") timeline lines (paste into incident.io / Slack)"; fi ;;
+      *)      less -R +G "$f" ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  toggle)   toggle "${2:-}" ;;
+  list)     list_menu ;;
+  note)     note "${2:-}" ;;
+  timeline) timeline "${2:?file}" ;;
+  summary)  summary "${2:?file}" ;;
+  stop-all) while read -r p r; do [[ $r == 1 ]] && stop "$p"; done < <(tmux list-panes -a -F '#{pane_id} #{@recording}') ;;
+  _clean)   clean ;;
+  _recount) recount ;;
+  *)        sed -n '2,23p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

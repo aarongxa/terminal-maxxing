@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# aws-events — EventBridge rules (every event bus) and EventBridge Scheduler
+#              schedules: what runs when, and what it triggers.
+#
+# Usage:
+#   aws-events [filter]      rules: bus, schedule or event pattern, state, targets
+#   aws-events schedules     EventBridge Scheduler schedules: cron/rate, timezone,
+#                            state, target
+#
+# Rules:     enter full rule + targets (JSON) · ctrl-s schedules · ctrl-y copy ARN
+# Schedules: enter full schedule (JSON) · ctrl-y copy ARN
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+safe() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+# target ARN → short "service:name"
+SHORT_JQ='def short: if . == null then "-" else split(":") | .[2] as $svc
+    | (.[5:] | join(":") | gsub("^:+|:+$"; "") | sub("^function:"; "") | split("/") | last // "") as $r
+    | if $r == "" then $svc else "\($svc):\($r)" end end;'
+
+targets_of() {  # bus rule → targets JSON file (worker, run in parallel)
+    aws events list-targets-by-rule --event-bus-name "$1" --rule "$2" --output json 2>/dev/null \
+        >"$AWSFZ_TMP/t.$(safe "$1.$2")" || echo '{"Targets":[]}' >"$AWSFZ_TMP/t.$(safe "$1.$2")"
+}
+
+src_rules() {
+    local b
+    awsj events list-event-buses >"$AWSFZ_TMP/buses.json" || return 1
+    jq -r '.EventBuses[].Name' "$AWSFZ_TMP/buses.json" | while read -r b; do
+        aws events list-rules --event-bus-name "$b" --output json 2>/dev/null | jq -c '.Rules[]'
+    done | jq -s . >"$AWSFZ_TMP/rules.json"
+    jq -r '.[] | "\(.EventBusName // "default")\t\(.Name)"' "$AWSFZ_TMP/rules.json" \
+        | xargs -r -P 8 -d '\n' -I{} sh -c 'b="${1%%	*}"; r="${1#*	}"; "$2" --_call targets_of "$b" "$r"' _ {} "$SELF"
+    jq -c '.[]' "$AWSFZ_TMP/rules.json" | while read -r j; do
+        b="$(jq -r '.EventBusName // "default"' <<<"$j")"; r="$(jq -r .Name <<<"$j")"
+        jq -c --argjson r "$j" '$r + {Targets: .Targets}' "$AWSFZ_TMP/t.$(safe "$b.$r")"
+    done | jq -s . >"$AWSFZ_TMP/rules-t.json"
+    jqf -r "$SHORT_JQ"'.[] | [.Arn, .Name, (.EventBusName // "default"), (.State | st),
+        (if .ScheduleExpression then .ScheduleExpression | cyan
+         else (.EventPattern // "{}" | fromjson | [.source // [] | .[]] | join(",") | "pattern " + .) end | .[0:60]),
+        ([.Targets[].Arn | short] | if length == 0 then "none" | orange else join(" ") end | .[0:70]),
+        (.ManagedBy // "-" | split(".")[0])] | @tsv' "$AWSFZ_TMP/rules-t.json" | sort -t$'\t' -k3,3 -k2,2f
+}
+H_R=$'RULE\tBUS\tSTATE\tSCHEDULE_OR_PATTERN\tTARGETS\tMANAGED_BY'
+
+rule() { jq --arg a "$1" '.[] | select(.Arn == $a)' "$AWSFZ_TMP/rules-t.json"; }
+prev_rule() {
+    rule "$1" | jqf -r "$SHORT_JQ"'{Rule: .Name, Bus: (.EventBusName // "default"), State: (.State | st),
+        Schedule: .ScheduleExpression, Description: .Description, ManagedBy: .ManagedBy, Role: .RoleArn,
+        Targets: [.Targets[] | "\(.Arn | short)\(if .Input then "  input=" + (.Input | .[0:80]) else "" end)"]} | kv'
+    rule "$1" | jq -r '.EventPattern // empty' | { read -r p && { section "Event pattern"; jq -C . <<<"$p"; }; }
+    return 0
+}
+
+rules() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_R" src_rules; return; fi
+    while awsfz_pick --source src_rules --header "$H_R" --title EventBridge --preview prev_rule \
+            --expect ctrl-s --keys "enter: JSON · ctrl-s: scheduler schedules · ctrl-y: ARN"; do
+        case "$PICK_KEY" in
+            ctrl-s) local q="$PICK_QUERY"; schedules; PICK_QUERY="$q" ;;
+            *) rule "$PICK_ID" | jq '.EventPattern |= (if . then fromjson else . end)' | awsfz_json ;;
+        esac
+    done
+}
+
+# --- Scheduler ----------------------------------------------------------------------------------
+get_schedule() {  # group name → JSON file (worker)
+    aws scheduler get-schedule --group-name "$1" --name "$2" --output json 2>/dev/null >"$AWSFZ_TMP/s.$(safe "$1.$2")"
+}
+src_schedules() {
+    awsj scheduler list-schedules >"$AWSFZ_TMP/sched.json" || return 1
+    jq -r '.Schedules[] | "\(.GroupName)\t\(.Name)"' "$AWSFZ_TMP/sched.json" \
+        | xargs -r -P 8 -d '\n' -I{} sh -c 'g="${1%%	*}"; n="${1#*	}"; "$2" --_call get_schedule "$g" "$n"' _ {} "$SELF"
+    jq -r '.Schedules[] | "\(.GroupName).\(.Name)"' "$AWSFZ_TMP/sched.json" | while read -r k; do
+        cat "$AWSFZ_TMP/s.$(safe "$k")" 2>/dev/null
+    done | jq -s . >"$AWSFZ_TMP/sched-full.json"
+    jqf -r "$SHORT_JQ"'.[] | [.Arn, .Name, .GroupName, (.State | st), (.ScheduleExpression | cyan),
+        (.ScheduleExpressionTimezone // "UTC"), (.Target.Arn | short | .[0:60]), (.EndDate | day), (.LastModificationDate | day)] | @tsv' \
+        "$AWSFZ_TMP/sched-full.json" | sort -t$'\t' -k3,3 -k2,2f
+}
+H_S=$'SCHEDULE\tGROUP\tSTATE\tEXPRESSION\tTIMEZONE\tTARGET\tENDS\tMODIFIED'
+sched() { jq --arg a "$1" '.[] | select(.Arn == $a)' "$AWSFZ_TMP/sched-full.json"; }
+prev_sched() {
+    sched "$1" | jqf -r '{Schedule: .Name, Group: .GroupName, State: (.State | st), Expression: .ScheduleExpression,
+        Timezone: (.ScheduleExpressionTimezone // "UTC"), Description: .Description, Start: (.StartDate | d), End: (.EndDate | d),
+        "Flexible window": (.FlexibleTimeWindow.Mode // "-"), Target: .Target.Arn, Role: (.Target.RoleArn // "-" | split("/")[-1]),
+        Input: (.Target.Input // "-" | .[0:300]), Retries: (.Target.RetryPolicy // {} | flat),
+        "Dead-letter": (.Target.DeadLetterConfig.Arn // "-"), "After completion": .ActionAfterCompletion} | kv'
+}
+schedules() {
+    rm -f "$AWSFZ_TMP/rows.src_schedules"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_S" src_schedules; return; fi
+    PICK_QUERY=""
+    while awsfz_pick --source src_schedules --header "$H_S" --title "Scheduler" --preview prev_sched --keys "enter: JSON · ctrl-y: ARN"; do
+        sched "$PICK_ID" | awsfz_json
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        schedules|schedule|scheduler) schedules ;;
+        *) rules "$@" ;;
+    esac
+}
+awsfz_run "$@"

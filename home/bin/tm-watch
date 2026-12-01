@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# tm-watch — keep an eye on things; a status-bar pill and a pop-up message when one changes.
+#
+#   tm-watch                       print the bar segment "󰈈 ◐1 ✖1 ✔2" (empty with no watches);
+#                                  reads a cache, refreshes in the background every WATCH_INTERVAL
+#   tm-watch list                  picker (Alt+W): Enter open · C-x stop watching · A-x drop finished
+#                                  C-n watch a command · C-u check now · Esc quit
+#   tm-watch add KIND TARGET [LABEL]
+#   tm-watch rm ID · refresh · show
+#
+# Kinds, and where they are added from (A-v in each picker):
+#   jenkins  build URL                Jenkins builds / running (jenkins-fzf)   ◐ running → ✔ / ✖
+#   jira     issue key                jira-fzf                                 status changes, edits
+#   zabbix   event id                 zabbix-fzf problems                      ✖ open → ✔ resolved
+#   incident incident id              incident-fzf                             status / severity
+#   k8s      cluster|namespace|owner  k8s-fzf fleet (the pod's Deployment…)   pods not running, restarts
+#   cmd      shell command            C-n here, or: tm-watch add cmd 'curl -sf https://x/health' api
+#                                     ✔ exit 0 / ✖ otherwise; a change of output or exit status notifies
+# Finished ones (build done, problem resolved, issue done, incident closed) stay WATCH_KEEP
+# seconds (1 h) after they finish, then drop off. Off: Alt+m O → "Watches in status bar".
+# Settings (env): WATCH_INTERVAL=30 WATCH_KEEP=3600
+set -u
+self=$0; [[ -L $0 ]] && self=$(readlink -f "$0")   # the bar runs this every 2 s: no forks unless needed
+BIN=${self%/*}
+WATCH_INTERVAL=${WATCH_INTERVAL:-30} WATCH_KEEP=${WATCH_KEEP:-3600}
+DIR=${XDG_STATE_HOME:-$HOME/.local/state}/terminal-maxxing/watch
+LIST=$DIR/watches.tsv            # id kind target label added
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/tm-watch
+else CACHE=$HOME/.cache/tm-watch; fi
+
+segment() {   # builtins only
+  local t=0 pill=""
+  [[ -s $LIST ]] || return 0
+  [[ -d $CACHE ]] || mkdir -p -m 700 "$CACHE" 2>/dev/null || return 0
+  [[ -r $CACHE/stamp ]] && read -r t <"$CACHE/stamp"
+  [[ $t =~ ^[0-9]+$ ]] || t=0
+  if (( EPOCHSECONDS - t >= WATCH_INTERVAL )); then
+    echo "$EPOCHSECONDS" >"$CACHE/stamp"
+    setsid "$self" refresh >/dev/null 2>&1 </dev/null &
+  fi
+  [[ -r $CACHE/pill ]] && read -r pill <"$CACHE/pill"
+  [[ -n $pill ]] && printf '%s' "$pill"
+  return 0
+}
+
+notify() {   # message → every attached tmux client
+  local c
+  while read -r c; do tmux display-message -c "$c" -d 8000 "${1//#/##}" 2>/dev/null
+  done < <(tmux list-clients -F '#{client_name}' 2>/dev/null)
+}
+
+provider() {   # kind target → "level<TAB>state<TAB>text<TAB>final"
+  case $1 in
+    jenkins)  "$BIN/jenkins-fzf" _state "$2" ;;
+    jira)     "$BIN/jira-fzf" _state "$2" ;;
+    zabbix)   "$BIN/zabbix-fzf" _state "$2" ;;
+    incident) "$BIN/incident-fzf" _state "$2" ;;
+    k8s)      "$BIN/k8s-health" _state "$2" ;;
+    cmd)      local out rc
+              out=$(timeout 20 bash -c "$2" 2>&1); rc=$?
+              out=$(tail -1 <<<"$out" | tr '\t' ' ' | cut -c1-80)
+              printf '%s\t%s\t%s\t0\n' "$( ((rc)) && echo bad || echo ok)" "$rc:$(cksum <<<"$out" | cut -d' ' -f1)" \
+                "$( ((rc)) && echo "exit $rc · ")$out" ;;
+    *)        printf 'bad\t?\tunknown kind %s\t0\n' "$1" ;;
+  esac
+}
+
+icon() { case $1 in run) echo "◐" ;; ok) echo "✔" ;; warn) echo "⚠" ;; bad) echo "✖" ;; gone) echo "⊘" ;; *) echo "·" ;; esac; }
+
+refresh() {
+  mkdir -p -m 700 "$CACHE" "$DIR/st" "$DIR/log"
+  exec 9>"$CACHE/lock"; flock -n 9 || return 0
+  [[ -s $LIST ]] || { : >"$CACHE/pill"; return 0; }
+  local id kind target label added pids=() now=$EPOCHSECONDS
+  while IFS=$'\t' read -r id kind target label added; do
+    [[ -n $id ]] || continue
+    ( r=$(timeout 30 "$self" _provider "$kind" "$target" 2>/dev/null | head -1)
+      [[ -n $r ]] && printf '%s\n' "$r" >"$CACHE/new.$id" ) &
+    pids+=($!)
+  done <"$LIST"
+  (( ${#pids[@]} )) && wait "${pids[@]}"
+
+  local level state text final old ostate ochanged n_run=0 n_ok=0 n_warn=0 n_bad=0 n_gone=0
+  while IFS=$'\t' read -r id kind target label added; do
+    [[ -n $id ]] || continue
+    old=""; [[ -r $DIR/st/$id ]] && old=$(<"$DIR/st/$id")
+    IFS=$'\t' read -r _ ostate _ _ ochanged <<<"$old"
+    if [[ -s $CACHE/new.$id ]]; then
+      IFS=$'\t' read -r level state text final <"$CACHE/new.$id"
+      if [[ $state != "${ostate:-}" ]]; then
+        printf '%s\t%s\t%s\t%s\t%s\n' "$level" "$state" "$text" "$final" "$now" >"$DIR/st/$id"
+        printf '%s\t%s %s\n' "$now" "$(icon "$level")" "$text" >>"$DIR/log/$id"
+        [[ -n $old ]] && notify "󰈈 $(icon "$level") $label · $text"
+        ochanged=$now
+      fi
+    elif [[ -n $old ]]; then
+      IFS=$'\t' read -r level state text final _ <<<"$old"    # no answer this time: keep the last state
+    else
+      level=run final=0; printf 'run\t\tchecking…\t0\t%s\n' "$now" >"$DIR/st/$id"
+    fi
+    if [[ ${final:-0} == 1 ]] && (( now - ${ochanged:-$now} > WATCH_KEEP )); then
+      with_list_lock _rm "$id"; continue
+    fi
+    case $level in run) n_run=$((n_run + 1)) ;; ok) n_ok=$((n_ok + 1)) ;; warn) n_warn=$((n_warn + 1)) ;;
+                   bad) n_bad=$((n_bad + 1)) ;; *) n_gone=$((n_gone + 1)) ;; esac
+  done <"$LIST"
+  command rm -f "$CACHE"/new.*
+  local p="󰈈"
+  (( n_run ))  && p+=" ◐$n_run"
+  (( n_bad ))  && p+=" ✖$n_bad"
+  (( n_warn )) && p+=" ⚠$n_warn"
+  (( n_ok ))   && p+=" ✔$n_ok"
+  (( n_gone )) && p+=" ⊘$n_gone"
+  [[ $p == "󰈈" ]] && p=""
+  echo "$p" >"$CACHE/pill.new" && mv "$CACHE/pill.new" "$CACHE/pill"
+  echo "$EPOCHSECONDS" >"$CACHE/stamp"
+}
+
+with_list_lock() {   # fn args… under the list's lock (add / rm / refresh change the same file)
+  mkdir -p -m 700 "$DIR"
+  ( flock 8; "$@" ) 8>"$DIR/.lock"
+}
+_add() {   # kind target label
+  local id
+  if [[ -s $LIST ]] && awk -F'\t' -v k="$1" -v t="$2" '$2 == k && $3 == t {f = 1} END {exit !f}' "$LIST"; then
+    echo "already watched"; return 0
+  fi
+  id=$(printf '%s' "$1:$2" | cksum | cut -d' ' -f1)
+  printf '%s\t%s\t%s\t%s\t%s\n' "$id" "$1" "$2" "$3" "$EPOCHSECONDS" >>"$LIST"
+  echo "watching $3"
+}
+_rm() {
+  local id=$1
+  awk -F'\t' -v id="$id" '$1 != id' "$LIST" >"$LIST.new" && mv "$LIST.new" "$LIST"
+  command rm -f "$DIR/st/$id" "$DIR/log/$id"
+}
+
+add() {   # kind target [label]
+  local kind=${1:?kind} target=${2:?target} label=${3:-}
+  case $kind in jenkins|jira|zabbix|incident|k8s|cmd) ;; *) echo "tm-watch: kind is one of jenkins jira zabbix incident k8s cmd" >&2; return 2 ;; esac
+  [[ $target == *$'\t'* || $target == *$'\n'* ]] && { echo "tm-watch: no tabs or newlines in the target" >&2; return 2; }
+  [[ -n $label ]] || label=$target
+  label=${label//$'\t'/ }; label=${label:0:60}
+  local msg; msg=$(with_list_lock _add "$kind" "$target" "$label")
+  [[ -n ${TMUX:-} ]] && tmux display-message "󰈈 $msg" || echo "$msg"
+  setsid "$self" refresh >/dev/null 2>&1 </dev/null &
+}
+
+rows() {   # id <TAB> display
+  [[ -s $LIST ]] || return 0
+  local id kind target label added level state text final changed now=$EPOCHSECONDS
+  while IFS=$'\t' read -r id kind target label added; do
+    level=run text="checking…" changed=$added
+    [[ -r $DIR/st/$id ]] && IFS=$'\t' read -r level state text final changed <"$DIR/st/$id"
+    printf '%s\t%s %-8s %-40.40s %s  \e[2m%s\e[0m\n' "$id" "$(icon "$level")" "$kind" "$label" "$text" "$(ago $((now - changed)))"
+  done <"$LIST"
+}
+ago() { local s=$1; if (( s < 90 )); then echo "${s}s"; elif (( s < 5400 )); then echo "$((s / 60))m"; elif (( s < 172800 )); then echo "$((s / 3600))h"; else echo "$((s / 86400))d"; fi; }
+
+detail() {   # id
+  local id=$1 kind target label added
+  IFS=$'\t' read -r id kind target label added < <(awk -F'\t' -v id="$1" '$1 == id' "$LIST")
+  [[ -n $id ]] || return 0
+  printf '%s  (%s)\n%s\n\n' "$label" "$kind" "$target"
+  [[ -r $DIR/log/$id ]] && while IFS=$'\t' read -r t line; do printf '%s  %s\n' "$(date -d "@$t" '+%a %H:%M:%S')" "$line"; done <"$DIR/log/$id"
+}
+
+open_item() {   # id → open it in its own tool
+  local id kind target label added
+  IFS=$'\t' read -r id kind target label added < <(awk -F'\t' -v id="$1" '$1 == id' "$LIST")
+  case $kind in
+    jenkins)  "$BIN/jenkins-fzf" follow "$target"; read -rsn1 -p 'press a key' ;;
+    jira)     "$BIN/jira-fzf" _detail "$target" | less -R ;;
+    zabbix)   "$BIN/zabbix-fzf" _edetail "$target" | less -R ;;
+    incident) "$BIN/incident-fzf" _preview "$target" | less -R ;;
+    k8s)      CLUSTER=${target%%|*} PROBLEMS=0 "$BIN/k8s-fzf" ;;
+    cmd)      { echo "\$ $target"; timeout 20 bash -c "$target" 2>&1; echo "(exit $?)"; } | less -R ;;
+  esac
+}
+
+list() {
+  local out key id cmd label
+  while :; do
+    out=$(rows | fzf --ansi -d $'\t' --with-nth 2 --layout reverse --prompt ' 󰈈 watching ❯ ' \
+      --header 'Enter open · C-x stop watching · A-x drop finished · C-n watch a command · C-u check now · Esc quit' \
+      --preview "'$self' _detail {1}" --preview-window 'down,40%,wrap' \
+      --bind "ctrl-u:execute-silent('$self' refresh)+reload('$self' _rows)" \
+      --expect=enter,ctrl-x,alt-x,ctrl-n) || return 0
+    key=$(head -1 <<<"$out"); id=$(sed -n '2s/\t.*//p' <<<"$out")
+    case $key in
+      ctrl-x) [[ -n $id ]] && with_list_lock _rm "$id" ;;
+      alt-x)  local i fin
+              for i in $(cut -f1 "$LIST" 2>/dev/null); do
+                fin=0; [[ -r $DIR/st/$i ]] && IFS=$'\t' read -r _ _ _ fin _ <"$DIR/st/$i"
+                [[ $fin == 1 ]] && with_list_lock _rm "$i"
+              done ;;
+      ctrl-n) read -rp "Command to watch (exit 0 = ✔): " cmd </dev/tty
+              [[ -n $cmd ]] || continue
+              read -rp "Label [$cmd]: " label </dev/tty
+              add cmd "$cmd" "${label:-$cmd}" ;;
+      enter)  [[ -n $id ]] && open_item "$id" ;;
+    esac
+    refresh
+  done
+}
+
+case "${1:-}" in
+  "")        segment ;;
+  add)       shift; add "$@" ;;
+  rm)        with_list_lock _rm "${2:?id}" ;;
+  refresh)   refresh ;;
+  list)      list ;;
+  show)      rows | cut -f2- ;;
+  _rows)     rows ;;
+  _detail)   detail "${2:-}" ;;
+  _provider) provider "$2" "$3" ;;
+  *)         sed -n '2,25p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

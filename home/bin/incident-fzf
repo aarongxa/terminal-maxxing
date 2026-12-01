@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# incident-fzf — incident.io incidents in fzf (REST API v2: curl + jq). Read-only.
+#
+#   incident-fzf          active incidents (triage, live, paused), worst severity first;
+#                         refreshes itself
+#   incident-fzf -a       also post-incident (learning) ones
+#   incident-fzf -l       print the list and exit
+#
+# Login: ~/.config/incident-fzf/credentials (chmod 600) or the same env var:
+#   INCIDENT_API_KEY=...   (incident.io → Settings → API keys → Add; tick
+#                           "View data, like public incidents and organisation settings",
+#                           and "View all incident data" if you need private incidents)
+#
+# List:  Enter details (less) · C-y copy incident link · C-s copy chat link (Teams / Slack)
+#        A-c hand to Claude (incident-commander agent, new tmux window, incident details as context)
+#        A-t what changed in the 2 h before it opened (what-changed)
+#        A-v watch it in the status bar (tm-watch: a message when its status or severity changes)
+#        A-a include post-incident · C-u refresh · Esc quit
+set -u
+
+self=$(readlink -f "$0")
+CRED_FILE="${INCIDENT_CREDENTIALS:-$HOME/.config/incident-fzf/credentials}"
+API=${INCIDENT_API_URL:-https://api.incident.io}
+REFRESH=${INCIDENT_REFRESH:-60}
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_DIM=$'\e[38;2;98;114;164m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme) override the Dracula defaults above
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+die() { echo "incident-fzf: $*" >&2; exit 1; }
+fz()  { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+
+if [[ -r "$CRED_FILE" ]]; then
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+    [[ "$k" == INCIDENT_API_KEY ]] && : "${INCIDENT_API_KEY:=$v}"
+  done < "$CRED_FILE"
+fi
+[[ -n "${INCIDENT_API_KEY:-}" ]] || die "no login: create $CRED_FILE with INCIDENT_API_KEY (see: incident-fzf -h)"
+
+IERR=""
+iapi() {   # path → JSON; the key goes to curl through a config "file", never argv
+  local out code
+  out=$(curl -gs --max-time 20 -w $'\n%{http_code}' \
+        -K <(printf 'header = "Authorization: Bearer %s"\n' "$INCIDENT_API_KEY") "$API$1") ||
+    { IERR="cannot reach $API (network?)"; echo "incident-fzf: $IERR" >&2; return 1; }
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  case $code in
+    2??) printf '%s\n' "$out" ;;
+    401|403) IERR="API key rejected (HTTP $code) — check INCIDENT_API_KEY in $CRED_FILE"; echo "incident-fzf: $IERR" >&2; return 1 ;;
+    *) IERR="HTTP $code: $(jq -r '[.errors[]?.message] | join("; ")' <<<"$out" 2>/dev/null | head -c 200)"; echo "incident-fzf: $IERR" >&2; return 1 ;;
+  esac
+}
+
+JQLIB='
+def esc: "\u001b[";
+def pad($n): tostring | if length > $n then .[0:$n-1] + "…" else . + (" " * ($n - length)) end;
+def ts: if . == null then 0 else (sub("\\.[0-9]+"; "") | sub("(\\+00:00|Z)$"; "Z") | try fromdateiso8601 catch 0) end;
+def ago: ts as $t | if $t == 0 then "-" else ($now - $t) as $s |
+  if $s < 120 then "\($s)s" elif $s < 7200 then "\($s/60|floor)m"
+  elif $s < 172800 then "\($s/3600|floor)h\(($s%3600)/60|floor)m" else "\($s/86400|floor)d\(($s%86400)/3600|floor)h" end end;
+def when: ts | if . == 0 then "-" else strflocaltime("%Y-%m-%d %H:%M") end;
+def dim: esc + "38;2;\($ENV.TM_COMMENT_RGB // "98;114;164")m" + tostring + esc + "0m";
+def bold: esc + "1m" + tostring + esc + "0m";
+def sevcol: (. // "" | ascii_downcase) as $n |
+  if ($n | test("crit|sev ?0|sev ?1|p0|p1")) then ($ENV.TM_RED_RGB // "255;85;85")
+  elif ($n | test("major|high|sev ?2|p2")) then ($ENV.TM_ORANGE_RGB // "255;184;108")
+  elif ($n | test("minor|medium|sev ?3|p3")) then ($ENV.TM_YELLOW_RGB // "241;250;140") else ($ENV.TM_CYAN_RGB // "139;233;253") end;
+def sev: (.severity.name // "no sev") as $n | esc + "38;2;" + ($n|sevcol) + "m" + ($n|pad(10)) + esc + "0m";
+def statuscol: (.incident_status.category // "") as $c | (.incident_status.name // $c) as $n |
+  (if $c == "live" then ($ENV.TM_RED_RGB // "255;85;85") elif $c == "triage" then ($ENV.TM_ORANGE_RGB // "255;184;108") elif $c == "paused" then ($ENV.TM_YELLOW_RGB // "241;250;140") else ($ENV.TM_COMMENT_RGB // "98;114;164") end) as $rgb
+  | esc + "38;2;" + $rgb + "m" + ($n|pad(14)) + esc + "0m";
+def lead: [(.incident_role_assignments // [])[] | select(.role.role_type == "lead") | .assignee.name // empty] | first // "-";
+def ref: .reference // ("#" + (.external_id // .id | tostring));
+def actor: if . == null then "?" else (.user.name // .api_key.name // (if .alert then "alert: " + (.alert.title // "?") else null end)
+  // (if .workflow then "workflow: " + (.workflow.name // "?") else null end) // "?") end;
+def slack: if (.slack_team_id // "") != "" and ((.slack_channel_id // "") | test("^C[A-Z0-9]+$")) then "https://app.slack.com/client/\(.slack_team_id)/\(.slack_channel_id)" else null end;
+'
+# previews: going back to a row within 60 s shows the saved one at once
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then PVCACHE=$XDG_RUNTIME_DIR/incident-fzf
+else PVCACHE=$HOME/.cache/incident-fzf; fi
+cached() {   # key command… → its output, from the cache when fresh
+  local f=$PVCACHE/${1//[^A-Za-z0-9_-]/_}; shift
+  if [[ -s $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < ${INCIDENT_PREVIEW_TTL:-60} )); then cat "$f"; return; fi
+  mkdir -p -m 700 "$PVCACHE"
+  "$@" | tee "$f.$$"
+  [[ ${PIPESTATUS[0]} == 0 ]] && mv "$f.$$" "$f" || rm -f "$f.$$"
+}
+
+jqn() {   # [--arg|--argjson NAME VALUE]... FILTER [file]
+  local opts=()
+  while [[ "${1:-}" == --arg || "${1:-}" == --argjson ]]; do opts+=("$1" "$2" "$3"); shift 3; done
+  jq -r --argjson now "$(date +%s)" "${opts[@]}" "$JQLIB $1" "${@:2}"
+}
+
+incidents_json() {   # active incidents (+ learning with ALL=1), worst severity first
+  local q="/v2/incidents?page_size=100&status_category[one_of]=triage&status_category[one_of]=live&status_category[one_of]=paused"
+  [[ ${ALL:-0} == 1 ]] && q+="&status_category[one_of]=learning"
+  iapi "$q" | jq -c '[.incidents[] | select((.mode // "standard") == "standard" or .mode == "retrospective")]
+    | sort_by(-(.severity.rank // 0), .created_at) '
+}
+
+list_incidents() {   # id<TAB>display
+  local j e   # the error text is set in a subshell: read it back from stderr so the row can show it
+  e=$(mktemp); j=$(incidents_json 2>"$e"); [[ -n $j ]] || IERR=$(sed 's/^incident-fzf: //' "$e" | tail -1)
+  unlink "$e" 2>/dev/null
+  [[ -n $j ]] || { echo $'\t'"${C_RED}${IERR:-no answer from $API}${C_OFF}"; return 0; }
+  [[ "$j" == "[]" ]] && { echo $'\t'"${C_GRN}✔ no active incidents${C_OFF}"; return 0; }
+  jqn '.[] | "\(.id)\t" + (ref|pad(9)) + " " + sev + " " + statuscol + " "
+      + (.created_at|ago|pad(8)|dim) + " " + (lead|pad(18)|dim) + " " + .name' <<<"$j"
+}
+
+summary() {   # for alerts-status: id<TAB>reference<TAB>severity<TAB>status category<TAB>name
+  local j; j=$(incidents_json) || exit 1
+  jq -r '.[] | [.id, (.reference // .id), (.severity.name // "-"), (.incident_status.category // "-"), .name] | @tsv' <<<"$j"
+}
+
+detail() {   # incident id
+  [[ -z "${1:-}" ]] && return 0
+  local inc ups u
+  u=$(mktemp "${TMPDIR:-/tmp}/incident-fzf.XXXXXX") || return 1
+  iapi "/v2/incident_updates?incident_id=$1&page_size=15" >"$u" 2>/dev/null &   # both calls at once
+  local up=$!
+  inc=$(iapi "/v2/incidents/$1") || { echo "$IERR"; wait "$up"; rm -f "$u"; return 1; }
+  wait "$up"; ups=$(<"$u"); rm -f "$u"
+  [[ -n $ups ]] || ups='{"incident_updates":[]}'
+  jqn --argjson ups "$ups" '.incident |
+    (ref|bold) + "  " + (.name|bold),
+    sev + " " + statuscol + "  " + ((.incident_type.name // "")|dim),
+    "declared " + (.created_at|when) + "  (" + (.created_at|ago) + " ago)" + "   last activity " + ((.last_activity_at // .updated_at)|ago) + " ago",
+    ("created by " + (.creator|actor) | dim),
+    (if (.summary // "") != "" then "", (.summary | gsub("\r";"")) else empty end),
+    ([(.incident_role_assignments // [])[] | select(.assignee)] | if length > 0 then "", ("Roles"|bold),
+      (.[] | "  " + (.role.name|pad(22)) + " " + .assignee.name) else empty end),
+    (if ((.custom_field_entries // []) | length) > 0 then "", ("Fields"|bold),
+      ((.custom_field_entries // [])[] | select((.values // []) | length > 0) |
+        "  " + (.custom_field.name|pad(22)) + " " +
+        ([.values[] | .value_text // .value_option.value // .value_catalog_entry.name // .value_link // (.value_numeric|tostring?) // empty] | join(", ")))
+     else empty end),
+    "", ("Updates"|bold),
+    (($ups.incident_updates // []) | sort_by(.created_at) | reverse | if length == 0 then "  none"|dim else .[] |
+      "  " + (.created_at|when|dim) + "  " + (.updater|actor)
+      + (if .new_incident_status then "  → " + .new_incident_status.name else "" end)
+      + (if .new_severity then "  → " + .new_severity.name else "" end)
+      + (if (.message // "") != "" then "\n      " + (.message | gsub("\n"; "\n      ")) else "" end) end),
+    "",
+    (if slack then ("slack  " + slack)|dim else empty end),
+    (if .ms_teams_channel_url then ("teams  " + .ms_teams_channel_url)|dim else empty end),
+    (if .call_url then ("call   " + .call_url)|dim else empty end),
+    ((.permalink // "")|dim)' <<<"$inc"
+}
+
+shift_report() {   # since-epoch → plain text for shift-summary: incidents active or changed in the window
+  local since=$1 inc ids id
+  inc=$(iapi "/v2/incidents?page_size=50") || return 1
+  inc=$(jqn --argjson s "$since" '[.incidents[] | select((.mode // "standard") == "standard" or .mode == "retrospective")
+          | select((.updated_at|ts) >= $s or (.created_at|ts) >= $s or ((.incident_status.category // "") | IN("live","triage","paused")))]' <<<"$inc")
+  [[ $(jq length <<<"$inc") == 0 ]] && { echo "(no incidents active or updated)"; return 0; }
+  jq -r '.[].id' <<<"$inc" | while read -r id; do
+    jqn --arg id "$id" --argjson s "$since" '.[] | select(.id == $id) |
+      "- \(ref) [\(.severity.name // "no sev") · \(.incident_status.name // "?")] \(.name)  lead: \(lead)  opened \(.created_at|when)"
+      + (if (.updated_at|ts) < $s then "  (still open, no change this shift)" else "" end) + "  \(.permalink // "")"
+      + (if (.summary // "") != "" then "\n    summary: " + (.summary | gsub("\n+"; " ") | .[0:400]) else "" end)' <<<"$inc"
+    iapi "/v2/incident_updates?incident_id=$id&page_size=10" 2>/dev/null |
+      jqn --argjson s "$since" '[.incident_updates[]? | select((.created_at|ts) >= $s)] | reverse | .[]
+        | "    update \(.created_at|ts|strflocaltime("%H:%M")) by \(.updater|actor): \(.new_incident_status.name // "")"
+          + (if (.message // "") != "" then " — " + (.message | gsub("\n+"; " ") | .[0:300]) else "" end)'
+  done
+}
+
+events() {   # since until → epoch<TAB>incident<TAB>text<TAB>link   (what-changed timeline)
+  local inc id
+  inc=$(iapi "/v2/incidents?page_size=50") || return 1
+  inc=$(jqn --argjson a "$1" --argjson b "$2" '[.incidents[] | select((.created_at|ts) <= $b and ((.updated_at|ts) >= $a))]' <<<"$inc")
+  jqn --argjson a "$1" --argjson b "$2" '.[] | select((.created_at|ts) >= $a)
+    | "\(.created_at|ts)\tincident\topened \(ref) [\(.severity.name // "no sev")] \(.name)\t\(.permalink // "")"' <<<"$inc"
+  jq -r '.[].id' <<<"$inc" | while read -r id; do
+    iapi "/v2/incident_updates?incident_id=$id&page_size=25" 2>/dev/null |
+      jqn --argjson a "$1" --argjson b "$2" --argjson inc "$inc" --arg id "$id" '
+        ($inc[] | select(.id == $id)) as $i
+        | .incident_updates[]? | select((.created_at|ts) >= $a and (.created_at|ts) <= $b)
+        | "\(.created_at|ts)\tincident\t\($i|ref) \(.new_incident_status.name // "update") by \(.updater|actor)"
+          + (if (.message // "") != "" then ": " + (.message | gsub("\\s+"; " ") | .[0:200]) else "" end) + "\t\($i.permalink // "")"'
+  done
+}
+
+copy() {
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -- "$1"; tmux display-message "copied $1"; else echo "$1"; sleep 2; fi
+}
+
+incident_state() {   # id → tm-watch line: status and severity changes; done once it leaves triage/live/paused
+  iapi "/v2/incidents/$1" 2>/dev/null | jq -r '.incident // empty | (.incident_status.category // "?") as $c |
+    [ (if $c == "live" or $c == "triage" then "bad" elif $c == "paused" then "warn" else "ok" end),
+      "\(.incident_status.name // "?")|\(.severity.name // "-")",
+      "\(.reference // "?") \(.incident_status.name // "?") · \(.severity.name // "no severity") · \(.name[:50])",
+      (if ($c | IN("live", "triage", "paused")) then "0" else "1" end) ] | @tsv'
+}
+
+menu() {
+  local out key line id port apikey rpid rc
+  export ALL
+  while :; do
+    port=$(shuf -i 20000-60999 -n 1); apikey=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+    ( while sleep "$REFRESH"; do
+        curl -s -m 3 -H "X-API-Key: $apikey" -X POST "http://127.0.0.1:$port" -d "reload('$self' _list)" >/dev/null || exit 0
+      done ) & rpid=$!
+    out=$(list_incidents | FZF_API_KEY=$apikey fz --listen-unsafe="127.0.0.1:$port" -d $'\t' --with-nth 2 \
+      --expect=ctrl-y,ctrl-s,alt-c,alt-t,alt-a,alt-v --bind "ctrl-u:reload('$self' _list)" \
+      --prompt ' incident.io ❯ ' \
+      --header "$( [[ ${ALL:-0} == 1 ]] && echo 'triage · live · paused · learning' || echo 'triage · live · paused') · refresh ${REFRESH}s
+Enter details · C-y copy link · C-s copy Teams/Slack link · A-c ✻ Claude · A-t what changed before it · A-v watch · A-a toggle post-incident · C-u refresh" \
+      --preview "'$self' _preview {1}" --preview-window 'right,50%,wrap'); rc=$?
+    kill "$rpid" 2>/dev/null; wait "$rpid" 2>/dev/null
+    (( rc == 0 )) || return 0
+    key=$(head -1 <<<"$out"); line=$(sed -n 2p <<<"$out"); id=${line%%$'\t'*}
+    [[ "$key" == alt-a ]] && { [[ ${ALL:-0} == 1 ]] && ALL=0 || ALL=1; continue; }
+    [[ -z "$id" ]] && return 0
+    case "$key" in
+      ctrl-y) copy "$(iapi "/v2/incidents/$id" | jq -r '.incident.permalink // empty')" ;;
+      alt-v)  "$HOME/bin/tm-watch" add incident "$id" "$(iapi "/v2/incidents/$id" | jq -r '.incident | "\(.reference // "incident") \(.name[:45])"')" ;;
+      alt-t)  "${self%/*}/what-changed" -e "$(iapi "/v2/incidents/$id" | jqn '.incident.created_at | ts')" ;;
+      ctrl-s) copy "$(iapi "/v2/incidents/$id" | jqn '.incident | slack // .ms_teams_channel_url // empty')" ;;
+      alt-c)  local ref; ref=$(sed 's/\x1b\[[0-9;]*m//g' <<<"$line" | grep -oE '\bINC-[0-9]+' | head -1)
+              detail "$id" | "${self%/*}/claude-ask" -k incident -n "${ref:-incident}" \
+                "Take incident command for this incident.io incident: bound the impact, state what is unknown, propose the first three checks and draft internal comms. Read-only: ask before changing anything."
+              exit 0 ;;
+      *)      detail "$id" | less -R ;;
+    esac
+  done
+}
+
+ALL=${ALL:-0}
+case "${1:-}" in
+  _check)    j=$(iapi /v1/identity) || exit 1; jq -r '"API key \"\(.identity.name)\"" + (if (.identity.roles | length) > 0 then " · roles: \(.identity.roles | join(", "))" else "" end)' <<<"$j" ;;   # tm-doctor
+  _list)     list_incidents ;;
+  _preview)  [[ -n "${2:-}" ]] && cached "p-$2" detail "$2" ;;
+  _summary)  summary ;;
+  _state)    [[ -n "${2:-}" ]] && incident_state "$2" ;;    # tm-watch
+  _shift)    shift_report "${2:?since epoch}" ;;
+  _events)   events "${2:?since}" "${3:-$(date +%s)}" ;;
+  -h|--help) sed -n '2,18p' "$self" | sed 's/^# \{0,1\}//' ;;
+  *)
+    command -v fzf >/dev/null && command -v jq >/dev/null || die "needs fzf and jq"
+    mode=menu
+    for a in "$@"; do
+      case "$a" in -a) ALL=1 ;; -l) mode=list ;; -w) ;; *) die "unknown option $a (see -h)" ;; esac
+    done
+    # the menu's list shows a login / network error itself: no extra request before it
+    case $mode in list) iapi "/v2/incidents?page_size=1" >/dev/null 2>&1 || die "$IERR"; list_incidents | cut -f2 ;; *) menu ;; esac ;;
+esac

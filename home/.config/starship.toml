@@ -1,0 +1,85 @@
+# ~/.config/starship.toml
+# General settings
+add_newline = false
+command_timeout = 500
+palette = "catppuccin_macchiato"
+
+# Format for the prompt (mimicking root@hostname:/path#)
+format = "$aws$username@$hostname:$directory$git_branch$git_status ❯ "
+
+# Modules
+[username]
+style_user = "bold blue"
+style_root = "bold red"
+format = "[$user]($style)"
+show_always = true  # Always show username
+
+[hostname]
+ssh_only = false  # Show hostname always, not just SSH
+format = "[$hostname]($style)"
+style = "bold purple"
+disabled = false
+
+[directory]
+style = "bold cyan"
+truncation_length = 3
+truncate_to_repo = false  # Show full path, not just repo
+format = "[$path]($style)"
+home_symbol = "~"
+
+[git_branch]
+symbol = " "
+style = "bold yellow"
+format = " [$symbol$branch]($style)"
+
+[git_status]
+style = "bold red"
+format = "([$all_status$ahead_behind]($style))"
+
+[battery]
+full_symbol = "🔋 "
+charging_symbol = "⚡️ "
+discharging_symbol = "💀 "
+[[battery.display]]
+threshold = 10
+style = "bold red"
+[[battery.display]]
+threshold = 30
+style = "bold yellow"
+
+[aws]
+format = "[$profile$symbol]($style) "
+style = "bold yellow"
+symbol = ""
+#symbol = "\uf270 "
+
+[aws.region_aliases]
+#us-west-2 = "uw2"
+#us-east-1 = "ue1"
+#eu-west-2 = "ew2"
+
+[aws.profile_aliases]
+# my_account-admin = "short-name"
+
+[python]
+symbol = "🐍 "
+format = "[$symbol${pyenv_prefix}(${version})($virtualenv)]($style) "
+style = "bold green"
+
+[nodejs]
+symbol = " "
+format = "[$symbol($version)]($style) "
+style = "bold green"
+
+# Updated Catppuccin Macchiato palette
+[palettes.catppuccin_macchiato]
+blue = "#89B4FA"
+green = "#A6E3A1"
+yellow = "#F9E2AF"
+red = "#F38BA8"
+purple = "#CBA6F7"
+cyan = "#94E2D5"
+white = "#BAC2DE"
+
+[line_break]
+disabled = true

@@ -1,0 +1,27 @@
+# lazygit — Dracula, to match tmux / Neovim / fzf / herdr
+gui:
+  nerdFontsVersion: "3"
+  showIcons: true
+  border: rounded
+  theme:
+    activeBorderColor: ["#ff79c6", bold]
+    inactiveBorderColor: ["#bd93f9"]
+    searchingActiveBorderColor: ["#8be9fd", bold]
+    optionsTextColor: ["#6272a4"]
+    selectedLineBgColor: ["#44475a"]
+    inactiveViewSelectedLineBgColor: ["#44475a"]
+    cherryPickedCommitFgColor: ["#282a36"]
+    cherryPickedCommitBgColor: ["#8be9fd"]
+    markedBaseCommitFgColor: ["#282a36"]
+    markedBaseCommitBgColor: ["#f1fa8c"]
+    unstagedChangesColor: ["#ff5555"]
+    defaultFgColor: ["#f8f8f2"]
+git:
+  diffRenderers:
+    - type: stdinFilter
+      colorArg: always
+      command: delta --dark --paging=never --syntax-theme=Dracula --line-numbers
+os:
+  # "e" opens files in the surrounding Neovim when launched from it (<leader>gg),
+  # otherwise in a fresh nvim.
+  editPreset: nvim-remote

@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Persistent Claude Code popup for tmux (bound to Alt+c in ~/.tmux.conf).
+# One background tmux session per project directory ("claude-<dir>-<hash>"),
+# so closing the popup (Alt+c again) leaves Claude running; reopening from the
+# same directory reattaches to the same conversation.
+dir="${1:-$PWD}"
+root=$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null) && dir="$root"
+base=$(basename "$dir" | tr -c 'A-Za-z0-9_-\n' '_')
+if command -v md5sum >/dev/null 2>&1; then
+  hash=$(printf '%s' "$dir" | md5sum | cut -c1-6)
+else
+  hash=$(printf '%s' "$dir" | md5 -q | cut -c1-6)
+fi
+name="claude-${base}-${hash}"
+claude_bin=$(command -v claude || echo "$HOME/.local/bin/claude")
+
+if ! tmux has-session -t "=$name" 2>/dev/null; then
+  tmux new-session -d -s "$name" -c "$dir" "$claude_bin"
+  tmux set-option -t "$name" status off
+fi
+exec env -u TMUX tmux attach-session -t "=$name"

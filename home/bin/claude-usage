@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# claude-usage — Claude plan usage (5-hour session + weekly limit) for the tmux status bar.
+#
+#   claude-usage            print the segment (tmux #(), every status refresh). Reads a cache
+#                           only; when it is older than CLAUDE_USAGE_INTERVAL (default 120 s)
+#                           a refresh starts in the background, so the bar never waits.
+#   claude-usage refresh    fetch now
+#   claude-usage show       plain summary with reset times
+#   claude-usage -l         one line, no tmux colours (used by claude-fzf's header)
+#
+# Segment:  ✻ 5h 12% · wk 34%     green < 50 %, yellow < 80 %, red ≥ 80 % (reset time shown
+#           next to a limit at ≥ 80 %). Dimmed with ? when the last fetch failed.
+# Source: the same usage endpoint Claude Code's /usage reads, with the login Claude Code keeps
+# in ~/.claude/.credentials.json. The token is only read, never refreshed here (Claude Code
+# refreshes it whenever it runs); it goes to curl through a config "file", never argv.
+set -u
+
+self=$0; [[ -L $0 ]] && self=$(readlink -f "$0")   # the bar runs this every 2 s: no forks unless needed
+INTERVAL=${CLAUDE_USAGE_INTERVAL:-120}
+CRED=${CLAUDE_CREDENTIALS:-$HOME/.claude/.credentials.json}
+URL=https://api.anthropic.com/api/oauth/usage
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/claude-usage
+else CACHE=$HOME/.cache/claude-usage; fi
+[[ -d $CACHE ]] || mkdir -p -m 700 "$CACHE" 2>/dev/null || exit 0
+
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+H_DIM=${TM_COMMENT:-#6272a4} H_RED=${TM_RED:-#ff5555} H_YEL=${TM_YELLOW:-#f1fa8c}
+H_GRN=${TM_GREEN:-#50fa7b} H_ORG=${TM_ORANGE:-#ffb86c}
+
+refresh() {
+  exec 9>"$CACHE/lock"
+  flock -n 9 || return 0
+  echo "$EPOCHSECONDS" >"$CACHE/stamp"
+  local tok out code
+  tok=$(jq -r '.claudeAiOauth.accessToken // empty' "$CRED" 2>/dev/null)
+  if [[ -z $tok ]]; then echo "no Claude login in $CRED" > "$CACHE/err"; build; return; fi
+  out=$(curl -s --max-time 15 -w $'\n%{http_code}' \
+        -K <(printf 'header = "Authorization: Bearer %s"\nheader = "anthropic-beta: oauth-2025-04-20"\n' "$tok") \
+        "$URL") || { echo "cannot reach api.anthropic.com" > "$CACHE/err"; build; return; }
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  if [[ $code == 2?? ]] && jq -e '.five_hour' <<<"$out" >/dev/null 2>&1; then
+    printf '%s\n' "$out" > "$CACHE/usage.json.new" && mv "$CACHE/usage.json.new" "$CACHE/usage.json"
+    rm -f "$CACHE/err"
+  else
+    case $code in
+      401|403) echo "login expired (HTTP $code) — start claude once to refresh it" > "$CACHE/err" ;;
+      *)       echo "HTTP $code" > "$CACHE/err" ;;
+    esac
+  fi
+  build
+}
+
+# rows: label <TAB> percent <TAB> resets_at   (5h, wk, then any per-model weekly limit in use)
+rows() {
+  jq -r '
+    def row($l; $o): select($o != null and $o.utilization != null) | [$l, ($o.utilization|floor), $o.resets_at] | @tsv;
+    row("5h"; .five_hour), row("wk"; .seven_day),
+    row("opus"; .seven_day_opus), row("sonnet"; .seven_day_sonnet),
+    ( .limits[]? | select(.kind == "weekly_scoped" and (.percent // 0) > 0)
+      | [(.scope.model.display_name // "model" | ascii_downcase), (.percent|floor), .resets_at] | @tsv )
+  ' "$CACHE/usage.json" 2>/dev/null
+}
+
+reset_in() {   # ISO time → "2h13m" / "3d4h"
+  local t s; t=$(date -d "$1" +%s 2>/dev/null) || return
+  s=$(( t - $(date +%s) )); (( s < 0 )) && s=0
+  if (( s < 3600 )); then echo "$((s/60))m"
+  elif (( s < 86400 )); then echo "$((s/3600))h$(( (s%3600)/60 ))m"
+  else echo "$((s/86400))d$(( (s%86400)/3600 ))h"; fi
+}
+
+build() {
+  local out="" label pct reset c stale=""
+  [[ -f $CACHE/err ]] && stale=1
+  if [[ ! -f $CACHE/usage.json ]]; then
+    [[ -n $stale ]] && printf '#[fg=%s]✻ ?' "$H_DIM" > "$CACHE/segment"
+    return
+  fi
+  while IFS=$'\t' read -r label pct reset; do
+    if   (( pct >= 80 )); then c=$H_RED
+    elif (( pct >= 50 )); then c=$H_YEL
+    else c=$H_GRN; fi
+    [[ -n $stale ]] && c=$H_DIM
+    out+="${out:+ #[fg=$H_DIM]· }#[fg=$H_DIM]$label #[fg=$c]$pct%"
+    (( pct >= 80 )) && out+=" #[fg=$H_DIM]↻$(reset_in "$reset")"
+  done < <(rows)
+  [[ -n $stale ]] && out+=" #[fg=$H_DIM]?"
+  printf '#[fg=%s]✻ %s' "$H_ORG" "$out" > "$CACHE/segment.new" && mv "$CACHE/segment.new" "$CACHE/segment"
+}
+
+status() {   # bash builtins only (no date / stat / cat): this runs every status refresh
+  local t=0 seg
+  [[ -r "$CACHE/stamp" ]] && read -r t <"$CACHE/stamp"
+  [[ $t =~ ^[0-9]+$ ]] || t=0
+  if (( EPOCHSECONDS - t >= INTERVAL )); then
+    setsid "$self" refresh </dev/null >/dev/null 2>&1 &
+  fi
+  [[ -r "$CACHE/segment" ]] && { IFS= read -rd '' seg <"$CACHE/segment"; printf '%s' "$seg"; }
+  return 0
+}
+
+line() {   # plain one-liner
+  local label pct reset out=""
+  while IFS=$'\t' read -r label pct reset; do
+    out+="${out:+ · }$label $pct% (resets $(reset_in "$reset"))"
+  done < <(rows)
+  [[ -f $CACHE/err ]] && out+="  [stale: $(<"$CACHE/err")]"
+  echo "${out:-usage unknown}"
+}
+
+show() {
+  local label pct reset bar pad n
+  [[ -f $CACHE/usage.json ]] || refresh
+  echo "Claude plan usage ($(date -r "$CACHE/usage.json" '+%H:%M:%S' 2>/dev/null || echo never))"
+  [[ -f $CACHE/err ]] && echo "  last fetch failed: $(<"$CACHE/err")"
+  while IFS=$'\t' read -r label pct reset; do
+    n=$(( pct / 5 )); (( n > 20 )) && n=20
+    printf -v bar '%*s' "$n" ''; bar=${bar// /█}; printf -v pad '%*s' $(( 20 - n )) ''; bar+=${pad// /░}
+    printf '  %-7s %3s%%  %s  resets %s (in %s)\n' "$label" "$pct" "$bar" \
+      "$(date -d "$reset" '+%a %H:%M' 2>/dev/null)" "$(reset_in "$reset")"
+  done < <(rows)
+}
+
+case "${1:-}" in
+  "")       status ;;
+  refresh)  refresh ;;
+  show)     show ;;
+  -l)       line ;;
+  *)        sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

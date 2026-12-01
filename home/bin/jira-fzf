@@ -1,0 +1,686 @@
+#!/usr/bin/env bash
+# jira-fzf — Jira Cloud issues in fzf (REST API v3: curl + jq).
+#
+#   jira-fzf              open issues assigned to you, most recently updated first
+#   jira-fzf -q 'JQL'     any JQL instead
+#   jira-fzf -l           print the list and exit
+#   jira-fzf -s [WORDS]   look up any issue in Jira (Alt+Shift+j): type a key, a browse
+#                         link or words; empty = the issues you viewed last
+#   jira-fzf KEY          look up that issue (same as -s KEY)
+#
+# Login: ~/.config/jira-fzf/credentials (chmod 600) or the same env vars:
+#   JIRA_URL=https://your-site.atlassian.net
+#   JIRA_EMAIL=you@example.com
+#   JIRA_TOKEN=...        (https://id.atlassian.com/manage-profile/security/api-tokens →
+#                          Create API token; it acts as you, with your Jira permissions)
+#
+# List:  Enter details (less) · C-o comment · C-t transition (+ resolution, + optional comment)
+#        C-a assign (me / unassign / search) · C-w log work · C-n new issue
+#        Resolution: the choices the project's screen allows (Done, Duplicate, Won't Do, Cannot Reproduce…);
+#        Duplicate / Resolved By Other Ticket ask for the other issue and link it
+#        A-c hand to Claude (/jira-ticket-run via orchestrator, new tmux window)
+#        A-v watch it in the status bar (tm-watch: a message when its status, assignee or comments change)
+#        Epics (◆; ⤷ KEY = the epic an issue is in): the details of an epic list its issues with
+#        a done/total bar · A-e the epic's issues (on an epic, or on an issue in one; Esc back)
+#        A-E open epics in this project · C-e put the issue(s) (Tab marks several) into an epic,
+#        or take them out · C-n asks for the epic (in an epic's list it goes there)
+#        C-y copy link · A-d include recently done · A-r reported by me · A-w watching
+#        A-m assigned to me (default) · A-j type JQL · A-s look up any issue · C-u refresh
+#        Esc quit
+#
+# Comments and descriptions are written in $EDITOR (lines starting with # are dropped;
+# blank line = new paragraph). Every write shows a summary and asks y/N first.
+set -u
+
+self=$(readlink -f "$0")
+CONF_DIR=$HOME/.config/jira-fzf
+CRED_FILE="${JIRA_CREDENTIALS:-$CONF_DIR/credentials}"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+rgb() { local h=${1#\#}; printf '\e[38;2;%d;%d;%dm' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+C_RED=$(rgb "${TM_RED:-#ff5555}") C_GRN=$(rgb "${TM_GREEN:-#50fa7b}") C_YEL=$(rgb "${TM_YELLOW:-#f1fa8c}")
+C_CYN=$(rgb "${TM_CYAN:-#8be9fd}") C_ORG=$(rgb "${TM_ORANGE:-#ffb86c}") C_PUR=$(rgb "${TM_PURPLE:-#bd93f9}")
+C_DIM=$(rgb "${TM_COMMENT:-#6272a4}") C_BLD=$'\e[1m' C_OFF=$'\e[0m'
+export C_RED C_GRN C_YEL C_CYN C_ORG C_PUR C_DIM C_BLD C_OFF
+
+die()   { echo "jira-fzf: $*" >&2; exit 1; }
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+
+if [[ -r "$CRED_FILE" ]]; then
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+    case "$k" in
+      JIRA_URL)   : "${JIRA_URL:=$v}" ;;
+      JIRA_EMAIL) : "${JIRA_EMAIL:=$v}" ;;
+      JIRA_TOKEN) : "${JIRA_TOKEN:=$v}" ;;
+    esac
+  done < "$CRED_FILE"
+fi
+JIRA_URL=${JIRA_URL:-https://your-site.atlassian.net}; JIRA_URL=${JIRA_URL%/}
+if [[ -z "${JIRA_EMAIL:-}" || -z "${JIRA_TOKEN:-}" ]]; then
+  [[ ${1:-} == -h || ${1:-} == --help ]] || {
+    echo "jira-fzf: no login. Create $CRED_FILE (chmod 600) with:"
+    echo "  JIRA_URL=$JIRA_URL"
+    echo "  JIRA_EMAIL=<your Atlassian e-mail>"
+    echo "  JIRA_TOKEN=<token from https://id.atlassian.com/manage-profile/security/api-tokens>"
+    [[ -t 0 ]] && pause; exit 1; }
+fi
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/jira-fzf
+else CACHE=$HOME/.cache/jira-fzf; fi
+mkdir -p -m 700 "$CACHE"
+
+JERR=""
+japi() {   # METHOD PATH [JSON] → body; the login goes to curl through a config "file", never argv
+  local out code
+  out=$(curl -gs --max-time 25 -w $'\n%{http_code}' -X "$1" \
+        -K <(printf 'user = "%s:%s"\n' "$JIRA_EMAIL" "$JIRA_TOKEN") \
+        -H 'Accept: application/json' -H 'Content-Type: application/json' \
+        ${3:+--data-binary "$3"} "$JIRA_URL$2") ||
+    { JERR="cannot reach $JIRA_URL (network?)"; echo "jira-fzf: $JERR" >&2; return 1; }
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  case $code in
+    2??) printf '%s\n' "$out" ;;
+    401) JERR="login rejected (HTTP 401) — check JIRA_EMAIL / JIRA_TOKEN in $CRED_FILE"; echo "jira-fzf: $JERR" >&2; return 1 ;;
+    *)   JERR="HTTP $code: $(jq -r '[.errorMessages[]?, ((.errors // {}) | to_entries[] | "\(.key): \(.value)")] | join("; ")' <<<"$out" 2>/dev/null | head -c 400)"
+         echo "jira-fzf: $JERR" >&2; return 1 ;;
+  esac
+}
+
+JQLIB='
+def ts: if . == null then 0 else
+  (capture("^(?<d>[0-9-]+T[0-9:]+)(\\.[0-9]+)?(?<s>[+-]|Z)?(?<h>[0-9]{2})?:?(?<m>[0-9]{2})?$") // null) as $p |
+  if $p == null then 0 else
+    (try ($p.d + "Z" | fromdateiso8601) catch 0) as $t |
+    (if ($p.s // "Z") == "Z" then 0 else (($p.h|tonumber) * 3600 + (($p.m // "0")|tonumber) * 60) * (if $p.s == "-" then -1 else 1 end) end) as $off |
+    $t - $off end end;
+def ago: ts as $t | if $t == 0 then "-" else (now - $t) as $s |
+  if $s < 3600 then "\($s/60|floor)m" elif $s < 86400 then "\($s/3600|floor)h"
+  elif $s < 86400*60 then "\($s/86400|floor)d" else "\($s/86400/30|floor)mo" end end;
+def day: if . == null then "-" else .[0:16] | sub("T"; " ") end;
+def pad($n): tostring | if length > $n then .[0:$n-1] + "…" else . + (" " * ($n - length)) end;
+def c($v): $ENV[$v] // "";
+def stcol: if .statusCategory.key == "done" then c("C_GRN") elif .statusCategory.key == "indeterminate" then c("C_YEL") else c("C_CYN") end;
+def prio: (.name // "-") as $p |
+  if ($p|test("Highest|Blocker|Critical";"i")) then c("C_RED") + "⇈" elif ($p|test("High|Major";"i")) then c("C_ORG") + "↑"
+  elif ($p|test("Lowest|Trivial";"i")) then c("C_DIM") + "⇊" elif ($p|test("Low|Minor";"i")) then c("C_DIM") + "↓" else c("C_DIM") + "·" end;
+def adf: if type == "object" then
+    if .type == "text" then .text
+    elif .type == "hardBreak" then "\n"
+    elif .type == "mention" then (.attrs.text // "@someone")
+    elif .type == "emoji" then (.attrs.text // .attrs.shortName // "")
+    elif .type == "inlineCard" or .type == "blockCard" or .type == "embedCard" then (.attrs.url // "")
+    elif .type == "status" then "[" + (.attrs.text // "") + "]"
+    elif .type == "date" then (.attrs.timestamp // "" | tostring)
+    elif .type == "paragraph" then ((.content // []) | map(adf) | join("")) + "\n"
+    elif .type == "heading" then "▌ " + ((.content // []) | map(adf) | join("")) + "\n"
+    elif .type == "bulletList" then ((.content // []) | map("  • " + (adf | rtrimstr("\n") | gsub("\n"; "\n    "))) | join("\n")) + "\n"
+    elif .type == "orderedList" then ((.content // []) | to_entries | map("  \(.key + 1). " + (.value | adf | rtrimstr("\n") | gsub("\n"; "\n     "))) | join("\n")) + "\n"
+    elif .type == "codeBlock" then "```\n" + ((.content // []) | map(adf) | join("")) + "\n```\n"
+    elif .type == "blockquote" then ((.content // []) | map(adf) | join("") | rtrimstr("\n") | split("\n") | map("│ " + .) | join("\n")) + "\n"
+    elif .type == "rule" then "────────\n"
+    elif .type == "table" then ((.content // []) | map((.content // []) | map(adf | rtrimstr("\n") | gsub("\n"; " ")) | join(" │ ")) | join("\n")) + "\n"
+    elif .type == "mediaSingle" or .type == "mediaGroup" then "[attachment]\n"
+    else ((.content // []) | map(adf) | join("")) end
+  elif type == "string" then . else "" end;
+'
+
+# plain text (from $EDITOR) → Atlassian Document Format: blank line = paragraph, newline = line break
+to_adf() {
+  jq -Rs '{type: "doc", version: 1, content: [
+    sub("\\s+$"; "") | splits("\n[ \t]*\n+") | select(test("\\S")) |
+    {type: "paragraph", content: ([split("\n")[] | ({type: "text", text: .} | select(.text != "")), {type: "hardBreak"}] | .[:-1])}
+  ]}'
+}
+
+edit_text() {   # header-comment-lines → text on stdout ("" if empty / unchanged)
+  local f; f=$(mktemp "$CACHE/jira-XXXXXX.txt")
+  { echo; printf '%s\n' "$@" | sed 's/^/# /'; } > "$f"
+  ${EDITOR:-nvim} "$f" </dev/tty >/dev/tty
+  grep -v '^#' "$f" | sed -e :a -e '/^\n*$/{$d;N;ba' -e '}'
+  rm -f "$f"
+}
+
+confirm() {   # question
+  local ans=""; read -rp "$1 [y/N] " ans </dev/tty
+  [[ "$ans" =~ ^[yY] ]] || { echo "cancelled"; sleep 0.7; return 1; }
+}
+done_or_err() {   # rc
+  if (( $1 == 0 )); then echo "${C_GRN}done${C_OFF}"; sleep 0.7; else echo "${C_RED}$JERR${C_OFF}"; pause; fi
+}
+copy() {
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied $1"; else echo "$1"; sleep 2; fi
+}
+myself() {   # → accountId (cached per site + login, so another site / a test server can't leave a stale id)
+  local tag="$JIRA_URL $JIRA_EMAIL" id
+  if [[ $(sed -n 1p "$CACHE/me" 2>/dev/null) != "$tag" ]]; then
+    id=$(japi GET /rest/api/3/myself | jq -r '.accountId // empty') && [[ -n $id ]] || return 1
+    printf '%s\n%s\n' "$tag" "$id" > "$CACHE/me"
+  fi
+  sed -n 2p "$CACHE/me"
+}
+forget() { rm -f "$CACHE/issue-$1.json"; }
+
+#--------------------------------------------------------------------------
+# list / detail
+#--------------------------------------------------------------------------
+VIEW=${VIEW:-mine} WITH_DONE=${WITH_DONE:-0} JQL=${JQL:-} SQ=${SQ:-} EPIC=${EPIC:-} EPIC_PROJ=${EPIC_PROJ:-}
+export VIEW WITH_DONE JQL SQ EPIC EPIC_PROJ
+sq_norm() {   # SQ → trimmed query; a browse link becomes its key
+  local q=$SQ
+  q=${q#"${q%%[![:space:]]*}"}; q=${q%"${q##*[![:space:]]}"}
+  [[ $q =~ /browse/([A-Za-z][A-Za-z0-9_]+-[0-9]+) ]] && q=${BASH_REMATCH[1]}
+  [[ $q =~ [?\&]selectedIssue=([A-Za-z][A-Za-z0-9_]+-[0-9]+) ]] && q=${BASH_REMATCH[1]}
+  [[ $q =~ ^[A-Za-z][A-Za-z0-9_]+-[0-9]+$ ]] && q=${q^^}
+  printf '%s' "$q"
+}
+is_key() { [[ $1 =~ ^[A-Z][A-Z0-9_]+-[0-9]+$ ]]; }
+search_jql() {   # a key → that issue; words → full-text; empty → the issues you viewed last
+  local q; q=$(sq_norm)
+  if [[ -z $q ]]; then echo 'issuekey in issueHistory() ORDER BY lastViewed DESC'
+  elif is_key "$q"; then echo "issuekey = $q"
+  else q=${q//\\/\\\\}; q=${q//\"/\\\"}; echo "text ~ \"$q\" ORDER BY updated DESC"; fi
+}
+jql() {   # SQ → JQL. A key / browse link → that issue; words → full-text; empty → last viewed
+  local q=$SQ
+  q=${q#"${q%%[![:space:]]*}"}; q=${q%"${q##*[![:space:]]}"}
+  [[ $q =~ /browse/([A-Za-z][A-Za-z0-9_]+-[0-9]+) ]] && q=${BASH_REMATCH[1]}
+  [[ $q =~ [?\&]selectedIssue=([A-Za-z][A-Za-z0-9_]+-[0-9]+) ]] && q=${BASH_REMATCH[1]}
+  SEARCH_KEY=""
+  if [[ -z $q ]]; then echo 'issuekey in issueHistory() ORDER BY lastViewed DESC'
+  elif [[ $q =~ ^[A-Za-z][A-Za-z0-9_]+-[0-9]+$ ]]; then SEARCH_KEY=${q^^}; echo "issuekey = $SEARCH_KEY"
+  else q=${q//\\/\\\\}; q=${q//\"/\\\"}; echo "text ~ \"$q\" ORDER BY updated DESC"; fi
+}
+jql() {
+  local base open='statusCategory != Done' order='ORDER BY updated DESC'
+  (( WITH_DONE )) && open='(statusCategory != Done OR resolved >= -14d)'
+  case $VIEW in
+    mine)     base="assignee = currentUser() AND $open" ;;
+    reported) base="reporter = currentUser() AND $open" ;;
+    watching) base="watcher = currentUser() AND $open" ;;
+    custom)   echo "$JQL"; return ;;
+    search)   search_jql; return ;;
+    epic)     (( WITH_DONE )) && open="" || open=" AND statusCategory != Done"   # A-d: every child, however old
+              echo "parent = $EPIC$open ORDER BY status DESC, updated DESC"; return ;;
+    epics)    base="issuetype = Epic AND project = $EPIC_PROJ AND $open" ;;
+  esac
+  echo "$base $order"
+}
+view_desc() {
+  case $VIEW in
+    mine) echo -n "assigned to me" ;; reported) echo -n "reported by me" ;;
+    watching) echo -n "watching" ;; custom) echo -n "JQL: ${JQL:0:60}" ;;
+    search) echo -n "look up: type a key, a link or words (empty = viewed last)" ;;
+    epic)   echo -n "◆ $EPIC $(summary_of "$EPIC" | cut -c1-50) — its issues (Esc back)"; (( WITH_DONE )) && echo -n " + done"; return ;;
+    epics)  echo -n "◆ open epics in $EPIC_PROJ (A-e its issues · Esc back)" ;;
+  esac
+  (( WITH_DONE )) && [[ $VIEW != custom && $VIEW != search ]] && echo -n " + done ≤14d"
+}
+
+search_issues() {   # rows for the look-up view; never fails loudly (it runs on every keystroke)
+  local out q err=$CACHE/search.err; q=$(sq_norm)
+  if out=$(list_issues 2>"$err") && [[ -n $out ]]; then printf '%s\n' "$out"; return; fi
+  # a key that does not exist (or you cannot see) is an error in JQL: search the words instead
+  if is_key "$q" && out=$(SQ="\"$q\"" list_issues 2>"$err") && [[ -n $out ]]; then
+    printf '%s\n' "$out"; return; fi
+  if [[ -s $err ]] && ! is_key "$q"; then printf -- '-\t-\t%s\n' "${C_RED}$(sed 's/^jira-fzf: //' "$err" | head -1)${C_OFF}"
+  else printf -- '-\t-\t%s\n' "${C_DIM}no issues match${C_OFF}"; fi
+}
+
+list_issues() {   # rows: key <TAB> project <TAB> shown
+  local body j
+  j=$(jql)
+  body=$(jq -nc --arg j "$j" --argjson n "$([[ $VIEW == search ]] && echo 50 || echo 200)" '{jql: $j, maxResults: $n,
+    fields: ["summary", "status", "priority", "issuetype", "updated", "project", "assignee", "parent"]}')
+  japi POST /rest/api/3/search/jql "$body" | jq -r "$JQLIB"'
+    .issues[] | .fields as $f | ($f.issuetype.hierarchyLevel // 0) as $lvl |
+    [ .key, $f.project.key,
+      c("C_CYN") + (.key | pad(12)) + c("C_OFF") + " " + ($f.priority | prio) + c("C_OFF") + " "
+      + ($f.status | stcol) + ($f.status.name | pad(14)) + c("C_OFF") + " "
+      + (if $lvl >= 1 then c("C_PUR") + "◆ " + ($f.issuetype.name // "" | pad(7)) else c("C_DIM") + ($f.issuetype.name // "" | pad(9)) end)
+      + c("C_DIM") + " " + ($f.updated | ago | pad(4)) + c("C_OFF") + " "
+      + (if $lvl >= 1 then c("C_BLD") + ($f.summary // "") + c("C_OFF") else ($f.summary // "") end)
+      + (if $f.parent and env.VIEW != "epic" then c("C_PUR") + "  ⤷ " + $f.parent.key + c("C_OFF") else "" end)
+      + (if env.VIEW != "mine" then c("C_DIM") + "  · " + ($f.assignee.displayName // "unassigned") + c("C_OFF") else "" end),
+      ($lvl | tostring), ($f.parent.key // "")
+    ] | @tsv'
+}
+
+children_json() {   # epic key → {issues: [...], more: bool}   (cached 60 s, for previews)
+  local f=$CACHE/kids-$1.json body
+  if [[ -s $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < 60 )); then cat "$f"; return; fi
+  body=$(jq -nc --arg j "parent = $1 ORDER BY updated DESC" '{jql: $j, maxResults: 100,
+    fields: ["summary", "status", "assignee", "issuetype"]}')
+  japi POST /rest/api/3/search/jql "$body" | jq -c '{issues: .issues, more: ((.isLast // true) | not)}' > "$f.new" &&
+    mv "$f.new" "$f" && cat "$f"
+}
+
+issue_json() {   # key → JSON (cached 60 s for the preview)
+  local f=$CACHE/issue-$1.json
+  if [[ -s $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < 60 )); then cat "$f"; return; fi
+  japi GET "/rest/api/3/issue/$1?fields=summary,status,priority,issuetype,assignee,reporter,created,updated,description,comment,labels,components,parent,duedate,timetracking,project,resolution" > "$f.new" &&
+    mv "$f.new" "$f" && cat "$f"
+}
+
+detail() {   # key [ncomments] [level from the list row: an epic's issues are fetched at the same time]
+  local j kids=null
+  (( ${3:-0} >= 1 )) && { children_json "$1" >/dev/null 2>&1 & }
+  j=$(issue_json "$1") || return
+  wait
+  if (( $(jq -r '.fields.issuetype.hierarchyLevel // 0' <<<"$j") >= 1 )); then kids=$(children_json "$1") || kids=null; fi
+  jq -r --argjson n "${2:-1000}" --arg url "$JIRA_URL/browse/$1" --argjson kids "$kids" "$JQLIB"'
+    .fields as $f |
+    c("C_BLD") + c("C_CYN") + .key + c("C_OFF") + c("C_BLD") + "  " + $f.summary + c("C_OFF"),
+    c("C_DIM") + $url + c("C_OFF"),
+    "",
+    "Status    " + ($f.status | stcol) + $f.status.name + c("C_OFF") + (if $f.resolution then c("C_DIM") + " (" + $f.resolution.name + ")" + c("C_OFF") else "" end),
+    "Priority  " + ($f.priority | prio) + " " + ($f.priority.name // "-") + c("C_OFF"),
+    "Type      " + ($f.issuetype.name // "-") + (if $f.parent then c("C_DIM") + (if ($f.parent.fields.issuetype.hierarchyLevel // 0) >= 1 then "  ◆ epic " else "  parent " end) + $f.parent.key + " " + ($f.parent.fields.summary // "") + c("C_OFF") else "" end),
+    "Assignee  " + ($f.assignee.displayName // "unassigned"),
+    "Reporter  " + ($f.reporter.displayName // "-"),
+    "Created   " + ($f.created | day) + c("C_DIM") + "  updated " + ($f.updated | ago) + " ago" + c("C_OFF"),
+    (if ($f.labels | length) > 0 then "Labels    " + ($f.labels | join(", ")) else empty end),
+    (if ($f.components | length) > 0 then "Component " + ($f.components | map(.name) | join(", ")) else empty end),
+    (if $f.duedate then "Due       " + $f.duedate else empty end),
+    (if $f.timetracking.timeSpent then "Logged    " + $f.timetracking.timeSpent + (if $f.timetracking.remainingEstimate then c("C_DIM") + "  remaining " + $f.timetracking.remainingEstimate + c("C_OFF") else "" end) else empty end),
+    (if $kids then
+      ($kids.issues) as $k | ($k | length) as $t | ([$k[] | select(.fields.status.statusCategory.key == "done")] | length) as $d
+      | (if $t > 0 then ($d * 20 / $t | floor) else 0 end) as $bar
+      | "",
+        c("C_PUR") + "── Issues in this epic  " + c("C_OFF") + "\($d)/\($t)\(if $kids.more then "+" else "" end) done  "
+          + c("C_GRN") + ("█" * $bar) + c("C_DIM") + ("░" * (20 - $bar)) + c("C_OFF")
+          + (if $t > 0 then "  \($d * 100 / $t | floor)%" else "" end) + c("C_DIM") + "   (A-e lists them)" + c("C_OFF"),
+        (if $t == 0 then c("C_DIM") + "  (none yet — C-e on an issue adds it)" + c("C_OFF") else empty end),
+        ($k | sort_by({"indeterminate": 0, "new": 1, "done": 2}[.fields.status.statusCategory.key] // 1) | .[:25][] | .fields as $cf
+          | "  " + c("C_CYN") + (.key | pad(12)) + c("C_OFF") + ($cf.status | stcol) + ($cf.status.name | pad(13)) + c("C_OFF")
+            + " " + (if $cf.status.statusCategory.key == "done" then c("C_DIM") else "" end) + ($cf.summary // "" | .[:70])
+            + c("C_DIM") + "  · " + ($cf.assignee.displayName // "unassigned") + c("C_OFF")),
+        (if $t > 25 then c("C_DIM") + "  … and \($t - 25) more" + c("C_OFF") else empty end)
+    else empty end),
+    "",
+    c("C_PUR") + "── Description " + ("─" * 30) + c("C_OFF"),
+    (($f.description | adf | rtrimstr("\n")) as $d | if $d == "" then c("C_DIM") + "(none)" + c("C_OFF") else $d end),
+    "",
+    ($f.comment.comments // []) as $cs |
+    c("C_PUR") + "── Comments (\($cs | length)) " + ("─" * 30) + c("C_OFF"),
+    ($cs | .[-$n:] | reverse[] |
+      "", c("C_ORG") + (.author.displayName // "?") + c("C_DIM") + "  " + (.created | day) + " · " + (.created | ago) + " ago" + c("C_OFF"),
+      (.body | adf | rtrimstr("\n")))
+  ' <<<"$j"
+}
+
+#--------------------------------------------------------------------------
+# writes
+#--------------------------------------------------------------------------
+summary_of() { jq -r '.fields.summary // ""' "$CACHE/issue-$1.json" 2>/dev/null; }
+
+comment() {   # key
+  local key=$1 text
+  issue_json "$key" >/dev/null
+  text=$(edit_text "Comment on $key: $(summary_of "$key")" "Lines starting with # are dropped. Save empty to cancel.")
+  [[ -n $text ]] || { echo "empty — nothing sent"; sleep 0.7; return; }
+  clear; echo "${C_CYN}$key${C_OFF} — new comment:"; echo "$text" | sed 's/^/  │ /'; echo
+  confirm "Post comment to $key?" || return
+  japi POST "/rest/api/3/issue/$key/comment" "$(jq -nc --argjson b "$(to_adf <<<"$text")" '{body: $b}')" >/dev/null
+  done_or_err $?; forget "$key"
+}
+
+link_issues() {   # A TYPE B → "A <outward> B" (e.g. A duplicates B)
+  local a=$1 t=$2 b=$3 l
+  japi POST /rest/api/3/issueLink "$(jq -nc --arg t "$t" --arg a "$a" --arg b "$b" \
+    '{type: {name: $t}, inwardIssue: {key: $a}, outwardIssue: {key: $b}}')" >/dev/null || return 1
+  # which end is "inward" is easy to get backwards: read it back from A and turn it round if needed
+  l=$(japi GET "/rest/api/3/issue/$a?fields=issuelinks" | jq -r --arg t "$t" --arg b "$b" '
+    [.fields.issuelinks[] | select(.type.name == $t)
+     | if .outwardIssue.key == $b then "ok" elif .inwardIssue.key == $b then "rev \(.id)" else empty end][0] // ""')
+  case $l in
+    ok) return 0 ;;
+    rev*) japi DELETE "/rest/api/3/issueLink/${l#rev }" >/dev/null &&
+          japi POST /rest/api/3/issueLink "$(jq -nc --arg t "$t" --arg a "$a" --arg b "$b" \
+            '{type: {name: $t}, inwardIssue: {key: $b}, outwardIssue: {key: $a}}')" >/dev/null ;;
+    *) JERR="link to $b not found after creating it"; return 1 ;;
+  esac
+}
+
+transition() {   # key
+  local key=$1 tr pick tid tname text body rid="" rname="" other="" ltype="" lverb="" req rc
+  tr=$(japi GET "/rest/api/3/issue/$key/transitions?expand=transitions.fields") || { echo "$JERR"; pause; return; }
+  pick=$(jq -r '.transitions[] | [.id, .name + "  → " + .to.name] | @tsv' <<<"$tr" |
+    fz -d $'\t' --with-nth 2 --height 15 --prompt " $key ❯ " --header "Transition to…") || return
+  IFS=$'\t' read -r tid tname <<<"$pick"
+  # resolution: the values this project's screen allows (Done, Duplicate, Won't Do, Cannot Reproduce…)
+  if jq -e --arg t "$tid" '.transitions[] | select(.id == $t) | .fields.resolution' <<<"$tr" >/dev/null; then
+    pick=$(jq -r --arg t "$tid" '.transitions[] | select(.id == $t) | .fields.resolution.allowedValues[]
+             | [.id, .name, (.description // "" | gsub("[\t\n]"; " "))] | @tsv' <<<"$tr" |
+      fz -d $'\t' --with-nth 2,3 --height 20 --prompt " $key → ${tname%%  →*} · resolution ❯ " \
+        --header "Resolution (Esc cancels the transition)") || return
+    IFS=$'\t' read -r rid rname _ <<<"$pick"
+    case ${rname,,} in
+      duplicate*)      ltype=Duplicate lverb=duplicates ;;
+      *"other ticket"*|*"other issue"*|*superseded*) ltype=Relates lverb="relates to" ;;
+    esac
+    if [[ -n $ltype ]]; then
+      read -rep "${rname} of which issue? (key or link, Enter to skip): " other </dev/tty
+      other=$(SQ=$other sq_norm)
+      [[ -z $other ]] || is_key "$other" || { echo "${C_ORG}not an issue key: $other — no link${C_OFF}"; other=""; }
+      [[ $other == "$key" ]] && other=""
+    fi
+  fi
+  req=$(jq -r --arg t "$tid" '.transitions[] | select(.id == $t) | .fields | to_entries[]
+          | select(.value.required and .key != "resolution" and (.value.hasDefaultValue | not)) | .value.name' <<<"$tr" | paste -sd, -)
+  [[ -n $req ]] && echo "${C_ORG}This transition also requires: $req (not asked here — if Jira refuses, finish it in the browser)${C_OFF}"
+  read -rep "Comment with it (optional, Enter to skip; E = open \$EDITOR): " text </dev/tty
+  [[ $text == E ]] && text=$(edit_text "Comment for $key → $tname${rname:+ ($rname)}")
+  echo "${C_CYN}$key${C_OFF}: $tname${rname:+ · resolution ${C_BOLD:-}$rname${C_OFF}}${other:+ · link: $key $lverb $other}${text:+  + comment}"
+  confirm "Apply?" || return
+  body=$(jq -nc --arg id "$tid" --arg rid "$rid" --argjson c "$( [[ -n $text ]] && to_adf <<<"$text" || echo null)" \
+    '{transition: {id: $id}} + (if $rid != "" then {fields: {resolution: {id: $rid}}} else {} end)
+     + (if $c then {update: {comment: [{add: {body: $c}}]}} else {} end)')
+  japi POST "/rest/api/3/issue/$key/transitions" "$body" >/dev/null; rc=$?
+  if (( rc == 0 )) && [[ -n $other ]]; then
+    link_issues "$key" "$ltype" "$other" || { echo "${C_ORG}transitioned, but the link failed: $JERR${C_OFF}"; pause; forget "$key"; return; }
+  fi
+  done_or_err $rc; forget "$key"
+}
+
+assign() {   # key
+  local key=$1 pick q users id name
+  pick=$(printf '%s\n' "me" "unassigned" "someone else…" | fz --height 8 --prompt " assign $key ❯ " --no-info) || return
+  case $pick in
+    me)         id=$(myself); name="me" ;;
+    unassigned) id=""; name="unassigned" ;;
+    *)
+      read -rep "Name or e-mail: " q </dev/tty; [[ -n $q ]] || return
+      users=$(japi GET "/rest/api/3/user/assignable/search?issueKey=$key&maxResults=30&query=$(jq -rn --arg q "$q" '$q|@uri')") || { echo "$JERR"; pause; return; }
+      pick=$(jq -r '.[] | [.accountId, .displayName + "  " + (.emailAddress // "")] | @tsv' <<<"$users" |
+        fz -d $'\t' --with-nth 2 --height 15 --prompt " assign $key ❯ ") || return
+      IFS=$'\t' read -r id name <<<"$pick" ;;
+  esac
+  confirm "Assign ${C_CYN}$key${C_OFF} to $name?" || return
+  japi PUT "/rest/api/3/issue/$key/assignee" "$(jq -nc --arg id "$id" '{accountId: (if $id == "" then null else $id end)}')" >/dev/null
+  done_or_err $?; forget "$key"
+}
+
+worklog() {   # key
+  local key=$1 spent text body
+  read -rep "Time spent on $key (e.g. 30m, 1h 30m, 1d): " spent </dev/tty
+  [[ $spent =~ ^[[:space:]]*([0-9]+(\.[0-9]+)?[wdhm][[:space:]]*)+$ ]] || { echo "not a Jira duration"; sleep 1; return; }
+  read -rep "Work description (optional): " text </dev/tty
+  confirm "Log $spent on ${C_CYN}$key${C_OFF}${text:+ — $text}?" || return
+  body=$(jq -nc --arg t "$spent" --argjson c "$( [[ -n $text ]] && to_adf <<<"$text" || echo null)" \
+    '{timeSpent: $t} + (if $c then {comment: $c} else {} end)')
+  japi POST "/rest/api/3/issue/$key/worklog" "$body" >/dev/null
+  done_or_err $?; forget "$key"
+}
+
+pick_epic() {   # project [current-parent] → epic key on stdout; "-" = remove from its epic; nothing = cancelled
+  local proj=$1 cur=${2:-} body list pick q
+  body=$(jq -nc --arg j "issuetype = Epic AND project = $proj AND statusCategory != Done ORDER BY updated DESC" \
+    '{jql: $j, maxResults: 200, fields: ["summary", "status"]}')
+  list=$(japi POST /rest/api/3/search/jql "$body" | jq -r "$JQLIB"'.issues[] |
+           [.key, c("C_CYN") + (.key | pad(12)) + c("C_OFF") + (.fields.status | stcol) + (.fields.status.name | pad(12)) + c("C_OFF") + " " + .fields.summary] | @tsv') ||
+    { echo "$JERR" >&2; return 1; }
+  pick=$( { printf '%s\t%s\n' "?" "${C_ORG}type another epic key…${C_OFF}"
+            [[ -n $cur ]] && printf '%s\t%s\n' "-" "${C_RED}remove from epic $cur${C_OFF}"
+            printf '%s\n' "$list"; } |
+    fz -d $'\t' --with-nth 2 --height 20 --prompt " epic ($proj) ❯ " --header "Open epics in $proj${cur:+ · now in $cur}") || return 0
+  pick=${pick%%$'\t'*}
+  if [[ $pick == "?" ]]; then
+    read -rep "Epic key or link: " q </dev/tty; pick=$(SQ=$q sq_norm)
+    is_key "$pick" || { echo "not an issue key: $pick" >&2; return 1; }
+  fi
+  printf '%s' "$pick"
+}
+
+set_epic() {   # stdin: rows (key<TAB>proj<TAB>shown<TAB>level<TAB>parent) — put them in an epic, or take them out
+  local rows keys=() k p lvl par skip=() epic cur body ok=0 bad=0
+  rows=$(cat)
+  while IFS=$'\t' read -r k p _ lvl par; do
+    [[ -n $k && $k != - ]] || continue
+    if (( ${lvl:-0} != 0 )); then skip+=("$k"); else keys+=("$k"); cur=${par:-${cur:-}}; fi
+  done <<<"$rows"
+  (( ${#skip[@]} )) && echo "${C_DIM}skipped ${skip[*]}: epics and sub-tasks cannot go into an epic${C_OFF}"
+  (( ${#keys[@]} )) || { pause; return; }
+  p=$(head -1 <<<"$rows" | cut -f2)
+  epic=$(pick_epic "$p" "$cur") || { pause; return; }
+  [[ -n $epic ]] || return
+  clear
+  if [[ $epic == - ]]; then echo "Take ${C_CYN}${keys[*]}${C_OFF} out of epic $cur"
+  else issue_json "$epic" >/dev/null 2>&1; echo "Put ${C_CYN}${keys[*]}${C_OFF} into epic ${C_PUR}◆ $epic${C_OFF} $(summary_of "$epic")"; fi
+  confirm "Apply to ${#keys[@]} issue(s)?" || return
+  for k in "${keys[@]}"; do
+    if [[ $epic == - ]]; then
+      japi PUT "/rest/api/3/issue/$k" '{"fields": {"parent": null}}' >/dev/null ||
+        japi PUT "/rest/api/3/issue/$k" '{"update": {"parent": [{"set": {"none": true}}]}}' >/dev/null
+    else
+      japi PUT "/rest/api/3/issue/$k" "$(jq -nc --arg e "$epic" '{fields: {parent: {key: $e}}}')" >/dev/null
+    fi && { ok=$((ok + 1)); forget "$k"; } || { bad=$((bad + 1)); echo "${C_RED}$k: $JERR${C_OFF}"; }
+  done
+  rm -f "$CACHE"/kids-*.json
+  if (( bad )); then echo "$ok done, $bad failed"; pause; else echo "${C_GRN}done ($ok)${C_OFF}"; sleep 0.7; fi
+}
+
+create() {   # [default project] [epic to put it in]
+  local proj=${1:-} epic=${2:-} types pick tid tname summary desc body out key lvl
+  read -rep "Project key: " -i "$proj" proj </dev/tty; proj=${proj^^}; [[ -n $proj ]] || return
+  types=$(japi GET "/rest/api/3/issue/createmeta/$proj/issuetypes") || { echo "$JERR"; pause; return; }
+  pick=$(jq -r '(.issueTypes // .values)[] | select(.subtask | not) | [.id, .name, (.hierarchyLevel // 0)] | @tsv' <<<"$types" |
+    fz -d $'\t' --with-nth 2 --height 12 --prompt " $proj issue type ❯ " ${epic:+--header "goes into epic $epic"}) || return
+  IFS=$'\t' read -r tid tname lvl <<<"$pick"
+  if (( ${lvl:-0} >= 1 )); then epic=""   # an epic does not go inside another epic
+  else
+    read -rep "Epic (key or link · ? pick one · Enter = none): " -i "$epic" epic </dev/tty
+    [[ $epic == "?" ]] && { epic=$(pick_epic "$proj") || { pause; return; }; [[ $epic == - ]] && epic=""; }
+    epic=$(SQ=$epic sq_norm); [[ -z $epic ]] || is_key "$epic" || { echo "not an issue key: $epic"; pause; return; }
+  fi
+  read -rep "Summary: " summary </dev/tty; [[ -n $summary ]] || return
+  desc=$(edit_text "Description for new $proj $tname: $summary" "Optional. Lines starting with # are dropped.")
+  clear; echo "New ${C_CYN}$proj${C_OFF} $tname, assigned to me${epic:+, in epic ${C_PUR}◆ $epic${C_OFF}}: $summary"
+  [[ -n $desc ]] && echo "$desc" | sed 's/^/  │ /'
+  confirm "Create?" || return
+  body=$(jq -nc --arg p "$proj" --arg t "$tid" --arg s "$summary" --arg me "$(myself)" --arg e "$epic" \
+    --argjson d "$( [[ -n $desc ]] && to_adf <<<"$desc" || echo null)" \
+    '{fields: ({project: {key: $p}, issuetype: {id: $t}, summary: $s, assignee: {accountId: $me}}
+      + (if $d then {description: $d} else {} end) + (if $e != "" then {parent: {key: $e}} else {} end))}')
+  rm -f "$CACHE"/kids-*.json
+  if out=$(japi POST /rest/api/3/issue "$body"); then
+    key=$(jq -r .key <<<"$out"); echo "${C_GRN}created $key${C_OFF}"; copy "$JIRA_URL/browse/$key"
+  else
+    echo "${C_RED}$JERR${C_OFF}"; echo "${C_DIM}(projects with required custom fields need the web form)${C_OFF}"; pause
+  fi
+}
+
+new_issue() {   # [-p PROJ] [-t TYPE] [-s SUMMARY] [-o FILE]; description on stdin when piped
+  # Straight to one new issue, assigned to me — for other tools (zabbix-fzf A-j).
+  # The summary can be changed, the description edited; nothing is sent before "y".
+  local proj=${JIRA_PROJECT:-OPS} type=Task summary="" outf="" desc="" types tid="" tname="" ans body out key f o OPTIND=1
+  while getopts 'p:t:s:o:' o; do
+    case $o in p) proj=$OPTARG ;; t) type=$OPTARG ;; s) summary=$OPTARG ;; o) outf=$OPTARG ;; *) return 2 ;; esac
+  done
+  [[ -t 0 ]] || desc=$(cat)
+  proj=${proj^^}
+  types=$(japi GET "/rest/api/3/issue/createmeta/$proj/issuetypes") || { echo "${C_RED}$JERR${C_OFF}"; pause; return 1; }
+  IFS=$'\t' read -r tid tname < <(jq -r --arg t "$type" '(.issueTypes // .values)[]
+    | select((.name | ascii_downcase) == ($t | ascii_downcase)) | [.id, .name] | @tsv' <<<"$types" | head -1)
+  [[ -n $tid ]] || { echo "$proj has no issue type \"$type\". It has: $(jq -r '[(.issueTypes // .values)[].name] | join(", ")' <<<"$types")"; pause; return 1; }
+  while :; do
+    clear; echo "New ${C_CYN}$proj${C_OFF} $tname, assigned to me"
+    [[ -n $desc ]] && sed 's/^/  │ /' <<<"$desc"
+    echo
+    read -rep "Summary: " -i "$summary" summary </dev/tty || return 1
+    [[ -n $summary ]] || { echo "cancelled"; sleep 0.7; return 1; }
+    ans=""; read -rp "Create? [y/N · e = edit the description] " ans </dev/tty
+    case $ans in
+      [yY]*) break ;;
+      [eE]*) f=$(mktemp "$CACHE/jira-XXXXXX.txt"); printf '%s\n' "$desc" >"$f"
+             ${EDITOR:-nvim} "$f" </dev/tty >/dev/tty; desc=$(<"$f"); rm -f "$f" ;;
+      *)     echo "cancelled"; sleep 0.7; return 1 ;;
+    esac
+  done
+  body=$(jq -nc --arg p "$proj" --arg t "$tid" --arg s "$summary" --arg me "$(myself)" \
+    --argjson d "$( [[ -n $desc ]] && to_adf <<<"$desc" || echo null)" \
+    '{fields: ({project: {key: $p}, issuetype: {id: $t}, summary: $s, assignee: {accountId: $me}}
+      + (if $d then {description: $d} else {} end))}')
+  if out=$(japi POST /rest/api/3/issue "$body"); then
+    key=$(jq -r .key <<<"$out"); echo "${C_GRN}created $key${C_OFF}  $JIRA_URL/browse/$key"; copy "$JIRA_URL/browse/$key"
+    [[ -n $outf ]] && printf '%s\t%s\n' "$key" "$JIRA_URL/browse/$key" >"$outf"
+    return 0
+  fi
+  echo "${C_RED}$JERR${C_OFF}"; echo "${C_DIM}(projects with required custom fields need the web form)${C_OFF}"; pause; return 1
+}
+
+events() {   # since until [words] → epoch<TAB>jira<TAB>text<TAB>link   (what-changed timeline)
+  local a b jql body
+  a=$(date -d "@$1" '+%Y/%m/%d %H:%M') b=$(date -d "@$2" '+%Y/%m/%d %H:%M')
+  jql="((created >= \"$a\" AND created <= \"$b\") OR status CHANGED DURING (\"$a\", \"$b\"))"
+  [[ -n ${3:-} ]] && jql+=" AND text ~ \"$(sed 's/[\\"]/\\&/g' <<<"$3")\""
+  [[ -n ${WHAT_CHANGED_JQL:-} ]] && jql+=" AND ($WHAT_CHANGED_JQL)"
+  body=$(jq -nc --arg j "$jql ORDER BY updated DESC" '{jql: $j, maxResults: 60, expand: "changelog",
+          fields: ["summary","status","created","reporter","priority"]}')
+  japi POST /rest/api/3/search/jql "$body" | jq -r --arg u "$JIRA_URL/browse/" --argjson a "$1" --argjson b "$2" "$JQLIB"'
+    .issues[] | .key as $k | .fields as $f
+    | (select(($f.created|ts) >= $a and ($f.created|ts) <= $b)
+       | "\($f.created|ts)\tjira\t\($k) created by \($f.reporter.displayName // "?"): \($f.summary)\t\($u)\($k)"),
+      (.changelog.histories[]? | select((.created|ts) >= $a and (.created|ts) <= $b) as $h
+       | $h.items[] | select(.field == "status")
+       | "\($h.created|ts)\tjira\t\($k) \(.fromString) → \(.toString) by \($h.author.displayName // "?"): \($f.summary)\t\($u)\($k)")'
+}
+
+brief() {   # since → epoch<TAB>why<TAB>KEY [status] summary (by who)<TAB>KEY   (morning-brief)
+  local a me q why body
+  a=$(date -d "@$1" '+%Y/%m/%d %H:%M'); me=$(myself) || return 1
+  for q in "assigned|assignee = currentUser()" "mentioned|comment ~ currentUser()" \
+           "reported|reporter = currentUser() AND assignee != currentUser()" "watching|watcher = currentUser() AND assignee != currentUser() AND reporter != currentUser()"; do
+    why=${q%%|*}
+    body=$(jq -nc --arg j "(${q#*|}) AND updated >= \"$a\" ORDER BY updated DESC" '{jql: $j, maxResults: 25, expand: "changelog",
+            fields: ["summary","status","updated","created","assignee","comment"]}')
+    japi POST /rest/api/3/search/jql "$body" 2>/dev/null | jq -r --arg why "$why" --arg me "$me" --argjson a "$1" "$JQLIB"'
+      .issues[]? | .key as $k | .fields as $f
+      | ([.changelog.histories[]? | select((.created|ts) >= $a and .author.accountId != $me) | .author.displayName]
+         + [$f.comment.comments[]? | select((.created|ts) >= $a and .author.accountId != $me) | .author.displayName]) | unique as $who
+      | select(($who | length) > 0 or (($f.created|ts) >= $a))
+      | "\($f.updated|ts)\t\($why)\t\($k) [\($f.status.name)] \($f.summary)"
+        + (if ($f.created|ts) >= $a then " · new" else "" end)
+        + (if ($who | length) > 0 then " (by \($who | join(", ")))" else "" end) + "\t\($k)"'
+  done | awk -F'\t' '!seen[$4]++'
+}
+
+shift_report() {   # since-epoch → plain text for shift-summary: issues you touched + your comments
+  local since=$1 mins me issues key
+  mins=$(( ($(date +%s) - since) / 60 + 1 ))
+  me=$(myself) || return 1
+  jbody() { jq -nc --arg j "$1" '{jql: $j, maxResults: 40, fields: ["summary","status","priority","assignee","updated"]}'; }
+  # updatedBy() = anything you changed (comments, transitions, edits); older sites may lack it
+  issues=$(japi POST /rest/api/3/search/jql "$(jbody "issuekey in updatedBy(currentUser(), \"-${mins}m\") ORDER BY updated DESC")" 2>/dev/null) ||
+    issues=$(japi POST /rest/api/3/search/jql "$(jbody "(assignee = currentUser() OR reporter = currentUser()) AND updated >= -${mins}m ORDER BY updated DESC")") || return 1
+  jq -e '.issues | length > 0' <<<"$issues" >/dev/null || { echo "(no issues touched)"; return 0; }
+  jq -r '.issues[] | .key' <<<"$issues" | while read -r key; do
+    jq -r --arg k "$key" --arg url "$JIRA_URL/browse/$key" "$JQLIB"'
+      .issues[] | select(.key == $k) | .fields as $f |
+      "- \($k) [\($f.status.name)] \($f.summary)  (prio \($f.priority.name // "-"), assignee \($f.assignee.displayName // "unassigned")) \($url)"' <<<"$issues"
+    japi GET "/rest/api/3/issue/$key/comment?orderBy=-created&maxResults=20" 2>/dev/null |
+      jq -r --arg me "$me" --argjson since "$since" "$JQLIB"'
+        [.comments[]? | select(.author.accountId == $me and (.created | ts) >= $since)] | reverse | .[]
+        | "    your comment \(.created | ts | strflocaltime("%H:%M")): " + (.body | adf | gsub("\\s+$"; "") | gsub("\n"; "\n      ") | .[0:600])'
+  done
+}
+
+#--------------------------------------------------------------------------
+# menu
+#--------------------------------------------------------------------------
+issue_state() {   # key → tm-watch line: level state text final (status, assignee, comment count)
+  japi GET "/rest/api/3/issue/$1?fields=summary,status,assignee,comment" 2>/dev/null |
+    jq -r --arg k "$1" '.fields as $f | ($f.comment.total // 0) as $c |
+      [ (if $f.status.statusCategory.key == "done" then "ok" else "run" end),
+        "\($f.status.name)|\($f.assignee.accountId // "-")|\($c)",
+        "\($k) \($f.status.name) · \($f.assignee.displayName // "unassigned") · \($c) comment\(if $c == 1 then "" else "s" end) · \($f.summary[:50])",
+        (if $f.status.statusCategory.key == "done" then "1" else "0" end) ] | @tsv'
+}
+
+menu() {
+  local out key row rows ikey proj lvl par hdr q rc lister target
+  local -a mode back=()
+  export VIEW WITH_DONE JQL SQ EPIC EPIC_PROJ
+  push() { back+=("$VIEW"$'\x1f'"$EPIC"$'\x1f'"$EPIC_PROJ"$'\x1f'"$JQL"); }
+  pop()  { (( ${#back[@]} )) || return 1; IFS=$'\x1f' read -r VIEW EPIC EPIC_PROJ JQL <<<"${back[-1]}"; unset 'back[-1]'; }
+  while :; do
+    hdr="$(view_desc) · Enter details · Tab mark · C-o comment · C-t transition · C-a assign · C-w log work · C-n new · C-y link
+◆ A-e epic's issues · A-E epics · C-e set epic · A-c ✻ Claude · A-v watch · A-s look up · A-m mine · A-r reported · A-w watching · A-j JQL · A-d +done · C-u refresh"
+    if [[ $VIEW == search ]]; then   # typing searches Jira itself, not the rows already shown
+      lister=search_issues
+      mode=(--disabled --query "$SQ" --prompt " Jira look up ❯ "
+            --bind "change:reload(sleep 0.35; '$self' _search {q})" --bind "ctrl-u:reload('$self' _search {q})")
+    else
+      lister=list_issues
+      mode=(--prompt " Jira ❯ " --bind "ctrl-u:reload('$self' _list)")
+    fi
+    out=$($lister | fz -m -d $'\t' --with-nth 3 --print-query "${mode[@]}" \
+      --expect=ctrl-o,ctrl-t,ctrl-a,ctrl-w,ctrl-n,ctrl-y,ctrl-e,alt-c,alt-m,alt-r,alt-w,alt-j,alt-d,alt-s,alt-v,alt-e,alt-E \
+      --header "$hdr" \
+      --preview "'$self' _preview {1} {4}" --preview-window 'right,50%,wrap,<110(down,50%,wrap)'); rc=$?
+    if (( rc == 130 )); then pop && continue; return 0; fi   # Esc: back out of an epic view, else quit
+    q=$(sed -n 1p <<<"$out"); key=$(sed -n 2p <<<"$out"); row=$(sed -n 3p <<<"$out"); rows=$(sed -n '3,$p' <<<"$out")
+    [[ $VIEW == search ]] && SQ=$q
+    if (( rc != 0 )) && [[ -z $key ]]; then pop && continue; return 0; fi   # empty list + Enter
+    IFS=$'\t' read -r ikey proj _ lvl par <<<"$row"
+    [[ ${ikey:-} == - ]] && { ikey="" proj="" lvl="" par=""; }   # a message row (look-up: no match / error)
+    case "$key" in
+      alt-m) back=(); VIEW=mine; continue ;;   alt-r) back=(); VIEW=reported; continue ;;
+      alt-s) back=(); VIEW=search; continue ;;
+      alt-w) back=(); VIEW=watching; continue ;;
+      alt-d) WITH_DONE=$(( 1 - WITH_DONE )); continue ;;
+      alt-j) read -rep "JQL: " -i "${JQL:-$(jql)}" q </dev/tty; [[ -n $q ]] && { back=(); JQL=$q; VIEW=custom; }; continue ;;
+      ctrl-n) if [[ $VIEW == epic ]]; then target=$EPIC; elif (( ${lvl:-0} >= 1 )); then target=$ikey; else target=""; fi
+              create "${proj:-${EPIC%-*}}" "$target"; continue ;;
+      alt-E) target=${proj:-${EPIC_PROJ:-}}
+             [[ -n $target ]] || { read -rep "Epics in which project? " target </dev/tty; target=${target^^}; }
+             [[ $target =~ ^[A-Z][A-Z0-9_]+$ ]] || continue
+             push; VIEW=epics EPIC_PROJ=$target; continue ;;
+    esac
+    [[ -n "${ikey:-}" ]] || { [[ -z "$key" && $VIEW != search ]] && { pop && continue; return 0; }; continue; }
+    case "$key" in
+      alt-e)  if (( ${lvl:-0} >= 1 )); then target=$ikey; else target=${par:-}; fi
+              if [[ -z $target ]]; then tmux display-message "$ikey is not in an epic (C-e puts it in one)" 2>/dev/null || { echo "$ikey is not in an epic"; sleep 1; }
+              else issue_json "$target" >/dev/null 2>&1; push; VIEW=epic EPIC=$target EPIC_PROJ=${target%-*}; fi ;;
+      ctrl-e) set_epic <<<"$rows" ;;
+      ctrl-o) comment "$ikey" ;;
+      ctrl-t) transition "$ikey" ;;
+      ctrl-a) assign "$ikey" ;;
+      ctrl-w) worklog "$ikey" ;;
+      ctrl-y) copy "$JIRA_URL/browse/$ikey" ;;
+      alt-v)  "$HOME/bin/tm-watch" add jira "$ikey" "$ikey $(summary_of "$ikey" | cut -c1-40)" ;;
+      alt-c)  "${self%/*}/claude-ask" -k jira -n "$ikey" "/jira-ticket-run $ikey"; exit 0 ;;
+      *)      forget "$ikey"; detail "$ikey" | less -R ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  -h|--help) sed -n '2,32p' "$self" | sed 's/^# \{0,1\}//' ;;
+  _check)    j=$(japi GET /rest/api/3/myself) || exit 1; jq -r '"\(.displayName) <\(.emailAddress // "?")>"' <<<"$j" ;;   # tm-doctor
+  -l)        list_issues | cut -f3 | sed 's/\x1b\[[0-9;]*m//g' ;;
+  -q)        JQL=${2:?JQL}; VIEW=custom; menu ;;
+  -s)        VIEW=search SQ=${*:2}; menu ;;
+  _list)     list_issues ;;
+  new)       shift; new_issue "$@" ;;
+  _required) japi GET "/rest/api/3/issue/createmeta/${2:?project}/issuetypes/${3:?type id}?maxResults=200" |
+             jq -r '(.fields // .values)[] | select(.required) | "\(.key // .fieldId)\t\(.name)\tdefault: \(.hasDefaultValue)"' ;;
+  _types)    japi GET "/rest/api/3/issue/createmeta/${2:?project}/issuetypes" | jq -r '(.issueTypes // .values)[] | "\(.name)\t\(.id)\tlevel \(.hierarchyLevel // 0)"' ;;
+  _shift)    shift_report "${2:?since epoch}" ;;
+  _brief)    brief "${2:?since}" ;;
+  _events)   events "${2:?since}" "${3:-$(date +%s)}" "${4:-}" ;;
+  _search)   VIEW=search SQ=${2:-} search_issues ;;
+  _preview)  [[ ${2:-} == [A-Za-z]*-[0-9]* ]] && detail "$2" 15 "$( [[ ${3:-} =~ ^-?[0-9]+$ ]] && echo "$3" || echo 0)" ;;
+  _state)    is_key "${2:-}" && issue_state "$2" ;;        # tm-watch
+  _transitions) is_key "${2:-}" && japi GET "/rest/api/3/issue/$2/transitions?expand=transitions.fields" |
+             jq -r '.transitions[] | "\(.name) → \(.to.name) [\(.to.statusCategory.key)]  " +
+               (.fields | to_entries | map(.key + (if .value.required then "*" else "" end)
+                 + (if .value.allowedValues then "=" + (.value.allowedValues | map(.name // .value) | join("/")) else "" end)) | join("  "))' ;;
+  _detail)   is_key "${2:-}" && detail "$2" ;;
+  "")        command -v fzf >/dev/null || die "needs fzf"; menu ;;
+  *)         [[ $1 =~ ^[A-Za-z][A-Za-z0-9]+-[0-9]+$ || $1 == */browse/* ]] || die "unknown argument: $1 (see -h)"
+             command -v fzf >/dev/null || { detail "${1^^}" | less -R; exit; }
+             VIEW=search SQ=$1; menu ;;
+esac

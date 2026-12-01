@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# aws-trail — CloudTrail event history (last 90 days, management events).
+#
+# Usage:
+#   aws-trail [options]
+#     -u USER       events by IAM user / role session name
+#     -k AKIA...    events by access key (incident triage)
+#     -e EVENT      events by name (e.g. ConsoleLogin, DeleteBucket, RunInstances)
+#     -s SOURCE     events by service (e.g. iam, ec2, s3 → iam.amazonaws.com)
+#     -R RESOURCE   events touching a resource name/ID (i-..., bucket, user)
+#     -H HOURS      look back this many hours (default 24; max 2160 = 90 days)
+#     -n MAX        stop after MAX events (default 1000)
+#     -w            write events only (skip Describe/List/Get noise)
+#     -E            failed calls only (AccessDenied, etc.)
+#     -S            summary report instead of the picker
+#     -o            also save JSON + CSV + summary to ~/aws-reports/
+#
+# Picker: enter full event JSON · ctrl-u same user · ctrl-i same source IP ·
+#         ctrl-n same event name (each narrows the list in place)
+# CloudTrail lookups are per region; IAM/STS/console events are in us-east-1.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+SUSPICIOUS='RunInstances|CreateUser|CreateAccessKey|CreateLoginProfile|UpdateLoginProfile|AttachUserPolicy|AttachRolePolicy|PutUserPolicy|PutRolePolicy|CreateRole|AssumeRole$|PutBucketPolicy|PutBucketAcl|DeleteBucket|CreateBucket|StopLogging|DeleteTrail|UpdateTrail|DeleteDetector|DisableSecurityHub|AuthorizeSecurityGroupIngress|CreateKeyPair|ImportKeyPair|GetSecretValue|ConsoleLogin|DeactivateMFADevice|DeleteFlowLogs'
+
+fetch() {  # → $AWSFZ_TMP/events.json (array of parsed CloudTrailEvent objects)
+    local attr=() start
+    start="$(date -u -d "-${HOURS} hour" +%FT%TZ)"
+    if   [ -n "$K" ]; then attr=(--lookup-attributes "AttributeKey=AccessKeyId,AttributeValue=$K")
+    elif [ -n "$U" ]; then attr=(--lookup-attributes "AttributeKey=Username,AttributeValue=$U")
+    elif [ -n "$EV" ]; then attr=(--lookup-attributes "AttributeKey=EventName,AttributeValue=$EV")
+    elif [ -n "$RES" ]; then attr=(--lookup-attributes "AttributeKey=ResourceName,AttributeValue=$RES")
+    elif [ -n "$SRC" ]; then attr=(--lookup-attributes "AttributeKey=EventSource,AttributeValue=$SRC")
+    elif [ -n "$WRITES" ]; then attr=(--lookup-attributes "AttributeKey=ReadOnly,AttributeValue=false")
+    fi
+    info "CloudTrail $(awsfz_where): last ${HOURS}h${attr[1]:+ where $(sed "s/AttributeKey=//; s/,AttributeValue=/ = /" <<<"${attr[1]}")} (max $MAX events)…"
+    awsj cloudtrail lookup-events "${attr[@]}" --start-time "$start" --max-items "$MAX" \
+        >"$AWSFZ_TMP/raw.json" || return 1
+    # client-side filters for the criteria that weren't the API lookup attribute
+    jq --arg u "$U" --arg ev "$EV" --arg src "$SRC" --arg w "$WRITES" --arg e "$ERRS" '
+      [.Events[] | (.CloudTrailEvent | fromjson) as $c | $c + {Username: .Username}
+       | select($u == "" or .Username == $u or (.userIdentity.arn // "" | endswith("/" + $u)))
+       | select($ev == "" or .eventName == $ev)
+       | select($src == "" or .eventSource == $src)
+       | select($w == "" or .readOnly == false)
+       | select($e == "" or .errorCode != null)]' "$AWSFZ_TMP/raw.json" >"$AWSFZ_TMP/events.json"
+}
+
+src_events() {
+    if [ -n "${AWSFZ_RELOAD:-}" ] || [ ! -f "$AWSFZ_TMP/events.json" ]; then fetch || return 1; fi
+    jqf -r --arg sus "$SUSPICIOUS" '.[] | select($ENV.NARROW == null or $ENV.NARROW == "" or
+          ((($ENV.NARROW | split("=")) as [$f, $v] | (if $f == "user" then (.Username // .userIdentity.arn) elif $f == "ip" then .sourceIPAddress else .eventName end) == $v)))
+      | [.eventID, (.eventTime | d),
+         ((.Username // .userIdentity.userName // (.userIdentity.arn // "-" | split("/")[-1])) | cell | .[0:32]),
+         (.eventName | if test($sus) then orange else . end),
+         (.eventSource | sub("\\.amazonaws\\.com$"; "")),
+         (.sourceIPAddress | cell | .[0:24]),
+         (.errorCode // "-" | if . != "-" then red else dim end),
+         (.requestParameters // {} | [.instanceId?, .bucketName?, .userName?, .roleName?, .groupId?, .roleArn?, .policyArn?, .name?, .key?] | map(select(. != null)) | .[0] // "-" | tostring | .[0:40])] | @tsv' \
+      "$AWSFZ_TMP/events.json"
+}
+H_EV=$'TIME (UTC)\tUSER\tEVENT\tSERVICE\tSOURCE_IP\tERROR\tTARGET'
+
+ev() { jq --arg id "$1" '.[] | select(.eventID == $id)' "$AWSFZ_TMP/events.json"; }
+prev_event() {
+    ev "$1" | jqf -r '{Time: .eventTime, Event: .eventName, Service: .eventSource, Region: .awsRegion,
+        User: (.Username // .userIdentity.userName), Arn: .userIdentity.arn, Type: .userIdentity.type,
+        AccessKey: .userIdentity.accessKeyId, MFA: .userIdentity.sessionContext.attributes.mfaAuthenticated,
+        SourceIP: .sourceIPAddress, UserAgent: .userAgent, ReadOnly: .readOnly,
+        Error: (if .errorCode then "\(.errorCode): \(.errorMessage // "")" | red else null end)} | kv'
+    section "Request"
+    ev "$1" | jq -C '.requestParameters'
+    section "Response"
+    ev "$1" | jq -C '.responseElements' | head -40
+}
+
+summary() {
+    jqf -r --arg sus "$SUSPICIOUS" --arg k "$K" --arg h "$HOURS" --arg w "$(awsfz_where)" '
+      "\("CloudTrail summary" | pink) · \($w) · last \($h)h\(if $k != "" then " · access key " + $k else "" end)",
+      "",
+      "Events:            \(length)",
+      "Failed calls:      \(map(select(.errorCode != null)) | length)",
+      "Write calls:       \(map(select(.readOnly == false)) | length)",
+      "Distinct IPs:      \(map(.sourceIPAddress) | unique | length)",
+      "First / last:      \(map(.eventTime) | min // "-") → \(map(.eventTime) | max // "-")",
+      "",
+      ("Top events" | cyan),
+      (group_by(.eventName) | map({n: length, e: .[0].eventName}) | sort_by(-.n) | .[:15][] | "  \(.n | tostring | lpad(6))  \(.e | if test($sus) then orange else . end)"),
+      "", ("Sensitive / suspicious events" | cyan),
+      (map(select(.eventName | test($sus))) | if length == 0 then "  none" else (.[] | "  \(.eventTime | d)  \(.eventName | orange)  \(.sourceIPAddress)  \(.errorCode // "" | red)") end),
+      "", ("Source IP · user agent" | cyan),
+      (group_by(.sourceIPAddress + " " + (.userAgent // "")) | map({n: length, ip: .[0].sourceIPAddress, ua: (.[0].userAgent // "-")}) | sort_by(-.n) | .[:20][]
+        | "  \(.n | tostring | lpad(6))  \(.ip | pad(18)) \(.ua | .[0:90] | dim)"),
+      "", ("Errors" | cyan),
+      (map(select(.errorCode != null)) | group_by(.errorCode + " " + .eventName) | map({n: length, e: "\(.[0].errorCode) \(.[0].eventName)"}) | sort_by(-.n) | if length == 0 then "  none" else (.[:15][] | "  \(.n | tostring | lpad(6))  \(.e | red)") end)
+    ' "$AWSFZ_TMP/events.json"
+}
+
+save_reports() {
+    local base; base="$(awsfz_report_path "cloudtrail${K:+-$K}${U:+-$U}" d)"; base="${base%.d}"
+    mkdir -p "$base"
+    cp "$AWSFZ_TMP/events.json" "$base/events.json"
+    jq -r '["time","event","source","user_arn","source_ip","user_agent","error"], (.[] | [.eventTime, .eventName, .eventSource, (.userIdentity.arn // ""), .sourceIPAddress, (.userAgent // ""), (.errorCode // "")]) | @csv' \
+        "$AWSFZ_TMP/events.json" >"$base/events.csv"
+    summary | strip_ansi >"$base/summary.txt"
+    ok "saved $base/{events.json,events.csv,summary.txt}"
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    U="" K="" EV="" SRC="" RES="" HOURS=24 MAX=1000 WRITES="" ERRS="" SUM="" SAVE=""
+    local o OPTIND=1
+    while getopts ":u:k:e:s:R:H:n:wESo" o; do
+        case "$o" in
+            u) U="$OPTARG" ;; k) K="$OPTARG" ;; e) EV="$OPTARG" ;; R) RES="$OPTARG" ;;
+            s) SRC="$OPTARG"; [[ "$SRC" == *.* ]] || SRC="$SRC.amazonaws.com" ;;
+            H) HOURS="$OPTARG" ;; n) MAX="$OPTARG" ;; w) WRITES=1 ;; E) ERRS=1 ;; S) SUM=1 ;; o) SAVE=1 ;;
+            *) die "bad option -$OPTARG (see -h)" ;;
+        esac
+    done
+    [[ "$HOURS" =~ ^[0-9]+$ ]] && [ "$HOURS" -le 2160 ] || die "-H must be 1..2160 hours"
+    [ -z "$K" ] || [[ "$K" =~ ^A[SK]IA[A-Z0-9]{12,}$ ]] || die "doesn't look like an access key id: $K"
+    export U K EV SRC RES HOURS MAX WRITES ERRS
+    awsfz_init
+    fetch || exit 1
+    [ "$(jq length "$AWSFZ_TMP/events.json")" -gt 0 ] || { warn "no matching events in $(awsfz_where), last ${HOURS}h"; exit 0; }
+    [ -n "$SAVE" ] && save_reports
+    if [ -n "$SUM" ]; then summary | { [ -n "$AWSFZ_PLAIN" ] && cat || awsfz_page; }; exit; fi
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_EV" src_events; exit; fi
+
+    export NARROW=""
+    while awsfz_pick --source src_events --header "$H_EV" --title "CloudTrail${NARROW:+ $NARROW}" --preview prev_event \
+            --expect ctrl-u,ctrl-i,ctrl-n,ctrl-a,ctrl-s \
+            --keys "enter: JSON · ctrl-u/i/n: same user/IP/event · ctrl-a: all · ctrl-s: summary"; do
+        local j; j="$(ev "$PICK_ID")"
+        case "$PICK_KEY" in
+            ctrl-u) NARROW="user=$(jq -r '.Username // .userIdentity.arn' <<<"$j")" ;;
+            ctrl-i) NARROW="ip=$(jq -r .sourceIPAddress <<<"$j")" ;;
+            ctrl-n) NARROW="event=$(jq -r .eventName <<<"$j")" ;;
+            ctrl-a) NARROW="" ;;
+            ctrl-s) summary | awsfz_page; continue ;;
+            *) jq -C . <<<"$j" | awsfz_page; continue ;;
+        esac
+        PICK_QUERY=""; awsfz_rows src_events >/dev/null
+    done
+}
+awsfz_run "$@"

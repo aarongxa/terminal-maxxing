@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# aws-ssm — Systems Manager: managed instances, patching, Run Command, sessions.
+#
+# Usage:
+#   aws-ssm [instances] [filter]   managed nodes: ping status, agent version
+#                                  (flags agents older than the newest in the
+#                                  fleet), platform, IP, Name tag
+#   aws-ssm patches                patch compliance per instance, worst first
+#   aws-ssm commands [HOURS]       Run Command history (default 72 h);
+#                                  enter = per-instance status and output
+#   aws-ssm sessions               active + recent Session Manager sessions
+#   aws-ssm run                    pick instances (Tab marks), type a shell
+#                                  command, confirm, then watch the output
+#   aws-ssm update-agent           run AWS-UpdateSSMAgent on picked instances
+#                                  (replaces legacy/ubuntu-update-ssm-agent)
+#
+# Instances: enter / ctrl-o shell (ssm start-session) in a new tmux window
+#            ctrl-x run a command on the marked instances · ctrl-y copy id
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- Managed instances ---------------------------------------------------------------------------
+fetch_nodes() {
+    awsj ssm describe-instance-information >"$AWSFZ_TMP/nodes.json" &
+    aws ec2 describe-instances --output json \
+        --query 'Reservations[].Instances[].{id:InstanceId,name:Tags[?Key==`Name`]|[0].Value,type:InstanceType,state:State.Name}' \
+        2>/dev/null >"$AWSFZ_TMP/ec2names.json" &
+    wait
+    [ -s "$AWSFZ_TMP/ec2names.json" ] || echo '[]' >"$AWSFZ_TMP/ec2names.json"
+    [ -s "$AWSFZ_TMP/nodes.json" ]
+}
+# version string → sortable number array
+JQ_VER='def ver: split(".") | map(tonumber? // 0);'
+
+src_nodes() {
+    fetch_nodes || return 1
+    jqf -r --slurpfile n "$AWSFZ_TMP/ec2names.json" "$JQ_VER"'
+      ($n[0] | map({key: .id, value: .}) | from_entries) as $ec2
+      | ([.InstanceInformationList[].AgentVersion | select(. != null)] | max_by(ver) // "") as $latest
+      | .InstanceInformationList[]
+      | [.InstanceId, .InstanceId, ($ec2[.InstanceId].name // .ComputerName // "-" | cell | .[0:40]),
+         (.PingStatus | if . == "Online" then green elif . == "ConnectionLost" then red else orange end),
+         (if .AgentVersion == $latest then .AgentVersion else (.AgentVersion + " old") | orange end),
+         "\(.PlatformName // .PlatformType) \(.PlatformVersion // "")" , (.IPAddress // "-"),
+         ($ec2[.InstanceId].type // .ResourceType), (.LastPingDateTime | d)] | @tsv' "$AWSFZ_TMP/nodes.json" \
+      | sort -t$'\t' -k3,3f
+}
+H_NODES=$'INSTANCE\tNAME\tPING\tAGENT\tPLATFORM\tIP\tTYPE\tLAST_PING'
+
+prev_node() {
+    local id="$1" t="$AWSFZ_TMP/p.$$"
+    awsj ssm describe-instance-patch-states --instance-ids "$id" >"$t.patch" 2>/dev/null &
+    awsj ssm describe-instance-associations-status --instance-id "$id" >"$t.assoc" 2>/dev/null &
+    awsj ssm list-inventory-entries --instance-id "$id" --type-name AWS:InstanceInformation >"$t.inv" 2>/dev/null &
+    wait
+    jqf -r --arg id "$id" '.InstanceInformationList[] | select(.InstanceId == $id)
+      | {Instance: .InstanceId, Computer: .ComputerName, Ping: (.PingStatus | st), LastPing: (.LastPingDateTime | d),
+         Agent: "\(.AgentVersion)\(if .IsLatestVersion == false then " (update available)" else "" end)",
+         Platform: "\(.PlatformName) \(.PlatformVersion)", IP: .IPAddress, Role: .IamRole,
+         Registered: (.RegistrationDate | d), Source: .SourceType,
+         Association: "\(.AssociationStatus // "-") \(.LastSuccessfulAssociationExecutionDate | d)"} | kv' "$AWSFZ_TMP/nodes.json" 2>/dev/null
+    section "Patch state"
+    jqf -r '.InstancePatchStates[0] // null | if . == null then "  no patch data (no patch scan has run)" else
+        "  baseline \(.BaselineId)  last \(.Operation) \(.OperationEndTime | d)",
+        "  missing \(.MissingCount | if . > 0 then tostring | orange else tostring end)  failed \(.FailedCount | if . > 0 then tostring | red else tostring end)  pending reboot \(.InstalledPendingRebootCount // 0)  installed \(.InstalledCount)  rejected \(.InstalledRejectedCount // 0)\(if .CriticalNonCompliantCount then "  critical non-compliant \(.CriticalNonCompliantCount)" else "" end)" end' "$t.patch" 2>/dev/null
+    section "Associations"
+    jqf -r '.InstanceAssociationStatusInfos | if length == 0 then "  none" else .[] |
+        "  \(.Name // .AssociationId)  \(.Status | if . == "Success" then green elif . == "Failed" then red else orange end)  \(.ExecutionDate | d)\(if .DetailedStatus and .DetailedStatus != .Status then "  " + .DetailedStatus else "" end)" end' "$t.assoc" 2>/dev/null
+    section "Inventory"
+    jqf -r '"  last captured \(.CaptureTime // "never" | d)"' "$t.inv" 2>/dev/null
+    rm -f "$t".*
+}
+
+shell() {
+    local id="$1"
+    command -v session-manager-plugin >/dev/null || { warn "session-manager-plugin is not installed"; awsfz_pause; return; }
+    awsfz_window "ssm:$id" aws ssm start-session --target "$id"
+}
+
+nodes() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_NODES" src_nodes; return; fi
+    while awsfz_pick --source src_nodes --header "$H_NODES" --title "SSM nodes" --preview prev_node --multi \
+            --expect ctrl-o,ctrl-x --keys "enter/ctrl-o: shell (new window) · tab: mark · ctrl-x: run command"; do
+        case "$PICK_KEY" in
+            ctrl-x) run_on "AWS-RunShellScript" "${PICK_IDS[@]}" ;;
+            *) shell "$PICK_ID" ;;
+        esac
+    done
+}
+
+# --- Run Command ---------------------------------------------------------------------------------
+# run_on DOCUMENT id...  — prompts (for shell scripts), confirms, sends, polls, shows output
+run_on() {
+    local doc="$1"; shift
+    local ids=("$@") cmd="" params=()
+    [ "${#ids[@]}" -le 50 ] || { warn "at most 50 instances per command"; awsfz_pause; return; }
+    if [ "$doc" = AWS-RunShellScript ]; then
+        cmd="$(awsfz_ask "Shell command to run on ${#ids[@]} instance(s):")" || return
+        [ -n "$cmd" ] || return
+        params=(--parameters "$(jq -cn --arg c "$cmd" '{commands: [$c]}')")
+    fi
+    section "Targets"
+    for id in "${ids[@]}"; do
+        jq -r --arg id "$id" --slurpfile n "$AWSFZ_TMP/ec2names.json" \
+            '.InstanceInformationList[] | select(.InstanceId == $id) | "  \(.InstanceId)  \(($n[0] | map(select(.id == $id)) | .[0].name) // .ComputerName)  \(.PingStatus)"' "$AWSFZ_TMP/nodes.json" 2>/dev/null || echo "  $id"
+    done >&2
+    printf '\n  document: %s%s\n\n' "$doc" "${cmd:+   command: $cmd}" >&2
+    awsfz_confirm_typed "This runs $doc on ${#ids[@]} instance(s) as root." "run" || { awsfz_pause; return; }
+    local cid
+    cid="$(awsj ssm send-command --document-name "$doc" --instance-ids "${ids[@]}" "${params[@]}" \
+        --comment "aws-ssm by ${USER:-?}" | jq -r .Command.CommandId)" || { awsfz_pause; return; }
+    ok "command $cid sent; waiting for results (ctrl-c stops waiting, the command keeps running)"
+    local i st
+    for i in $(seq 1 120); do
+        st="$(aws ssm list-commands --command-id "$cid" --query 'Commands[0].Status' --output text 2>/dev/null)"
+        case "$st" in Success|Failed|Cancelled|TimedOut|Cancelling) break ;; esac
+        printf '\r  %s… %ss' "${st:-Pending}" "$((i * 3))" >&2; sleep 3
+    done
+    echo >&2
+    show_invocations "$cid"
+}
+
+show_invocations() {  # command id → pager with every instance's output
+    awsj ssm list-command-invocations --command-id "$1" --details | jqf -r '.CommandInvocations[] |
+        "\(.InstanceId | pink)  \(.InstanceName // "")  \(.Status | if . == "Success" then green elif (. == "Failed" or . == "TimedOut") then red else orange end)",
+        (.CommandPlugins[]? | "\(.Output // "" | if . == "" then "  (no output)" else . end)"), ""' | awsfz_page
+}
+
+src_commands() {
+    local after; after="$(date -u -d "-${CMD_HOURS:-72} hour" +%FT%TZ)"
+    awsj ssm list-commands --filters "key=InvokedAfter,value=$after" >"$AWSFZ_TMP/cmds.json" || return 1
+    jqf -r '.Commands | sort_by(.RequestedDateTime) | reverse[] |
+      [.CommandId, (.RequestedDateTime | d), .DocumentName,
+       (.Status | if . == "Success" then green elif (. == "Failed" or . == "TimedOut" or . == "Cancelled") then red else orange end),
+       "\(.CompletedCount)/\(.TargetCount)", (if .ErrorCount > 0 then "\(.ErrorCount)" | red else "0" end),
+       ((.Parameters.commands // []) | join("; ") | cell | .[0:60]), (.Comment | cell | .[0:40])] | @tsv' "$AWSFZ_TMP/cmds.json"
+}
+H_CMD=$'TIME\tDOCUMENT\tSTATUS\tDONE\tERRORS\tCOMMANDS\tCOMMENT'
+prev_command() {
+    jq --arg id "$1" '.Commands[] | select(.CommandId == $id) | {CommandId, DocumentName, Status, RequestedBy: .Comment, Targets, InstanceIds, Parameters, OutputS3BucketName}' "$AWSFZ_TMP/cmds.json" | jqf -r kv
+}
+commands() {
+    export CMD_HOURS="${1:-72}"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_CMD" src_commands; return; fi
+    while awsfz_pick --source src_commands --header "$H_CMD" --title "Run Command ${CMD_HOURS}h" --preview prev_command \
+            --keys "enter: per-instance output"; do
+        show_invocations "$PICK_ID"
+    done
+}
+
+# --- Patches -------------------------------------------------------------------------------------
+src_patches() {
+    fetch_nodes || return 1
+    jq -r '.InstanceInformationList[] | select(.ResourceType == "EC2Instance" or (.InstanceId | startswith("mi-"))) | .InstanceId' "$AWSFZ_TMP/nodes.json" \
+        | xargs -r -n 50 | while read -r batch; do
+            # shellcheck disable=SC2086
+            awsj ssm describe-instance-patch-states --instance-ids $batch | jq '.InstancePatchStates'
+        done | jq -s 'add // []' >"$AWSFZ_TMP/patch.json"
+    jqf -r --slurpfile n "$AWSFZ_TMP/ec2names.json" '($n[0] | map({key: .id, value: .name}) | from_entries) as $nm
+      | .[] | [.InstanceId, .InstanceId, ($nm[.InstanceId] // "-" | cell | .[0:40]),
+        (.FailedCount | if . > 0 then tostring | red else tostring end),
+        (.MissingCount | if . > 0 then tostring | orange else tostring end),
+        (.InstalledPendingRebootCount // 0 | if . > 0 then tostring | yellow else tostring end),
+        (.InstalledCount | tostring), .Operation, (.OperationEndTime | d), (.OperationEndTime | ago),
+        (.FailedCount * 100000 + .MissingCount * 10 + (.InstalledPendingRebootCount // 0) | tostring)] | @tsv' "$AWSFZ_TMP/patch.json" \
+      | sort -t$'\t' -k11,11nr | cut -f1-10
+}
+H_PATCH=$'INSTANCE\tNAME\tFAILED\tMISSING\tPENDING_REBOOT\tINSTALLED\tOPERATION\tLAST_RUN\tAGE'
+patches() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_PATCH" src_patches; return; fi
+    while awsfz_pick --source src_patches --header "$H_PATCH" --title "Patch compliance" --preview prev_node \
+            --keys "enter: missing/failed patches"; do
+        awsj ssm describe-instance-patches --instance-id "$PICK_ID" --filters Key=State,Values=Missing,Failed,InstalledPendingReboot \
+            | jqf -r '.Patches | if length == 0 then "nothing missing or failed" else .[] |
+                "\(.State | if . == "Failed" then red elif . == "Missing" then orange else yellow end)  \(.Severity | cell)  \(.Title)  \(.KBId // "")" end' | awsfz_page
+    done
+}
+
+# --- Sessions ------------------------------------------------------------------------------------
+src_sessions() {
+    { awsj ssm describe-sessions --state Active | jq '.Sessions'
+      awsj ssm describe-sessions --state History --max-items 100 | jq '.Sessions'; } | jq -s 'add // []' >"$AWSFZ_TMP/sess.json" || return 1
+    jqf -r 'sort_by(.StartDate) | reverse[] | [.SessionId, (.StartDate | d), (.EndDate | d),
+        (.Status | if . == "Connected" then green elif . == "Failed" then red else . end),
+        .Target, (.Owner | split("/")[-1] | cell), (.DocumentName // "shell" | cell), (.Reason | cell | .[0:40])] | @tsv' "$AWSFZ_TMP/sess.json"
+}
+H_SESS=$'STARTED\tENDED\tSTATUS\tTARGET\tOWNER\tDOCUMENT\tREASON'
+sessions() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_SESS" src_sessions; return; fi
+    while awsfz_pick --source src_sessions --header "$H_SESS" --title "SSM sessions" --keys "enter: JSON"; do
+        jq --arg id "$PICK_ID" '.[] | select(.SessionId == $id)' "$AWSFZ_TMP/sess.json" | awsfz_json
+    done
+}
+
+# instance picker for run / update-agent
+pick_targets() {  # document
+    [ -n "$AWSFZ_PLAIN" ] && die "this needs an interactive terminal"
+    awsfz_pick --source src_nodes --header "$H_NODES" --title "Targets for $1 (tab marks)" --preview prev_node --multi \
+        --keys "tab: mark · enter: continue" || return 1
+    run_on "$1" "${PICK_IDS[@]}"
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    local cmd="${1:-}"; [ $# -gt 0 ] && shift
+    case "$cmd" in
+        ""|i|instances|nodes) nodes "$@" ;;
+        p|patch|patches) patches ;;
+        c|cmd|commands) commands "$@" ;;
+        s|sessions) sessions ;;
+        run) pick_targets AWS-RunShellScript ;;
+        update-agent) pick_targets AWS-UpdateSSMAgent ;;
+        *) nodes "$cmd" "$@" ;;
+    esac
+}
+awsfz_run "$@"

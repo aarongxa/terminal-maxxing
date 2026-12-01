@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+# loki-fzf — search Loki logs (US and EU) in fzf. Read-only.
+#
+#   loki-fzf                      pick a cluster (US + EU), then search it      (Alt+l)
+#   loki-fzf -c CLUSTER [WORDS]   search one cluster (prod-us, prod-eu…)
+#   loki-fzf -p POD [-c CLUSTER]  one pod's logs (finds the cluster and region itself)
+#   loki-fzf -n NAMESPACE -c CLUSTER
+#   loki-fzf -q 'LOGQL'           any LogQL stream selector / query
+#     -s RANGE   how far back: 15m (default), 1h, 6h, 24h, 7d
+#     -e WHEN    end of the window (anything `date -d` reads, or an epoch); default now
+#
+# Typing searches as you go: words are case-insensitive regexes, all must match
+# (`error timeout`); start with | for your own pipeline (`| json | status >= 500`), or
+# with { for a whole LogQL query. Newest first, up to 300 lines.
+#
+# Keys:  Enter the lines around that one (that pod, ±2 min, full width, in less)
+#        A-e only errors (error|exception|fatal|panic) on/off · C-r time range 15m→1h→6h→24h→7d
+#        A-p narrow to that pod · A-n to that namespace · A-u back to the whole cluster
+#        A-c hand the lines to Claude (observability) · C-y copy the LogQL · C-o all lines in less
+#        Esc back to the cluster list
+#
+# Uses the same Loki MCP services as Claude (loki-mcp, loki-eu-mcp in ~/.claude.json), via mcp-call.
+set -u
+self=$(readlink -f "$0")
+BIN=${self%/*}
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_YEL:=$'\e[33m'}" "${C_DIM:=$'\e[2m'}" "${C_CYN:=$'\e[36m'}" "${C_OFF:=$'\e[0m'}"
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/loki-fzf
+else CACHE=$HOME/.cache/loki-fzf; fi
+mkdir -p -m 700 "$CACHE"
+RANGES=(15m 1h 6h 24h 7d)
+
+die() { echo "loki-fzf: $*" >&2; exit 1; }
+secs() { case $1 in *m) echo $(( ${1%m} * 60 )) ;; *h) echo $(( ${1%h} * 3600 )) ;; *d) echo $(( ${1%d} * 86400 )) ;; *) echo 900 ;; esac; }
+srv()  { [[ $1 == eu ]] && echo loki-eu-mcp || echo loki-mcp; }
+
+# state of one picker run: REGION SEL RANGE END ERR (one per line, in $ST)
+st_get() { sed -n "$1p" "$ST"; }
+st_set() { sed -i "$1c\\$2" "$ST"; }
+
+build() {   # sel words err → LogQL
+  local sel=$1 q=$2 err=$3 out w
+  if [[ $q == \{* ]]; then out=$q
+  else
+    out=$sel
+    if [[ $q == \|* ]]; then out+=" $q"
+    else for w in $q; do out+=" |~ \`(?i)${w//\`/}\`"; done; fi
+  fi
+  [[ $err == 1 ]] && out+=' |~ `(?i)(error|exception|fatal|panic|\blevel=err)`'
+  printf '%s' "$out"
+}
+
+fetch() {   # region logql start end limit maxbytes direction → compact JSON
+  local r=$1 a
+  a=$(jq -cn --arg l "$2" --arg s "$3" --arg e "$4" --argjson n "$5" --argjson b "$6" --arg d "$7" \
+       '{logql:$l,start:$s,end:$e,limit:$n,max_line_bytes:$b,direction:$d}')
+  MCP_TIMEOUT=90 "$BIN/mcp-call" "$(srv "$r")" "${r}_query_logs_compact" "$a"
+}
+
+# rows: idx<TAB>display ; full entries kept in $ST.jsonl for preview / Enter / Claude
+search() {   # words
+  local r sel range end err lq out
+  r=$(st_get 1) sel=$(st_get 2) range=$(st_get 3) end=$(st_get 4) err=$(st_get 5)
+  lq=$(build "$sel" "$1" "$err"); printf '%s' "$lq" >"$ST.lq"
+  out=$(fetch "$r" "$lq" $(( end - $(secs "$range") )) "$end" 300 1000 backward 2>&1)
+  if ! jq -e '.entries' <<<"$out" >/dev/null 2>&1; then
+    : >"$ST.jsonl"; printf -- '-\t%s%s%s\n' "$C_RED" "$(tr '\n' ' ' <<<"$out" | cut -c1-200)" "$C_OFF"; return; fi
+  jq -c '.entries[]' <<<"$out" >"$ST.jsonl"
+  [[ -s $ST.jsonl ]] || { printf -- '-\t%sno lines in the last %s%s\n' "$C_DIM" "$range" "$C_OFF"; return; }
+  jq -r --arg red "$C_RED" --arg yel "$C_YEL" --arg dim "$C_DIM" --arg cyn "$C_CYN" --arg off "$C_OFF" '
+    def lvl: (.labels.detected_level // .labels.level // "") | ascii_downcase;
+    [.time, .labels, (.line | gsub("\u001b\\[[0-9;]*m"; "") | gsub("[\t\r\n]"; " "))] as [$t, $l, $line]
+    | (input_line_number - 1) as $i
+    | ($l.namespace // "") as $ns | ($l.pod // $l.host // $l.unit // $l.service_name // "?") as $who
+    | (if (lvl | test("err|crit|fatal")) or ($line | test("(?i)\\b(error|exception|fatal|panic)\\b|^[EF][0-9]{4} ")) then $red
+       elif (lvl | test("warn")) or ($line | test("(?i)\\bwarn|^W[0-9]{4} ")) then $yel else "" end) as $c
+    | "\($i)\t\($dim)\($t[11:19])\($off) \($cyn)\(if $ns != "" then $ns + "/" else "" end)\($who[0:48])\($off) \($c)\($line)\($off)"' "$ST.jsonl"
+}
+
+entry() { sed -n "$(( $1 + 1 ))p" "$ST.jsonl"; }
+
+preview() {   # idx
+  [[ $1 == - ]] && { echo "LogQL: $(cat "$ST.lq" 2>/dev/null)"; return; }
+  local e; e=$(entry "$1"); [[ -n $e ]] || return
+  jq -r '"\(.time)  (UTC)\n" + ([.labels | to_entries[] | select(.key | test("^__") | not) | "\(.key)=\(.value)"] | join("  ")) + "\n"' <<<"$e"
+  jq -r '.line' <<<"$e" | { l=$(cat); if jq -e . <<<"$l" >/dev/null 2>&1; then jq -C . <<<"$l"; else fold -w "${FZF_PREVIEW_COLUMNS:-120}" <<<"$l"; fi; }
+}
+
+context() {   # idx → that stream ±2 min, forward, untruncated
+  local e r sel ns ts lq
+  e=$(entry "$1"); [[ -n $e ]] || return
+  r=$(st_get 1)
+  sel=$(jq -r '.labels | [to_entries[] | select(.key | IN("cluster","namespace","pod","container","host","unit","job"))
+        | "\(.key)=\"\(.value)\""] | "{" + join(",") + "}"' <<<"$e")
+  ts=$(jq -r '.ts_ns[0:10]' <<<"$e")
+  fetch "$r" "$sel" $(( ts - 120 )) $(( ts + 120 )) 500 0 forward |
+    jq -r --arg mark "$(jq -r .ts_ns <<<"$e")" '.entries[]? | (if .ts_ns == $mark then "▶ " else "  " end) + .time[11:23] + "  " + .line' |
+    less -R -S +/"^▶" -j5 --prompt "$sel ±2 min (UTC) — q back"
+}
+
+narrow() {   # idx label… → selector from the cluster + those labels
+  local e; e=$(entry "$1"); shift; [[ -n $e ]] || return
+  jq -r --args '.labels as $l | [("cluster", $ARGS.positional[]) | select($l[.]) | "\(.)=\"\($l[.])\""] | "{" + join(",") + "}"' "$@" <<<"$e"
+}
+
+ask_claude() {
+  local f=$CACHE/claude-$$.txt
+  { echo "Loki $(st_get 1 | tr a-z A-Z) — LogQL: $(cat "$ST.lq")"
+    echo "Window: $(date -u -d "@$(( $(st_get 4) - $(secs "$(st_get 3)") ))" '+%F %T') → $(date -u -d "@$(st_get 4)" '+%T') UTC, newest first"
+    echo; jq -r '"\(.time) \(.labels.namespace // "")/\(.labels.pod // .labels.host // "") \(.line)"' "$ST.jsonl"
+  } >"$f"
+  "$BIN/claude-ask" -k loki -n "logs $(st_get 2 | grep -o '"[^"]*"' | head -2 | tr -d '"' | paste -sd/)" -f "$f" \
+    "These are Loki log lines (read-only context). Find what is going wrong: group the errors, give the first occurrence and rate, the likely cause, and the next LogQL query to run (US Loki: loki-mcp, EU: loki-eu-mcp). Do not change anything."
+}
+
+# cluster list: region<TAB>display   (US and EU, from the cluster label)
+clusters() {
+  local r
+  for r in us eu; do
+    "$BIN/mcp-call" "$(srv $r)" "${r}_list_label_values" '{"label":"cluster"}' 2>/dev/null |
+      jq -r --arg r "$r" '.data[]? | "\($r)\t\(.)"'
+  done | awk -F'\t' -v dim="$C_DIM" -v off="$C_OFF" '{printf "%s\t%s\t%s%s%s %s\n", $1, $2, dim, toupper($1), off, $2}'
+}
+
+find_pod() {   # pod → region<TAB>cluster
+  local r out
+  for r in us eu; do
+    out=$(fetch "$r" "{pod=\"$1\"}" $(( $(date +%s) - 86400 )) "$(date +%s)" 1 200 backward 2>/dev/null) || continue
+    jq -r --arg r "$r" '.entries[0]? | "\($r)\t\(.labels.cluster // "")"' <<<"$out" | grep . && return 0
+  done
+  return 1
+}
+
+picker() {   # region selector initial-words
+  local out q key idx sel
+  ST=$CACHE/st.$$; export ST
+  printf '%s\n%s\n%s\n%s\n0\n' "$1" "$2" "$RANGE" "$END" >"$ST"
+  trap 'rm -f "$ST" "$ST.jsonl" "$ST.lq" "$CACHE/claude-$$.txt"' RETURN
+  q=$3
+  while :; do
+    out=$(ST=$ST "$self" _search "$q" | fzf --reverse --no-sort --ansi --color "$FZF_COLORS" \
+      --disabled --query "$q" --print-query -d $'\t' --with-nth 2.. \
+      --prompt "$(ST=$ST "$self" _prompt)" \
+      --header "words · |pipeline · {LogQL}   Enter context · A-e errors · C-r range ($(st_get 3)) · A-p pod · A-n ns · A-u cluster · A-c Claude · C-y LogQL · C-o less" \
+      --bind "change:reload(sleep 0.4; ST=$ST '$self' _search {q})" \
+      --bind "alt-e:execute-silent(ST=$ST '$self' _toggle_err)+reload(ST=$ST '$self' _search {q})+transform-prompt(ST=$ST '$self' _prompt)" \
+      --bind "ctrl-y:execute-silent(tmux set-buffer -w -- \"\$(cat $ST.lq)\")" \
+      --preview "ST=$ST '$self' _preview {1}" --preview-window 'down,45%,wrap' \
+      --expect=enter,ctrl-r,alt-p,alt-n,alt-u,alt-c,ctrl-o) || return 0
+    q=$(sed -n 1p <<<"$out") key=$(sed -n 2p <<<"$out") idx=$(sed -n 3p <<<"$out" | cut -f1)
+    case $key in
+      ctrl-r) local i cur=$(st_get 3) nxt=${RANGES[0]}
+              for i in "${!RANGES[@]}"; do [[ ${RANGES[$i]} == "$cur" ]] && nxt=${RANGES[$(( (i + 1) % ${#RANGES[@]} ))]}; done
+              st_set 3 "$nxt" ;;
+      alt-p)  [[ $idx != - && -n $idx ]] && sel=$(narrow "$idx" namespace pod) && st_set 2 "$sel" ;;
+      alt-n)  [[ $idx != - && -n $idx ]] && sel=$(narrow "$idx" namespace) && st_set 2 "$sel" ;;
+      alt-u)  [[ $idx != - && -n $idx ]] && sel=$(narrow "$idx") && st_set 2 "$sel" ;;
+      alt-c)  ask_claude; return 0 ;;
+      ctrl-o) jq -r '"\(.time[0:19]) \(.labels.namespace // "")/\(.labels.pod // .labels.host // "") \(.line)"' "$ST.jsonl" | less -S ;;
+      *)      [[ $idx != - && -n $idx ]] && context "$idx" ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+case "${1:-}" in
+  _search)     search "${2:-}"; exit ;;
+  _preview)    preview "${2:--}"; exit ;;
+  _toggle_err) [[ $(st_get 5) == 1 ]] && st_set 5 0 || st_set 5 1; exit ;;
+  _prompt)     printf ' %s %s%s ❯ ' "$(st_get 1)" "$(st_get 2)" "$([[ $(st_get 5) == 1 ]] && echo ' [errors]')"; exit ;;
+  -h|--help)   sed -n '2,22p' "$self" | sed 's/^# \{0,1\}//'; exit ;;
+esac
+
+CLUSTER="" POD="" NS="" LQ="" RANGE=15m END=$(date +%s) REGION=""
+while getopts 'c:p:n:q:s:e:r:h' o; do
+  case $o in
+    c) CLUSTER=$OPTARG ;; p) POD=$OPTARG ;; n) NS=$OPTARG ;; q) LQ=$OPTARG ;; r) REGION=$OPTARG ;;
+    s) [[ $OPTARG =~ ^[0-9]+[mhd]$ ]] || die "range like 15m, 6h or 2d"; RANGE=$OPTARG ;;
+    e) if [[ $OPTARG =~ ^[0-9]{9,}$ ]]; then END=$OPTARG; else END=$(date -d "$OPTARG" +%s) || die "cannot read '$OPTARG'"; fi ;;
+    *) sed -n '2,22p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  esac
+done
+shift $((OPTIND - 1)); WORDS="$*"
+command -v fzf >/dev/null || die "needs fzf"
+
+if [[ -n $POD && -z $CLUSTER ]]; then
+  echo "finding pod $POD…" >&2
+  IFS=$'\t' read -r REGION CLUSTER < <(find_pod "$POD") || die "no logs for pod $POD in the last 24h (US or EU)"
+fi
+region_of() { clusters | awk -F'\t' -v c="$1" '$2 == c {print $1; exit}'; }
+if [[ -n $LQ ]]; then picker "${REGION:-us}" "${LQ%%\}*}}" "${LQ#*\}}"; exit; fi
+if [[ -n $CLUSTER ]]; then
+  [[ -n $REGION ]] || REGION=$(region_of "$CLUSTER")
+  [[ -n $REGION ]] || die "no cluster '$CLUSTER' in US or EU Loki"
+  sel="{cluster=\"$CLUSTER\"${NS:+,namespace=\"$NS\"}${POD:+,pod=\"$POD\"}}"
+  picker "$REGION" "$sel" "$WORDS"; exit
+fi
+
+while :; do
+  row=$(clusters | fzf --reverse --no-sort --ansi --color "$FZF_COLORS" -d $'\t' --with-nth 3 \
+        --prompt ' Loki cluster ❯ ' --header 'Enter search its logs · Esc quit') || exit 0
+  IFS=$'\t' read -r REGION CLUSTER _ <<<"$row"
+  END=$(date +%s)
+  picker "$REGION" "{cluster=\"$CLUSTER\"}" "$WORDS"
+done

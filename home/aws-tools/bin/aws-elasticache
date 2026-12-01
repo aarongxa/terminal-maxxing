@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# aws-elasticache — ElastiCache (Redis / Valkey / Memcached): replication groups
+#                   and standalone clusters, node type, endpoints, encryption.
+#
+# Usage:
+#   aws-elasticache [filter]    replication groups + standalone clusters
+#                               (preview: nodes, endpoints, parameter group,
+#                               maintenance, snapshots, encryption)
+#   aws-elasticache endpoints   plain list: id, engine, endpoint:port
+#
+# Picker: enter full report · ctrl-y copy endpoint:port · ctrl-e events (24h)
+#         ctrl-n snapshots
+# Members of a replication group are listed in its preview, not as rows.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+fetch() {
+    awsj elasticache describe-replication-groups >"$AWSFZ_TMP/rg.json" &
+    awsj elasticache describe-cache-clusters --show-cache-node-info >"$AWSFZ_TMP/cc.json" &
+    wait
+    jq -e . "$AWSFZ_TMP/cc.json" >/dev/null 2>&1 || return 1
+    jq -e . "$AWSFZ_TMP/rg.json" >/dev/null 2>&1 || echo '{"ReplicationGroups":[]}' >"$AWSFZ_TMP/rg.json"
+}
+
+src_caches() {
+    fetch || return 1
+    jqf -r --slurpfile cc "$AWSFZ_TMP/cc.json" '
+      ($cc[0].CacheClusters | map({key: .CacheClusterId, value: .}) | from_entries) as $c
+      | .ReplicationGroups[] | ($c[.MemberClusters[0]] // {}) as $m
+      | ((.ConfigurationEndpoint // .NodeGroups[0].PrimaryEndpoint // {}) | "\(.Address // "-"):\(.Port // "")") as $ep
+      | ["rg:" + .ReplicationGroupId, .ReplicationGroupId, ("group" | purple), "\($m.Engine // .Engine // "redis") \($m.EngineVersion // "")",
+         (.CacheNodeType // $m.CacheNodeType // "-"), "\(.MemberClusters | length)", "\(.NodeGroups | length)",
+         (.Status | st), (.MultiAZ // "-" | ascii_downcase), (if .TransitEncryptionEnabled then "yes" else "no" | orange end),
+         (if .AtRestEncryptionEnabled then "yes" else "no" | orange end), $ep] | @tsv' "$AWSFZ_TMP/rg.json"
+    jqf -r '.CacheClusters[] | select(.ReplicationGroupId == null)
+      | ((.ConfigurationEndpoint // .CacheNodes[0].Endpoint // {}) | "\(.Address // "-"):\(.Port // "")") as $ep
+      | ["cc:" + .CacheClusterId, .CacheClusterId, "cluster", "\(.Engine) \(.EngineVersion)", .CacheNodeType,
+         "\(.NumCacheNodes)", "-", (.CacheClusterStatus | st), (if .PreferredAvailabilityZone == "Multiple" then "multi-az" else "single" end),
+         (if .TransitEncryptionEnabled then "yes" else "no" | orange end), (if .AtRestEncryptionEnabled then "yes" else "no" | orange end), $ep] | @tsv' "$AWSFZ_TMP/cc.json"
+}
+H_C=$'ID\tKIND\tENGINE\tNODE_TYPE\tNODES\tSHARDS\tSTATUS\tMULTI_AZ\tTLS\tAT_REST\tENDPOINT'
+
+ensure() { [ -s "$AWSFZ_TMP/cc.json" ] || fetch; }
+rg() { ensure; jq --arg id "${1#rg:}" '.ReplicationGroups[] | select(.ReplicationGroupId == $id)' "$AWSFZ_TMP/rg.json"; }
+cc() { ensure; jq --arg id "${1#cc:}" '.CacheClusters[] | select(.CacheClusterId == $id)' "$AWSFZ_TMP/cc.json"; }
+
+endpoint_of() {
+    case "$1" in
+        rg:*) rg "$1" | jq -r '(.ConfigurationEndpoint // .NodeGroups[0].PrimaryEndpoint) | "\(.Address):\(.Port)"' ;;
+        *) cc "$1" | jq -r '(.ConfigurationEndpoint // .CacheNodes[0].Endpoint) | "\(.Address):\(.Port)"' ;;
+    esac
+}
+
+prev_cache() {
+    case "$1" in
+        rg:*)
+            local j m
+            j="$(rg "$1")"; m="$(cc "$(jq -r '.MemberClusters[0]' <<<"$j")")"
+            jqf -r --argjson m "${m:-null}" '{Group: .ReplicationGroupId, Description, Status: (.Status | st),
+                Engine: "\($m.Engine // .Engine // "redis") \($m.EngineVersion // "")", NodeType: .CacheNodeType,
+                ClusterMode: .ClusterEnabled, MultiAZ, AutomaticFailover,
+                ConfigEndpoint: (.ConfigurationEndpoint | if . then "\(.Address):\(.Port)" else null end),
+                Primary: (.NodeGroups[0].PrimaryEndpoint | if . then "\(.Address):\(.Port)" else null end),
+                Reader: (.NodeGroups[0].ReaderEndpoint | if . then "\(.Address):\(.Port)" else null end),
+                TransitEncryption: .TransitEncryptionEnabled, AtRestEncryption: .AtRestEncryptionEnabled, AuthToken: .AuthTokenEnabled,
+                KmsKey: .KmsKeyId, SnapshotRetention: "\(.SnapshotRetentionLimit // 0) days, window \(.SnapshotWindow // "-")",
+                Maintenance: ($m.PreferredMaintenanceWindow // null), ParameterGroup: ($m.CacheParameterGroup.CacheParameterGroupName // null),
+                SubnetGroup: ($m.CacheSubnetGroupName // null), SecurityGroups: [$m.SecurityGroups[]?.SecurityGroupId],
+                AutoMinorUpgrade: ($m.AutoMinorVersionUpgrade // null), DataTiering: .DataTiering,
+                PendingChanges: (.PendingModifiedValues | if . == {} then null else . end), Created: (.ReplicationGroupCreateTime | d)} | kv' <<<"$j"
+            section "Nodes"
+            jqf -r '.NodeGroups[] | "  shard \(.NodeGroupId) \(.Slots // "")", (.NodeGroupMembers[] | "    \(.CacheClusterId | cyan)  \(.CurrentRole // "-")  \(.PreferredAvailabilityZone)  \(.ReadEndpoint.Address // "")")' <<<"$j"
+            ;;
+        *)
+            cc "$1" | jqf -r '{Cluster: .CacheClusterId, Status: (.CacheClusterStatus | st), Engine: "\(.Engine) \(.EngineVersion)",
+                NodeType: .CacheNodeType, Nodes: .NumCacheNodes, AZ: .PreferredAvailabilityZone,
+                Endpoint: ((.ConfigurationEndpoint // .CacheNodes[0].Endpoint) | if . then "\(.Address):\(.Port)" else null end),
+                TransitEncryption: .TransitEncryptionEnabled, AtRestEncryption: .AtRestEncryptionEnabled, AuthToken: .AuthTokenEnabled,
+                SnapshotRetention: "\(.SnapshotRetentionLimit // 0) days", Maintenance: .PreferredMaintenanceWindow,
+                ParameterGroup: "\(.CacheParameterGroup.CacheParameterGroupName) (\(.CacheParameterGroup.ParameterApplyStatus))",
+                SubnetGroup: .CacheSubnetGroupName, SecurityGroups: [.SecurityGroups[]?.SecurityGroupId], AutoMinorUpgrade: .AutoMinorVersionUpgrade,
+                PendingChanges: (.PendingModifiedValues | if . == {} then null else . end), Created: (.CacheClusterCreateTime | d)} | kv'
+            section "Nodes"
+            cc "$1" | jqf -r '.CacheNodes[]? | "  \(.CacheNodeId | cyan)  \(.CacheNodeStatus | st)  \(.CustomerAvailabilityZone)  \(.Endpoint.Address):\(.Endpoint.Port)"'
+            ;;
+    esac
+}
+
+events() {
+    local type=cache-cluster
+    [[ "$1" == rg:* ]] && type=replication-group
+    awsj elasticache describe-events --source-identifier "${1#*:}" --source-type "$type" --duration 1440 \
+        | jqf -r '.Events | if length == 0 then "no events in the last 24h" else (.[] | "\(.Date | d | dim)  \(.Message)") end' | awsfz_page
+}
+snapshots() {
+    local a=(--cache-cluster-id "${1#cc:}")
+    [[ "$1" == rg:* ]] && a=(--replication-group-id "${1#rg:}")
+    awsj elasticache describe-snapshots "${a[@]}" \
+        | jqf -r '.Snapshots | if length == 0 then "no snapshots" else (sort_by(.NodeSnapshots[0].SnapshotCreateTime) | reverse | .[]
+            | "\(.NodeSnapshots[0].SnapshotCreateTime | d | dim)  \(.SnapshotName)  \(.SnapshotSource)  \(.SnapshotStatus | st)  \([.NodeSnapshots[].CacheSize // empty] | join(","))") end' | awsfz_page
+}
+
+caches() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_C" src_caches; return; fi
+    while awsfz_pick --source src_caches --header "$H_C" --title ElastiCache --preview prev_cache --copy endpoint_of \
+            --expect ctrl-e,ctrl-n --keys "enter: details · ctrl-y: copy endpoint · ctrl-e: events · ctrl-n: snapshots"; do
+        case "$PICK_KEY" in
+            ctrl-e) events "$PICK_ID" ;;
+            ctrl-n) snapshots "$PICK_ID" ;;
+            *) prev_cache "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        endpoints|ep) src_caches | cut -f2,4,12 | strip_ansi | table $'ID\tENGINE\tENDPOINT' ;;
+        *) caches "$@" ;;
+    esac
+}
+awsfz_run "$@"

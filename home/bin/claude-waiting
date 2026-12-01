@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# claude-waiting — which Claude windows need you, and a key to get there.
+#
+#   claude-waiting next [CLIENT]   jump to the Claude window that has waited longest:
+#                                  first ones asking a question (permission / input),
+#                                  then ones that finished while you were elsewhere (Alt+w)
+#   claude-waiting                 list them
+#
+# State comes from the Claude Code hook ~/.claude/hooks/tmux-claude-state.sh, which sets
+# the window options @claude_state (working / waiting / done) and @claude_since. This
+# script keeps the global counts @claude_waiting / @claude_done for the status bar pills
+# "✻ N waiting" (yellow) and "✻ N done" (green). A hidden Alt+c Claude session
+# (claude-*) opens as a popup. Visiting a window clears its "done".
+set -u
+
+count() {
+  local w=0 d=0 s
+  while read -r s; do
+    case $s in waiting) ((w++)) ;; done) ((d++)) ;; esac
+  done < <(tmux list-windows -a -F '#{@claude_state}' 2>/dev/null)
+  if (( w )); then tmux set -g @claude_waiting "$w"; else tmux set -gu @claude_waiting; fi
+  if (( d )); then tmux set -g @claude_done "$d"; else tmux set -gu @claude_done; fi
+  tmux refresh-client -S 2>/dev/null
+}
+
+# rows: rank <TAB> since <TAB> session <TAB> window_id <TAB> label   (waiting before done, oldest first)
+rows() {
+  tmux list-windows -a -F '#{@claude_state}	#{@claude_since}	#{session_name}	#{window_id}	#{session_name}:#{window_index} #{window_name}' 2>/dev/null |
+    awk -F'\t' '$1 == "waiting" {print 1 FS $2 FS $3 FS $4 FS $5} $1 == "done" {print 2 FS $2 FS $3 FS $4 FS $5}' |
+    sort -t$'\t' -k1,1n -k2,2n
+}
+
+seen() {   # window_id: a visited "done" window is no longer news
+  [[ $(tmux display -p -t "$1" '#{@claude_state}' 2>/dev/null) == done ]] &&
+    tmux set -wu -t "$1" @claude_state \; set -wu -t "$1" @keeptabs_state \; set -wu -t "$1" @claude_since
+  count
+}
+
+next() {   # [client]
+  local client=${1:-} rank since sess wid label ago
+  IFS=$'\t' read -r rank since sess wid label < <(rows | head -1)
+  if [[ -z ${wid:-} ]]; then tmux display-message "✻ no Claude window is waiting for you"; return; fi
+  ago=$(( ($(date +%s) - ${since:-$(date +%s)}) / 60 ))
+  if [[ $sess == claude-* ]]; then   # hidden Alt+c popup session
+    seen "$wid"
+    tmux display-popup ${client:+-c "$client"} -E -w 85% -h 85% -b rounded -T " ✻ Claude · $label " \
+      "env -u TMUX tmux attach-session -t '=$sess'"
+    return
+  fi
+  tmux switch-client ${client:+-c "$client"} -t "=$sess" \; select-window -t "$wid"
+  seen "$wid"
+  tmux display-message -d 2500 "✻ $label — $([[ $rank == 1 ]] && echo 'needs input' || echo 'finished') ${ago}m ago"
+}
+
+case "${1:-}" in
+  next)   next "${2:-}" ;;
+  _count) count ;;
+  _seen)  seen "${2:?window}" ;;
+  -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//' ;;
+  "")     rows | awk -F'\t' -v now="$(date +%s)" '{ printf "%-8s %4dm ago  %s\n", ($1 == 1 ? "waiting" : "done"), (now - $2) / 60, $5 }' ;;
+  *)      sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

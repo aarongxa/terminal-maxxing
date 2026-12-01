@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# tmux-menu — launcher menu (Alt+m): AWS, EC2, Jenkins, alerts, dev windows, Claude, sessions.
+#   tmux-menu main [SIZE] CLIENT PANE   the launcher (Alt+m); SIZE large|medium|small, default
+#                                  @tm_menu_size (large)
+#   tmux-menu section NAME CLIENT PANE   one section's menu (aws logs jenkins jira alerts code tmux settings)
+#   tmux-menu rows                 how tall each size is
+#   tmux-menu sessions CLIENT      submenu: switch / create / rename / kill sessions
+#   tmux-menu asp|asr PANE         type `asp`/`asr` into PANE if it is a shell,
+#                                  else open a new window and run it there
+# Uses native display-menu: press the shown key, or arrows + Enter, q/Esc closes.
+# asp/asr are shell functions that set AWS_PROFILE/AWS_REGION in *that shell*,
+# which is why they are typed into a pane instead of run in a popup.
+set -u
+self=$(readlink -f "$0")
+mode=${1:-main}
+
+is_shell() { [[ "$(tmux display -p -t "$1" '#{pane_current_command}')" =~ ^-?(bash|zsh|sh|fish)$ ]]; }
+
+run_in_shell() {   # $1 = command, $2 = pane
+  local pane=$2
+  if is_shell "$pane"; then
+    tmux send-keys -t "$pane" "$1" Enter
+  else
+    pane=$(tmux new-window -P -F "#{pane_id}" -c "$(tmux display -p -t "$pane" "#{pane_current_path}")")
+    sleep 0.3      # let .bashrc load (asp/asr come from ~/asp_fzf_tmux.sh)
+    tmux send-keys -t "$pane" "$1" Enter
+  fi
+}
+
+# Three sizes (@tm_menu_size, Alt+m Z or Options cycles it):
+#   large   every item in one list, grouped by section            (~60 rows)
+#   medium  the most-used items of each section + "more…"         (~45 rows)
+#   small   8 sections, each opening its own short menu           (10 rows)
+# tmux silently skips a menu taller than the window, so a size that doesn't fit drops the blank
+# lines between sections, then the section headings, then falls back to the next smaller size. Item keys are unique across
+# all sections and the same in every size: "Alt+m B" (large/medium) = "Alt+m z B" (small).
+SECTIONS=(aws logs jenkins jira alerts code tmux settings)
+
+size() {   # [wanted] → large|medium|small
+  local s=${1:-}
+  [[ -n $s ]] || s=$(tmux show -gqv @tm_menu_size 2>/dev/null)
+  case $s in small|medium|large) echo "$s" ;; *) echo large ;; esac
+}
+
+build_menu() {   # size client pane style → MENU (display-menu args), ROWS (its height)
+  local size=$1 c=$2 pane=$3 style=$4 name i   # style: hg = headers + blank lines, h, g
+  MENU=() ROWS=2   # 2 = border
+  for name in "${SECTIONS[@]}"; do
+    section_items "$name" "$c" "$pane"
+    [[ $style == *g* && ${#MENU[@]} -gt 0 ]] && { MENU+=(""); ROWS=$((ROWS + 1)); }
+    [[ $style == *h* ]] && { MENU+=("-#[bold]$TITLE" "" ""); ROWS=$((ROWS + 1)); }
+    for ((i = 0; i < ${#ITEMS[@]}; i += 3)); do
+      [[ $size == medium && " $PICKS " != *" ${ITEMS[i+1]} "* ]] && continue
+      MENU+=("${ITEMS[@]:i:3}"); ROWS=$((ROWS + 1))
+    done
+    [[ $size == medium ]] && { MENU+=("   more…" "" "run-shell '$self section $name $c $pane'"); ROWS=$((ROWS + 1)); }
+  done
+}
+
+small_menu() {
+  local c=$1 pane=$2 s="run-shell '$self section"
+  tmux display-menu -c "$c" -t "$pane" -x C -y C -T "#[align=centre] 󰍜 Launcher " -- \
+    "AWS · EC2 · SSH · bastions…"       a  "$s aws $c $pane'" \
+    "Logs · Kubernetes · what changed…" l  "$s logs $c $pane'" \
+    "Jenkins…"                          j  "$s jenkins $c $pane'" \
+    "Jira · Confluence…"                i  "$s jira $c $pane'" \
+    "Alerts · incidents · shift…"       z  "$s alerts $c $pane'" \
+    "Code · AI · git…"                  c  "$s code $c $pane'" \
+    "tmux · sessions · recording…"      t  "$s tmux $c $pane'" \
+    "Settings · health · help…"         o  "$s settings $c $pane'"
+}
+
+main_menu() {   # [size] client pane
+  local want h s style
+  if (( $# == 3 )); then want=$(size "$1"); shift; else want=$(size); fi
+  local c=$1 pane=$2
+  h=$(tmux list-clients -F '#{client_name} #{client_height}' | while read -r n x; do [[ $n == "$c" ]] && echo "$x"; done)
+  [[ $h =~ ^[0-9]+$ ]] || h=0
+  for s in large medium; do
+    [[ $want == small || ( $want == medium && $s == large ) ]] && continue
+    for style in hg h g; do
+      build_menu "$s" "$c" "$pane" "$style"
+      if (( ROWS <= h )); then
+        tmux display-menu -c "$c" -t "$pane" -x C -y C -T "#[align=centre] 󰍜 Launcher " -- "${MENU[@]}"
+        return
+      fi
+    done
+  done
+  small_menu "$c" "$pane"
+}
+
+section_items() {   # name client pane → TITLE, PICKS (keys the medium menu shows), ITEMS
+  local c=$2 pane=$3
+  case $1 in
+    aws) TITLE="AWS · EC2 · SSH"; PICKS="a r i e b A"; ITEMS=( \
+    "AWS profile  (asp)"         a   "run-shell '$self asp $pane'" \
+    "AWS region   (asr)"         r   "run-shell '$self asr $pane'" \
+    "AWS tools menu      M-a"    w   "display-popup -E -w 94% -h 88% -T ' AWS ' '~/aws-tools/bin/aws-menu'" \
+    "EC2 instances       M-i"    i   "display-popup -E -w 90% -h 75% -T ' EC2 instances ' '~/bin/ec2-fzf -w'" \
+    "EC2 (all states)"           I   "display-popup -E -w 90% -h 75% -T ' EC2 instances (all states) ' '~/bin/ec2-fzf -w -a'" \
+    "Cluster SSH         C-e"    e   "command-prompt -p 'Cluster SSH (hosts, aliases, IDs; prod_acct → gotoaws):' \"run-shell -b '~/clssh.sh %%'\"" \
+    "SSH to host         C-t"    s   "command-prompt -p 'SSH:' \"new-window -n %1 'ssh %1'\"" \
+    "SCP to / from host  M-s"    R   "display-popup -E -w 90% -h 75% -T ' SCP ' '~/bin/scp-fzf -t $pane'" \
+    "Bastions (bconn)"           b   "display-popup -E -w 90% -h 75% -T ' Bastions ' '~/bin/bconn-fzf -w'" \
+    "AWS guest link…"            U   "command-prompt -p 'Guest name:,Page (Enter = home; or ec2, logs, eks, i-…):' \"display-popup -E -w 100 -h 11 -T ' AWS guest link · read-only · 30 min ' \\\"~/bin/aws-console -g '%1' '%2' ; read -rsn1 -p 'press a key'\\\"\"" \
+    "AWS console link…"          A   "command-prompt -p 'AWS console, read-only (Enter = home; or ec2, logs, eks, i-…, arn:…; end with ! for full access):' \"display-popup -E -w 100 -h 9 -T ' AWS console ' \\\"~/bin/aws-console '%%' ; read -rsn1 -p 'press a key'\\\"\"" ) ;;
+    logs) TITLE="Logs · Kubernetes"; PICKS="q 8 H"; ITEMS=( \
+    "Loki logs           M-l"    q   "display-popup -E -w 94% -h 88% -T ' Loki ' '~/bin/loki-fzf'" \
+    "Kubernetes pods     M-K"    8   "display-popup -E -w 94% -h 88% -T ' Kubernetes ' '~/bin/k8s-fzf'" \
+    "Kubernetes: problems only"  9   "display-popup -E -w 94% -h 88% -T ' Kubernetes · problems ' '~/bin/k8s-fzf -p'" \
+    "Kubernetes via bastion"     7   "display-popup -E -w 94% -h 88% -T ' Kubernetes · bastion ' '~/bin/k8s-fzf -b'" \
+    "kubectl contexts"           X   "display-popup -E -w 94% -h 88% -T ' kubectl ' '~/bin/k8s-fzf -k'" \
+    "What changed (2 h)  M-t"    H   "display-popup -E -w 94% -h 88% -T ' what changed (2 h) ' '~/bin/what-changed'" ) ;;
+    jenkins) TITLE="Jenkins"; PICKS="j J"; ITEMS=( \
+    "Jenkins jobs       pfx J"    j   "display-popup -E -w 92% -h 85% -T ' Jenkins ' '~/bin/jenkins-fzf -w'" \
+    "Jenkins running / queue"    J   "display-popup -E -w 92% -h 85% -T ' Jenkins · running ' '~/bin/jenkins-fzf -r -w'" \
+    "Jenkins jobs + running"     d   "display-popup -E -w 94% -h 88% -T ' Jenkins · jobs + running ' '~/bin/jenkins-fzf -c -w'" ) ;;
+    jira) TITLE="Jira · Confluence"; PICKS="m / K"; ITEMS=( \
+    "My Jira issues      M-j"    m   "display-popup -E -w 94% -h 88% -T ' Jira ' '~/bin/jira-fzf'" \
+    "Jira: reported by me"       p   "display-popup -E -w 94% -h 88% -T ' Jira · reported ' 'VIEW=reported ~/bin/jira-fzf'" \
+    "Look up any issue   M-J"    /   "display-popup -E -w 94% -h 88% -T ' Jira · look up ' '~/bin/jira-fzf -s'" \
+    "Confluence pages    M-k"    K   "display-popup -E -w 94% -h 88% -T ' Confluence ' '~/bin/confluence-fzf'" ) ;;
+    alerts) TITLE="Alerts · incidents · shift"; PICKS="z x V B E"; ITEMS=( \
+    "Zabbix problems    pfx Z"    z   "display-popup -E -w 94% -h 88% -T ' Zabbix ' '~/bin/zabbix-fzf'" \
+    "Zabbix hosts"               k   "display-popup -E -w 94% -h 88% -T ' Zabbix · hosts ' '~/bin/zabbix-fzf -H'" \
+    "incident.io incidents"      x   "display-popup -E -w 94% -h 88% -T ' incident.io ' '~/bin/incident-fzf'" \
+    "Watches 󰈈           M-W"    V   "display-popup -E -w 90% -h 70% -T ' 󰈈 watches ' '~/bin/tm-watch list'" \
+    "Morning brief       M-B"    B   "display-popup -E -w 94% -h 88% -T ' morning brief ' '~/bin/morning-brief'" \
+    "End-of-shift summary ✻"     E   "display-popup -E -w 90 -h 16 -T ' ✻ end of shift ' '~/bin/shift-summary'" ) ;;
+    code) TITLE="Code · AI · git"; PICKS="o c 1 W l g"; ITEMS=( \
+    "Dev window picker   M-o"    o   "display-popup -E -w 80% -h 60% -T ' ✻ dev: nvim │ ai ' '~/bin/tmux-dev -p'" \
+    "Dev window here    pfx V"    v   "run-shell -b \"cd '#{pane_current_path}' && ~/bin/tmux-dev\"" \
+    "Dev window (Gemini)     "   0   "display-popup -E -w 80% -h 60% -T ' ✦ dev: nvim │ gemini ' '~/bin/tmux-dev -g -p'" \
+    "Gemini popup (neon) M-g"    1   "display-popup -E -w 85% -h 85% -T ' ✦ Gemini (neon) · #{b:pane_current_path} ' \"~/bin/tmux-gemini-popup '#{pane_current_path}'\"" \
+    "Gemini split right pfx E"   2   "split-window -h -l 42% -c '#{pane_current_path}' 'gemini -m gemini-4-neon'" \
+    "Gemini sessions     M-G"    3   "display-popup -E -w 94% -h 88% -T ' ✦ Gemini sessions ' \"~/bin/gemini-fzf '$c' '$pane'\"" \
+    "Claude popup        M-c"    c   "display-popup -E -w 85% -h 85% -T ' ✻ Claude · #{b:pane_current_path} ' \"~/bin/tmux-claude-popup '#{pane_current_path}'\"" \
+    "Claude split right pfx C"    C   "split-window -h -l 42% -c '#{pane_current_path}' claude" \
+    "Jump to waiting AI  M-w"    W   "run-shell -b '~/bin/claude-waiting next $c'" \
+    "Claude sessions     M-C"    l   "display-popup -E -w 94% -h 88% -T ' ✻ Claude sessions ' \"~/bin/claude-fzf '$c' '$pane'\"" \
+    "Claude agents sidebar pfx A" N  "run-shell '~/bin/claude-agents toggle $pane'" \
+    "Claude agents grid"         Q   "run-shell '~/bin/claude-agents grid $pane'" \
+    "Claude usage"               u   "display-popup -E -w 80 -h 12 -T ' ✻ Claude usage ' '~/bin/claude-usage refresh; ~/bin/claude-usage show; read -rsn1'" \
+    "lazygit            pfx g"    g   "display-popup -E -w 92% -h 90% -d '#{pane_current_path}' -T ' lazygit ' lazygit" \
+    "Git actions        pfx G"    G   "display-popup -E -w 90% -h 80% -d '#{pane_current_path}' -T ' git actions ' '~/bin/git-fzf'" ) ;;
+    tmux) TITLE="tmux · sessions · recording"; PICKS="S Y P L"; ITEMS=( \
+    "Sessions…"                  S   "run-shell '$self sessions $c'" \
+    "Session / window tree"      t   "choose-tree -Zs" \
+    "Clipboard history   M-y"    Y   "display-popup -E -w 90% -h 80% -T ' clipboard history ' \"~/bin/clip-history pick '$pane'\"" \
+    "tmux-fzf            C-f"    f   "run-shell -b ~/.tmux/plugins/tmux-fzf/main.sh" \
+    "Record pane (toggle) pfx P"  P   "run-shell '~/bin/tmux-record toggle $pane'" \
+    "✎ Note into recording M-n"  M   "display-popup -E -w 70 -h 5 -T ' ✎ note ' \"~/bin/tmux-record note '$pane'\"" \
+    "Recordings…"                L   "display-popup -E -w 92% -h 85% -T ' ⏺ recordings ' '~/bin/tmux-record list'" \
+    "Toggle pane sync   pfx a"    y   "setw synchronize-panes ; display 'Pane Synchronize: #{?pane_synchronized,Enabled,Disabled}'" ) ;;
+    settings) TITLE="Settings · health · help"; PICKS="T O ! F Z"; ITEMS=( \
+    "Theme…"                     T   "display-popup -E -w 90% -h 80% -T ' theme ' '~/bin/tm-theme'" \
+    "Options…  (theme, bar, mouse)"  O   "run-shell '~/bin/tm-options menu $c'" \
+    "Health check (tm-doctor)"   !   "display-popup -E -w 100 -h 40 -T ' tm-doctor ' \"~/bin/tm-doctor; read -rsn1 -p 'press a key'\"" \
+    "Cheat sheet        pfx h"    h   "display-popup -E -w 90% -h 90% -T ' myhelp ' 'MYHELP_NOPAGER=1 ~/bin/myhelp | less -R'" \
+    "First-time setup (tm-setup)" F  "display-popup -E -w 110 -h 90% -T ' setup ' '~/bin/tm-setup'" \
+    "Menu size: $(size) → next"  Z   "run-shell '~/bin/tm-options cycle @tm_menu_size' ; run-shell '$self main $c $pane'" ) ;;
+    *) tmux display-message -c "$c" "tmux-menu: no section '$1'"; return 1 ;;
+  esac
+}
+
+section_menu() {   # name client pane
+  section_items "$@" || return 1
+  tmux display-menu -c "$2" -t "$3" -x C -y C -T "#[align=centre] $TITLE " -- \
+    "${ITEMS[@]}" "" "← back" "<" "run-shell '$self main small $2 $3'"
+}
+
+sessions_menu() {
+  local c=$1 cur items=() i=0 keys=123456789 name wins att mark
+  cur=$(tmux display -p -c "$c" '#{session_name}')
+  # hidden AI popup sessions (claude-*, gemini-*) are left out
+  while IFS=$'\t' read -r name wins att; do
+    [[ $name == claude-* || $name == gemini-* ]] && continue
+    mark=" "; [[ $name == "$cur" ]] && mark="●"
+    [[ $att -gt 0 && $name != "$cur" ]] && mark="○"
+    items+=("$mark $name  ($wins win)" "${keys:i:1}" "switch-client -c '$c' -t '=$name'")
+    i=$((i + 1))
+  done < <(tmux list-sessions -F $'#{session_name}\t#{session_windows}\t#{session_attached}')
+  tmux display-menu -c "$c" -x C -y C -T "#[align=centre] Sessions  (● here ○ attached elsewhere) " -- \
+    "${items[@]}" \
+    "" \
+    "New session…"         n "command-prompt -p 'New session:' \"new-session -d -s '%%' ; switch-client -t '=%%'\"" \
+    "Rename this session…" r "command-prompt -I '#S' -p 'Rename session:' \"rename-session '%%'\"" \
+    "Kill a session…"      x "choose-tree -Zs \"kill-session -t '%%'\"" \
+    "Tree view"            t "choose-tree -Zs"
+}
+
+case "$mode" in
+  main)     shift; main_menu "$@" ;;
+  rows)     for z in large medium; do for g in hg h g; do build_menu $z c p $g; echo "$z $g: $ROWS rows"; done; done ;;
+  section)  section_menu "${2:?section}" "${3:?client}" "${4:?pane}" ;;
+  sessions) sessions_menu "${2:?client}" ;;
+  asp|asr)  run_in_shell "$mode" "${2:?pane}" ;;
+  *)        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# aws-dynamodb — DynamoDB tables: billing mode, items, size, GSIs, PITR, TTL,
+#                deletion protection, streams, table class, ~storage cost.
+#
+# Usage:
+#   aws-dynamodb [filter]   table picker (preview: details, ~$/month storage,
+#                           auto scaling, consumed vs provisioned 24h, backups)
+#   aws-dynamodb backups    on-demand backups of every table
+#
+# Picker: enter full report · ctrl-b backups of this table · ctrl-y copy ARN
+# Item count and size are refreshed by AWS about every 6 hours. Storage cost
+# assumes $0.25/GB-month (Standard) or $0.10 (Standard-IA), us-east-1 prices.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# Python/boto3 for per-table fan-out: one process and thread pool instead of
+# 3 aws-cli processes per table (about 30x faster).
+PYPRE='
+import boto3, json, os, sys
+from concurrent.futures import ThreadPoolExecutor
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def par(fn, items, n=16):
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(fn, items))
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+describe_tables() {  # [table...] → JSON array of describe-table + PITR + TTL
+    pyaws '
+c = C("dynamodb")
+names = sys.argv[1:]
+if not names:
+    for pg in c.get_paginator("list_tables").paginate(): names += pg["TableNames"]
+def one(t):
+    d = safe(c.describe_table, TableName=t).get("Table", {"TableName": t})
+    p = safe(c.describe_continuous_backups, TableName=t)
+    d["PITR"] = p.get("ContinuousBackupsDescription", {}).get("PointInTimeRecoveryDescription", {}).get("PointInTimeRecoveryStatus", "?")
+    d["TTL"] = safe(c.describe_time_to_live, TableName=t).get("TimeToLiveDescription", {})
+    return d
+out(par(one, names))
+' "$@"
+}
+
+src_tables() {
+    describe_tables >"$AWSFZ_TMP/ddb.json" || return 1
+    jqf -r '.[] | [.TableName, .TableName, (.TableStatus // "?" | st),
+        (if .BillingModeSummary.BillingMode == "PAY_PER_REQUEST" then "on-demand"
+         else "prov \(.ProvisionedThroughput.ReadCapacityUnits // 0)R/\(.ProvisionedThroughput.WriteCapacityUnits // 0)W" end),
+        (.ItemCount // 0 | tostring), (.TableSizeBytes // 0 | hb), ((.GlobalSecondaryIndexes // []) | length | tostring),
+        (.PITR | if . == "ENABLED" then "on" | green else "off" | orange end),
+        (if .TTL.TimeToLiveStatus == "ENABLED" then .TTL.AttributeName else "-" end),
+        (if .DeletionProtectionEnabled then "on" else "off" | dim end),
+        (.StreamSpecification.StreamViewType // "-"),
+        (if .TableClassSummary.TableClass == "STANDARD_INFREQUENT_ACCESS" then "IA" else "std" end)] | @tsv' "$AWSFZ_TMP/ddb.json" | sort -f
+}
+H_T=$'TABLE\tSTATUS\tBILLING\tITEMS\tSIZE\tGSI\tPITR\tTTL\tDEL_PROT\tSTREAM\tCLASS'
+
+table_json() {
+    local j=""
+    [ -f "$AWSFZ_TMP/ddb.json" ] && j="$(jq --arg t "$1" '.[] | select(.TableName == $t)' "$AWSFZ_TMP/ddb.json")"
+    [ -n "$j" ] || j="$(describe_tables "$1" | jq '.[0]')"
+    printf '%s\n' "$j"
+}
+table_arn() { table_json "$1" | jq -r .TableArn; }
+
+consumed_24h() {  # table → "read write" consumed units summed over 24h
+    jq -n --arg t "$1" '[ {Id: "r", MetricStat: {Metric: {Namespace: "AWS/DynamoDB", MetricName: "ConsumedReadCapacityUnits", Dimensions: [{Name: "TableName", Value: $t}]}, Period: 86400, Stat: "Sum"}},
+                          {Id: "w", MetricStat: {Metric: {Namespace: "AWS/DynamoDB", MetricName: "ConsumedWriteCapacityUnits", Dimensions: [{Name: "TableName", Value: $t}]}, Period: 86400, Stat: "Sum"}} ]' >"$AWSFZ_TMP/mq.$1.json"
+    aws cloudwatch get-metric-data --metric-data-queries "file://$AWSFZ_TMP/mq.$1.json" \
+        --start-time "$(date -u -d '-1 day' +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" --output json 2>/dev/null \
+        | jq -r '[.MetricDataResults[] | {(.Id): ((.Values // []) | add // 0)}] | add | "\(.r // 0) \(.w // 0)"'
+}
+
+prev_table() {
+    local t="$1" j r w
+    j="$(table_json "$t")"
+    jqf -r '{Table: .TableName, Status: (.TableStatus | st), Class: (.TableClassSummary.TableClass // "STANDARD"),
+        Billing: (if .BillingModeSummary.BillingMode == "PAY_PER_REQUEST" then "on-demand"
+                  else "provisioned \(.ProvisionedThroughput.ReadCapacityUnits) RCU / \(.ProvisionedThroughput.WriteCapacityUnits) WCU" end),
+        Items: .ItemCount, Size: (.TableSizeBytes | hb),
+        "~Storage $/month": ((.TableSizeBytes // 0) / 1073741824 * (if .TableClassSummary.TableClass == "STANDARD_INFREQUENT_ACCESS" then 0.10 else 0.25 end) | "$" + money),
+        Keys: ([.KeySchema[] | "\(.AttributeName) (\(.KeyType))"] | join(", ")),
+        PITR: .PITR, TTL: (if .TTL.TimeToLiveStatus then "\(.TTL.TimeToLiveStatus) \(.TTL.AttributeName // "")" else "-" end),
+        DeletionProtection: (.DeletionProtectionEnabled // false), Stream: (.StreamSpecification.StreamViewType // null),
+        Encryption: (.SSEDescription.SSEType // "AWS owned key"), Replicas: ([.Replicas[]?.RegionName] | if length == 0 then null else . end),
+        Created: (.CreationDateTime | d), ARN: .TableArn} | kv' <<<"$j"
+    jq -e '(.GlobalSecondaryIndexes // []) | length > 0' <<<"$j" >/dev/null 2>&1 && {
+        section "Global secondary indexes"
+        jqf -r '.GlobalSecondaryIndexes[] | "  \(.IndexName | cyan)  \([.KeySchema[].AttributeName] | join(","))  \(.IndexStatus | st)  \(.ItemCount // 0) items  \(.IndexSizeBytes // 0 | hb)\(if .ProvisionedThroughput.ReadCapacityUnits > 0 then "  \(.ProvisionedThroughput.ReadCapacityUnits)R/\(.ProvisionedThroughput.WriteCapacityUnits)W" else "" end)"' <<<"$j"
+    }
+    section "Last 24h"
+    read -r r w < <(cached "cons-$t" consumed_24h "$t")
+    jqf -nr --argjson r "${r:-0}" --argjson w "${w:-0}" --argjson j "$j" '
+        {"Consumed read units": ($r | floor), "Consumed write units": ($w | floor),
+         "Avg RCU/s": ($r / 86400 * 100 | floor / 100), "Avg WCU/s": ($w / 86400 * 100 | floor / 100)}
+        + (if $j.BillingModeSummary.BillingMode == "PAY_PER_REQUEST" then {} else
+           {"Provisioned RCU/WCU": "\($j.ProvisionedThroughput.ReadCapacityUnits) / \($j.ProvisionedThroughput.WriteCapacityUnits)"} end) | kv'
+    local sc
+    sc="$(cached as-ddb awsj application-autoscaling describe-scalable-targets --service-namespace dynamodb 2>/dev/null)"
+    if [ -n "$sc" ] && jq -e --arg t "table/$t" '[.ScalableTargets[] | select(.ResourceId == $t or (.ResourceId | startswith($t + "/index/")))] | length > 0' <<<"$sc" >/dev/null 2>&1; then
+        section "Auto scaling"
+        jqf -r --arg t "table/$t" '.ScalableTargets[] | select(.ResourceId == $t or (.ResourceId | startswith($t + "/index/")))
+            | "  \(.ResourceId | sub("^table/[^/]*/?"; "") | if . == "" then "table" else . end)  \(.ScalableDimension | split(":")[-1] | cyan)  min \(.MinCapacity)  max \(.MaxCapacity)"' <<<"$sc"
+    fi
+    section "On-demand backups"
+    cached "bk-$t" awsj dynamodb list-backups --table-name "$t" 2>/dev/null \
+        | jqf -r '.BackupSummaries | if length == 0 then "  none" else (sort_by(.BackupCreationDateTime) | reverse | .[0:10][]
+            | "  \(.BackupCreationDateTime | if type == "number" then todate else . end | d)  \(.BackupName)  \(.BackupType)  \(.BackupSizeBytes // 0 | hb)  \(.BackupStatus | st)") end'
+}
+
+# --- Backups ---------------------------------------------------------------------------------
+src_backups() {
+    awsj dynamodb list-backups ${BK_TABLE:+--table-name "$BK_TABLE"} >"$AWSFZ_TMP/bk.json" || return 1
+    jqf -r '.BackupSummaries | sort_by(.BackupCreationDateTime) | reverse | .[]
+        | [.BackupArn, .TableName, .BackupName, .BackupType, (.BackupStatus | st),
+           (.BackupCreationDateTime | if type == "number" then todate else . end | d), (.BackupSizeBytes // 0 | hb),
+           (.BackupExpiryDateTime // null | if . == null then "-" elif type == "number" then todate | day else day end)] | @tsv' "$AWSFZ_TMP/bk.json"
+}
+H_BK=$'TABLE\tBACKUP\tTYPE\tSTATUS\tCREATED\tSIZE\tEXPIRES'
+backups() {
+    export BK_TABLE; rm -f "$AWSFZ_TMP/rows.src_backups"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_BK" src_backups; return; fi
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_backups --header "$H_BK" --title "DynamoDB backups${BK_TABLE:+ $BK_TABLE}" --keys "enter: JSON · ctrl-y: copy ARN"; do
+        awsj dynamodb describe-backup --backup-arn "$PICK_ID" | awsfz_json
+    done
+    PICK_QUERY="$q"
+}
+
+tables() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_T" src_tables; return; fi
+    while awsfz_pick --source src_tables --header "$H_T" --title DynamoDB --preview prev_table --copy table_arn \
+            --expect ctrl-b --keys "enter: report · ctrl-b: backups · ctrl-y: copy ARN"; do
+        case "$PICK_KEY" in
+            ctrl-b) BK_TABLE="$PICK_ID" backups ;;
+            *) prev_table "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        backup|backups) backups ;;
+        *) tables "$@" ;;
+    esac
+}
+awsfz_run "$@"

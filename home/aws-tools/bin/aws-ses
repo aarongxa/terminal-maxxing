@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# aws-ses — SES: sending identities, account status, sending statistics, suppression list.
+#
+# Usage:
+#   aws-ses [filter]       identities: domain / e-mail, verified, DKIM, MAIL FROM, sending,
+#                          configuration set (preview: the DNS records SES wants, checked live
+#                          with dig — DKIM, MAIL FROM MX + SPF, DMARC — and sending policies)
+#   aws-ses -A [filter]    identities in every enabled region (in parallel)
+#   aws-ses account [-A]   sandbox or production, sending on/off, enforcement (HEALTHY /
+#                          PROBATION / SHUTDOWN), 24 h quota, max rate, sent in 24 h, VDM
+#   aws-ses stats [DAYS]   per day (UTC, up to 14 days): delivery attempts, bounces, complaints,
+#                          rejects; bounce / complaint rates against the SES review thresholds
+#                          (bounce 5 % review, 10 % pause · complaint 0.1 % review, 0.5 % pause)
+#   aws-ses suppressed     account suppression list (bounce / complaint, when); ctrl-x takes
+#                          the marked addresses off it, so SES sends to them again (asks first)
+#   aws-ses configsets     configuration sets: sending, reputation metrics, suppression,
+#                          tracking domain, event destinations (SNS, CloudWatch, Firehose…)
+#
+# Picker: enter details · ctrl-y copy identity
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# boto3: one process makes the per-identity calls in parallel (SES throttles; adaptive retries)
+PYPRE='
+import boto3, json, os, sys
+from botocore.config import Config
+from concurrent.futures import ThreadPoolExecutor
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+CFG = Config(retries={"max_attempts": 10, "mode": "adaptive"})
+def C(svc, region=None): return S.client(svc, region_name=region, config=CFG)
+def par(fn, items, n=6):
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(fn, items))
+def safe(fn, *a, **k):
+    try:
+        r = fn(*a, **k); r.pop("ResponseMetadata", None); return r
+    except Exception as e: return {"_error": str(e)}
+def pages(fn, key, **k):
+    out, tok = [], None
+    while True:
+        r = fn(**k, **({"NextToken": tok} if tok else {}))
+        out += r.get(key, []); tok = r.get("NextToken")
+        if not tok: return out
+def out(o): json.dump(o, sys.stdout, default=lambda v: v.isoformat() if hasattr(v, "isoformat") else str(v))
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+regions() { if [ -n "${SES_ALL:-}" ]; then awsfz_regions; else echo "$AWS_REGION"; fi; }
+
+# --- Identities ----------------------------------------------------------------------------------
+src_identities() {
+    # shellcheck disable=SC2046
+    pyaws '
+regions = sys.argv[1:]; multi = len(regions) > 1
+cl = {r: C("sesv2", r) for r in regions}
+def region(r):
+    c = cl[r]
+    try: ids = pages(c.list_email_identities, "EmailIdentities", PageSize=1000)
+    except Exception as e: return [] if multi else [{"_error": str(e)}]
+    def det(i):
+        d = safe(c.get_email_identity, EmailIdentity=i["IdentityName"]); d.update(i); d["Region"] = r; return d
+    return par(det, ids)
+out([i for l in par(region, regions, 12) for i in l])
+' $(regions) >"$AWSFZ_TMP/ids.json" || return 1
+    jq -e '.[0]._error' "$AWSFZ_TMP/ids.json" >/dev/null 2>&1 && { warn "$(jq -r '.[0]._error' "$AWSFZ_TMP/ids.json")"; return 1; }
+    jqf -r '.[] | .MailFromAttributes as $m | [(.Region + "|" + .IdentityName), .IdentityName,
+        (if .IdentityType == "DOMAIN" then "domain" elif .IdentityType == "EMAIL_ADDRESS" then "email" else (.IdentityType // "-" | ascii_downcase) end),
+        (.VerificationStatus // "-" | if . == "SUCCESS" then "verified" | green elif . == "PENDING" then "pending" | orange else ascii_downcase | red end),
+        (.DkimAttributes.Status // "-" | if . == "SUCCESS" then "ok" | green elif . == "NOT_STARTED" then "off" | dim
+           elif . == "PENDING" then "pending" | orange else ascii_downcase | red end),
+        ($m.MailFromDomain // null | if . then . + " (" + ($m.MailFromDomainStatus // "?" | ascii_downcase) + ")" else "-" | dim end),
+        (if .SendingEnabled == false then "paused" | red else "on" end),
+        (.ConfigurationSetName // "-" | cell), .Region] | @tsv' "$AWSFZ_TMP/ids.json" | sort -t$'\t' -k2,2f
+}
+H_ID=$'IDENTITY\tTYPE\tVERIFIED\tDKIM\tMAIL_FROM\tSENDING\tCONFIG_SET\tREGION'
+
+dns() {   # TYPE NAME → answers on one line, or "none"
+    local a; a="$(timeout 5 dig +short "$1" "$2" 2>/dev/null | tr '\n' ' ')"
+    printf '%s' "${a:-none}"
+}
+check() {   # label want got → ✔ / ✖ line
+    local mark; if [[ $3 == *"$2"* ]]; then mark="${C_GREEN}✔${C_RST}"; else mark="${C_RED}✖${C_RST}"; fi
+    printf '  %s %-58s %s\n' "$mark" "$1" "${C_DIM}$3${C_RST}"
+}
+
+prev_identity() {
+    local r="${1%%|*}" id="${1#*|}" dom j
+    j="$(jq --arg r "$r" --arg i "$id" '.[] | select(.Region == $r and .IdentityName == $i)' "$AWSFZ_TMP/ids.json" 2>/dev/null)"
+    [ -n "$j" ] || return 0
+    jqf -r '{Identity: .IdentityName, Type: .IdentityType, Region, Verification: (.VerificationStatus // "-" | st),
+        "Verified for sending": .VerifiedForSendingStatus, "Sending enabled": .SendingEnabled,
+        "Last checked": (.VerificationInfo.LastCheckedTimestamp // null | if . then d else null end),
+        "Last success": (.VerificationInfo.LastSuccessTimestamp // null | if . then d else null end),
+        "Error": (.VerificationInfo.ErrorType // null),
+        DKIM: (.DkimAttributes | if . then "\(.Status) · signing \(if .SigningEnabled then "on" else "off" end) · \(.SigningAttributesOrigin // "-") · \(.CurrentSigningKeyLength // "-")" else null end),
+        "DKIM key made": (.DkimAttributes.LastKeyGenerationTimestamp | d),
+        "MAIL FROM": (.MailFromAttributes.MailFromDomain // "default (amazonses.com)"),
+        "MAIL FROM status": (.MailFromAttributes.MailFromDomainStatus // null),
+        "On MX failure": (.MailFromAttributes.BehaviorOnMxFailure // null),
+        "Feedback forwarding": .FeedbackForwardingStatus, "Configuration set": (.ConfigurationSetName // null),
+        Policies: (.Policies // {} | keys | join(", ") | if . == "" then null else . end),
+        Tags: (.Tags // [] | map("\(.Key)=\(.Value)") | join(" ") | if . == "" then null else . end)} | with_entries(select(.value != null)) | kv' <<<"$j"
+    dom="$(jq -r 'if .IdentityType == "DOMAIN" then .IdentityName else (.IdentityName | split("@")[1]) end' <<<"$j")"
+    command -v dig >/dev/null || { section "DNS"; echo "  (install dig to check the records)"; return 0; }
+    section "DNS records SES wants  (checked now)"
+    local t
+    if jq -e '.IdentityType == "DOMAIN"' <<<"$j" >/dev/null; then
+        for t in $(jq -r '.DkimAttributes.Tokens[]? // empty' <<<"$j"); do
+            check "DKIM  $t._domainkey.$dom CNAME" "$t.dkim.amazonses.com" "$(dns CNAME "$t._domainkey.$dom")"
+        done
+    else
+        echo "  ${C_DIM}e-mail identity: DKIM / SPF come from its domain $dom${C_RST}"
+    fi
+    local mf; mf="$(jq -r '.MailFromAttributes.MailFromDomain // empty' <<<"$j")"
+    if [ -n "$mf" ]; then
+        check "MAIL FROM  $mf MX" "feedback-smtp.$r.amazonses.com" "$(dns MX "$mf")"
+        check "MAIL FROM  $mf TXT (SPF)" "include:amazonses.com" "$(dns TXT "$mf")"
+    else
+        local spf; spf="$(dns TXT "$dom" | grep -o '"v=spf1[^"]*"' | head -1)"
+        printf '  %s %-58s %s\n' "${C_DIM}·${C_RST}" "SPF  $dom (MAIL FROM is amazonses.com: SPF aligns only with a custom MAIL FROM)" "${C_DIM}${spf:-none}${C_RST}"
+    fi
+    local dm org; dm="$(dns TXT "_dmarc.$dom")"
+    org="$(awk -F. '{print $(NF-1) "." $NF}' <<<"$dom")"
+    if [[ $dm != *v=DMARC1* && $org != "$dom" ]]; then   # a subdomain without its own record uses the parent's
+        dm="$(dns TXT "_dmarc.$org")"
+        check "DMARC  _dmarc.$org TXT (inherited by $dom)" "v=DMARC1" "$dm"
+    else
+        check "DMARC  _dmarc.$dom TXT" "v=DMARC1" "$dm"
+    fi
+}
+
+identities() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    [ -n "${SES_ALL:-}" ] && info "reading SES identities in every enabled region…"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_ID" src_identities; return; fi
+    local t="SES"; [ -n "${SES_ALL:-}" ] && t="SES (all regions)"
+    while awsfz_pick --source src_identities --header "$H_ID" --title "$t" --preview prev_identity --copy id_name \
+            --keys "enter: details · ctrl-y: copy identity"; do
+        prev_identity "$PICK_ID" | awsfz_page
+    done
+}
+id_name() { printf '%s' "${1#*|}"; }
+
+# --- Account ------------------------------------------------------------------------------------
+account() {
+    # shellcheck disable=SC2046
+    pyaws '
+regions = sys.argv[1:]; multi = len(regions) > 1
+cl = {r: C("sesv2", r) for r in regions}   # clients made here: creating them in threads is not safe
+def acct(r):
+    a = safe(cl[r].get_account); a["Region"] = r; return a
+out(par(acct, regions, 12))
+' $(regions) >"$AWSFZ_TMP/acct.json" || return 1
+    if [ -n "${SES_ALL:-}" ]; then
+        jqf -r '.[] | select(._error == null) | [.Region,
+            (if .ProductionAccessEnabled then "production" | green else "sandbox" | orange end),
+            (if .SendingEnabled then "on" else "paused" | red end), (.EnforcementStatus // "-" | if . == "HEALTHY" then green else red end),
+            (.SendQuota.Max24HourSend // 0 | floor | tostring), (.SendQuota.MaxSendRate // 0 | tostring),
+            (.SendQuota.SentLast24Hours // 0 | floor | tostring)] | @tsv' "$AWSFZ_TMP/acct.json" \
+            | table $'REGION\tACCESS\tSENDING\tENFORCEMENT\tQUOTA_24H\tMAX/S\tSENT_24H' | awsfz_page
+        return
+    fi
+    jq -e '.[0]._error' "$AWSFZ_TMP/acct.json" >/dev/null && { warn "$(jq -r '.[0]._error' "$AWSFZ_TMP/acct.json")"; return 1; }
+    {
+        section "SES account · $(awsfz_where)"
+        jqf -r '.[0] | (.SendQuota // {}) as $q | {
+            Access: (if .ProductionAccessEnabled then "production" | green else "sandbox — only verified recipients, 200/day" | orange end),
+            Sending: (if .SendingEnabled then "enabled" | green else "PAUSED" | red end),
+            Enforcement: (.EnforcementStatus // "-" | if . == "HEALTHY" then green else red end),
+            "Quota (24 h)": ($q.Max24HourSend // 0 | floor), "Max send rate": "\($q.MaxSendRate // 0)/s",
+            "Sent last 24 h": "\($q.SentLast24Hours // 0 | floor)  (\(if ($q.Max24HourSend // 0) > 0 then ($q.SentLast24Hours / $q.Max24HourSend * 1000 | floor / 10) else 0 end) % of quota)",
+            "Suppression list": (.SuppressionAttributes.SuppressedReasons // [] | join(" + ") | if . == "" then "off" else . end),
+            "Dedicated IP warm-up": .DedicatedIpAutoWarmupEnabled,
+            VDM: (.VdmAttributes.VdmEnabled // null),
+            "Mail type": (.Details.MailType // null), Website: (.Details.WebsiteURL // null),
+            "Production review": (.Details.ReviewDetails | if . then "\(.Status) (case \(.CaseId // "-"))" else null end)
+          } | with_entries(select(.value != null)) | kv' "$AWSFZ_TMP/acct.json"
+    } | awsfz_page
+}
+
+# --- Sending statistics ---------------------------------------------------------------------------
+stats() {
+    local days="${1:-14}"
+    awsj ses get-send-statistics >"$AWSFZ_TMP/stats.json" || return 1
+    {
+        section "SES sending per day (UTC) · $(awsfz_where) · last $days days"
+        jqf -r --argjson n "$days" '
+          def pct(a; b): if b > 0 then (a / b * 100000 | floor / 1000) else 0 end;
+          def rate(p; review; pause): p as $p | "\($p)%" | if $p >= pause then red elif $p >= review then orange else . end;
+          .SendDataPoints | group_by(.Timestamp[0:10]) | map({day: .[0].Timestamp[0:10],
+              sent: (map(.DeliveryAttempts) | add), b: (map(.Bounces) | add), c: (map(.Complaints) | add), r: (map(.Rejects) | add)})
+          | .[-$n:] | (., [{day: "total", sent: (map(.sent) | add // 0), b: (map(.b) | add // 0), c: (map(.c) | add // 0), r: (map(.r) | add // 0)}])
+          | .[] | [.day, (.sent | tostring), (.b | tostring), rate(pct(.b; .sent); 5; 10), (.c | tostring), rate(pct(.c; .sent); 0.1; 0.5), (.r | tostring)] | @tsv' \
+            "$AWSFZ_TMP/stats.json" | table $'DAY\tATTEMPTS\tBOUNCES\tBOUNCE%\tCOMPLAINTS\tCOMPLAINT%\tREJECTS'
+        echo
+        echo "${C_DIM}  SES reviews an account at 5 % bounces or 0.1 % complaints and may pause sending at 10 % / 0.5 %"
+        echo "  (it judges a longer, representative window, so one bad day reads high here). Suppressed: aws-ses suppressed${C_RST}"
+    } | awsfz_page
+}
+
+# --- Suppression list -------------------------------------------------------------------------------
+src_suppressed() {
+    pyaws '
+c = C("sesv2")
+out(pages(c.list_suppressed_destinations, "SuppressedDestinationSummaries", PageSize=1000))
+' >"$AWSFZ_TMP/supp.json" || return 1
+    jqf -r 'sort_by(.LastUpdateTime) | reverse | .[] | [.EmailAddress, .EmailAddress,
+        (.Reason | if . == "COMPLAINT" then "complaint" | red else "bounce" | orange end), (.LastUpdateTime | d), (.LastUpdateTime | ago)] | @tsv' "$AWSFZ_TMP/supp.json"
+}
+H_SUP=$'ADDRESS\tREASON\tSINCE\tAGO'
+prev_supp() {
+    cached "sd-$1" awsj sesv2 get-suppressed-destination --email-address "$1" \
+        | jqf -r '.SuppressedDestination | {Address: .EmailAddress, Reason, "Last update": (.LastUpdateTime | d),
+            "Message id": .Attributes.MessageId, "Feedback id": .Attributes.FeedbackId} | kv'
+    echo
+    echo "${C_DIM}SES won't send to this address from this account while it is listed. ctrl-x removes it (Tab marks several).${C_RST}"
+}
+unsuppress() {
+    local a n=${#PICK_IDS[@]} ok=0
+    echo; printf '  %s\n' "${PICK_IDS[@]}" | head -20; (( n > 20 )) && echo "  … and $((n - 20)) more"
+    awsfz_confirm "Remove $n address(es) from the suppression list ($(awsfz_where))? SES will send to them again" || return 0
+    for a in "${PICK_IDS[@]}"; do awsj sesv2 delete-suppressed-destination --email-address "$a" >/dev/null && ok=$((ok + 1)); done
+    info "removed $ok of $n"; sleep 1
+    AWSFZ_RELOAD=1 awsfz_rows src_suppressed >/dev/null
+}
+suppressed() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_SUP" src_suppressed; return; fi
+    while awsfz_pick --source src_suppressed --header "$H_SUP" --title "SES suppressed" --preview prev_supp --multi \
+            --expect ctrl-x --keys "enter: details · tab: mark · ctrl-x: remove from the list"; do
+        case "$PICK_KEY" in
+            ctrl-x) unsuppress ;;
+            *) prev_supp "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Configuration sets ----------------------------------------------------------------------------
+src_configsets() {
+    pyaws '
+c = C("sesv2")
+names = pages(c.list_configuration_sets, "ConfigurationSets", PageSize=1000)
+def one(n):
+    d = safe(c.get_configuration_set, ConfigurationSetName=n)
+    d["EventDestinations"] = safe(c.get_configuration_set_event_destinations, ConfigurationSetName=n).get("EventDestinations", [])
+    d["Name"] = n; return d
+out(par(one, names))
+' >"$AWSFZ_TMP/cs.json" || return 1
+    jqf -r '.[] | [.Name, .Name,
+        (if .SendingOptions.SendingEnabled == false then "paused" | red else "on" end),
+        (if .ReputationOptions.ReputationMetricsEnabled then "on" else "off" | dim end),
+        (.SuppressionOptions.SuppressedReasons // null | if . == null then "account" | dim else (join("+") | if . == "" then "none" | orange else . end) end),
+        (.TrackingOptions.CustomRedirectDomain // "-" | cell),
+        (.EventDestinations | map(select(.Enabled)) | map(if .SnsDestination then "sns" elif .CloudWatchDestination then "cloudwatch"
+            elif .KinesisFirehoseDestination then "firehose" elif .EventBridgeDestination then "eventbridge" elif .PinpointDestination then "pinpoint" else "?" end)
+            | unique | join(",") | if . == "" then "none" | dim else . end)] | @tsv' "$AWSFZ_TMP/cs.json" | sort -t$'\t' -k2,2f
+}
+H_CS=$'CONFIG_SET\tSENDING\tREPUTATION\tSUPPRESSION\tTRACKING_DOMAIN\tEVENTS_TO'
+prev_cs() {
+    jqf -r --arg n "$1" '.[] | select(.Name == $n) | {Name, Sending: (.SendingOptions.SendingEnabled // true),
+        "Reputation metrics": (.ReputationOptions.ReputationMetricsEnabled // false),
+        "Last fresh start": (.ReputationOptions.LastFreshStart // null | if . then d else null end),
+        "TLS": (.DeliveryOptions.TlsPolicy // "OPTIONAL"), "Dedicated IP pool": (.DeliveryOptions.SendingPoolName // null),
+        Suppression: (.SuppressionOptions.SuppressedReasons // null | if . == null then "account default" else join(" + ") end),
+        "Tracking domain": (.TrackingOptions.CustomRedirectDomain // null), VDM: (.VdmOptions // null)} | with_entries(select(.value != null)) | kv' "$AWSFZ_TMP/cs.json"
+    section "Event destinations"
+    jq -r --arg n "$1" '.[] | select(.Name == $n) | .EventDestinations | if length == 0 then "  none" else .[] |
+        "  \(if .Enabled then "on " else "off" end)  \(.Name)  → \(.SnsDestination.TopicArn // .CloudWatchDestination // .KinesisFirehoseDestination.DeliveryStreamArn // .EventBridgeDestination.EventBusArn // "?" | if type == "object" then "cloudwatch" else . end)\n       events: \(.MatchingEventTypes | join(", "))" end' "$AWSFZ_TMP/cs.json"
+}
+configsets() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_CS" src_configsets; return; fi
+    while awsfz_pick --source src_configsets --header "$H_CS" --title "SES configuration sets" --preview prev_cs --keys "enter: details"; do
+        prev_cs "$PICK_ID" | awsfz_page
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local args=() a
+    for a in "$@"; do case "$a" in -A) export SES_ALL=1 ;; *) args+=("$a") ;; esac; done
+    set -- "${args[@]}"
+    awsfz_init
+    case "${1:-}" in
+        account|acct|quota|sandbox) account ;;
+        stats|statistics|bounces)   stats "${2:-14}" ;;
+        suppressed|suppression|supp) suppressed ;;
+        configsets|configuration-sets|cs) configsets ;;
+        *) identities "$@" ;;
+    esac
+}
+awsfz_run "$@"

@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# aws-menu — one fzf menu for every aws-* lookup (Alt+a in tmux).
+#
+# Type to search by service or by what you want to know ("instance type",
+# "monthly cost", "guardduty", "reset password", "who owns ip"...).
+#
+#   enter    run it here (esc inside a tool comes back to this menu)
+#   ctrl-w   run it in a new tmux window instead
+#   ctrl-p   switch AWS profile (asp)      ctrl-g   switch region (asr)
+#   esc      close
+#
+# Entries that need input (a user name, an IP...) prompt for it first.
+#-----------------------------------------------------------------------------
+set -o pipefail
+SELF="$(readlink -f "$0")"; BIN="$(dirname "$SELF")"
+export PATH="$BIN:$HOME/bin:$HOME/.local/bin:$PATH"
+. "$BIN/../lib/awsfz.sh"
+
+# label <TAB> keywords <TAB> command (%1 %2 = answers) <TAB> prompts ("Question:=default|...")
+MENU="$(cat <<'EOF'
+EC2 · instances - type, VPC, subnet, AMI, SGs, cost	instance type size vpc subnet ami ip details server host	aws-ec2
+EC2 · instances incl. stopped	all states stopped instance	aws-ec2 -a
+EC2 · connect - ssh / gotoaws (Alt+i picker)	ssh login session ssm gotoaws shell connect	ec2-fzf -w
+EC2 · monthly cost estimate of running instances	price pricing on-demand monthly cost spend	aws-ec2 cost
+EC2 · instance type specs + price	vcpu memory ram price instance type size	aws-ec2 type %1	Instance type (e.g. m6i.large):
+EC2 · EBS volumes	disk volume storage ebs	aws-ec2 volumes
+EC2 · unattached EBS volumes (clean-up)	orphan unused disk volume waste	aws-ec2 volumes -u
+EC2 · Elastic IPs	eip public ip address unused	aws-ec2 eips
+EC2 · AMIs in use / deregistered	ami image golden deprecated	aws-ec2 amis
+VPC · VPCs - subnets, routes, NAT, peering, TGW, endpoints	network vpc route nat igw peering transit gateway endpoint	aws-vpc
+VPC · subnets and free IPs	subnet cidr az free ip	aws-vpc subnets
+VPC · security groups and rules	firewall port sg security group inbound outbound open 0.0.0.0	aws-vpc sg
+VPC · who owns this IP?	ip address lookup eni whois find owner	aws-vpc ip %1	IP address:
+VPC · Site-to-Site VPN tunnels up/down	vpn tunnel ipsec bgp azure on-prem customer gateway down	aws-vpc vpn
+VPC · Transit Gateway - attachments, route tables, routes	tgw transit gateway attachment route table routes	aws-vpc tgw
+VPC · NAT gateways and traffic	nat gateway egress traffic bytes cost	aws-vpc nat
+VPC · VPC endpoints	endpoint privatelink vpce gateway interface	aws-vpc endpoints
+VPC · flow logs (and VPCs without)	flow logs flowlog audit network logging	aws-vpc flowlogs
+VPC · peering connections	peering pcx vpc peer cross account	aws-vpc peering
+ELB · load balancers - listeners, rules, target health	alb nlb elb load balancer listener target health	aws-elb
+ELB · target groups and target health	target group healthy unhealthy	aws-elb tg
+ELB · unused load balancers (clean-up)	idle unused elb waste cost	aws-elb unused
+ECS · clusters > services > tasks, logs, exec	ecs container fargate docker service task exec shell deploy	aws-ecs
+RDS · databases - endpoints, class, backups, events	rds aurora database mysql postgres endpoint	aws-rds
+RDS · snapshots	rds backup snapshot	aws-rds snapshots
+Cost · by service - month to date, forecast, last 2 months	cost bill spend money monthly forecast service	aws-cost
+Cost · daily spend (last 30 days)	daily cost spike trend	aws-cost daily
+Cost · by linked account	account cost organization payer	aws-cost accounts
+Cost · by tag	tag cost allocation project env	aws-cost tag %1	Cost allocation tag key:
+Cost · Savings Plans - this account, expiry + utilisation	savings plan commitment expiry utilization sp	aws-cost sp
+Cost · Savings Plans - ALL accounts (every profile)	savings plan commitment expiry all accounts org multi sp	aws-cost sp -A
+Cost · Reserved instances - this account, every region	ri reservation reserved expiry ec2 rds elasticache opensearch redshift	aws-cost ri
+Cost · Reserved instances - ALL accounts (every profile)	ri reservation reserved expiry all accounts org multi	aws-cost ri -A
+Cost · Budgets - limit, actual, forecast	budget limit overspend alert forecast	aws-cost budgets
+Cost · anomalies (Cost Anomaly Detection)	anomaly spike unexpected cost increase	aws-cost anomalies
+Cost · S3 bucket sizes and storage cost (all classes)	s3 size storage cost bucket glacier	aws-s3 sizes
+CloudTrail · write events, last 24h	audit trail who changed what api calls	aws-trail -w
+CloudTrail · failed / denied calls, last 24h	accessdenied unauthorized error failed	aws-trail -E
+CloudTrail · by user	audit user activity who did	aws-trail -u %1 -H %2	IAM user / role session:|Hours back:=24
+CloudTrail · by event name	event api call deletebucket runinstances	aws-trail -e %1 -H %2	Event name (e.g. DeleteBucket):|Hours back:=72
+CloudTrail · by access key - incident summary (90 days)	compromised leaked access key incident forensics	aws-trail -k %1 -H 2160 -S -o	Access key id (AKIA...):
+CloudTrail · console logins, last 7 days (us-east-1)	console login signin mfa	aws-trail -r us-east-1 -e ConsoleLogin -H 168
+GuardDuty · findings, this region	guardduty threat security finding	aws-guardduty
+GuardDuty · findings, all regions	guardduty threat security finding regions	aws-guardduty -A
+IAM · users - console, MFA, key age, last active	iam user mfa access key password activity	aws-iam
+IAM · reset a console password	reset password login profile locked user account	aws-iam reset
+IAM · stale users (no activity in 90 days)	inactive unused stale old users cleanup	aws-iam stale
+IAM · roles and trust policies	role trust assume policy	aws-iam roles
+Secrets Manager · secrets	secret password credential rotation	aws-secrets
+SSM · Parameter Store	parameter ssm config value	aws-secrets params
+SSM · managed instances - ping, agent version, shell	ssm session manager agent shell connect managed node	aws-ssm
+SSM · patch compliance	patch missing patches compliance reboot	aws-ssm patches
+SSM · Run Command history	run command history output document	aws-ssm commands %1	Hours back:=72
+SSM · Session Manager sessions	session who logged in ssm audit	aws-ssm sessions
+SSM · run a shell command on instances	run command execute script remote	aws-ssm run
+SSM · update the SSM agent	update ssm agent upgrade	aws-ssm update-agent
+S3 · buckets - size, cost, encryption, public access	s3 bucket storage public versioning lifecycle	aws-s3
+CloudWatch Logs · groups - tail, follow	logs log group tail follow	aws-logs
+CloudWatch Logs · search	logs search grep error pattern	aws-logs search %1 -s %2	Filter pattern (e.g. ERROR):|Since:=1h
+Route 53 · zones and records	dns route53 zone record domain	aws-r53
+Route 53 · find a DNS name	dns lookup record name find	aws-r53 find %1	DNS name:
+Route 53 · test what Route 53 answers	dns test answer resolve query record	aws-r53 test %1 %2	DNS name:|Record type:=A
+Route 53 · health checks - status from every checker	health check failover monitor status dns	aws-r53 health
+Route 53 · registered domains - expiry, auto-renew	domain registration expiry renew registrar	aws-r53 domains
+Route 53 · Resolver endpoints and forwarding rules	resolver forward rule inbound outbound endpoint hybrid dns	aws-r53 resolver
+CloudFront · distributions, invalidate cache	cdn cloudfront cache invalidate	aws-cloudfront
+CloudFront · certificates per distribution	cloudfront cert ssl tls expiry acm cdn	aws-cloudfront certs
+CloudFront · Functions and where they're used	cloudfront function edge viewer request	aws-cloudfront functions
+EKS · clusters - version, support end, nodegroups, addons	eks kubernetes k8s cluster version upgrade support nodegroup addon	aws-eks
+EKS · upgrade readiness - version, support, skew, addons behind	eks upgrade extended support eol version skew addon	aws-eks upgrade
+EKS · node groups	eks nodegroup node ami scaling instance	aws-eks nodegroups
+EKS · add kubectl context (kubeconfig)	kubeconfig kubectl context eks login	aws-eks kubeconfig %1	Cluster name:
+Lambda · functions - runtime, memory, triggers, errors	lambda function serverless runtime memory timeout trigger	aws-lambda
+Lambda · deprecated runtimes	lambda runtime deprecated eol python nodejs upgrade	aws-lambda runtimes
+Lambda · functions with errors (24h)	lambda errors throttles failing	aws-lambda errors
+Lambda · tail logs	lambda logs tail	aws-lambda logs %1 -s %2	Function name:|Since:=1h
+ECR · repositories - images, size, scan, lifecycle	ecr docker container image registry repository	aws-ecr
+ECR · image scan findings	ecr cve vulnerability scan image findings	aws-ecr scan %1	REPO:TAG:
+ECR · docker login	ecr docker login registry	aws-ecr login
+Step Functions · state machines and executions	step functions sfn state machine workflow execution	aws-sfn
+Step Functions · failed executions	sfn failed timed out aborted execution	aws-sfn failed %1	Hours back:=24
+EventBridge · rules - schedules, patterns, targets	eventbridge cloudwatch events rule cron schedule pattern target	aws-events
+EventBridge · Scheduler schedules	scheduler schedule cron timer	aws-events schedules
+ACM · certificates - expiry, renewal, in use by	acm certificate cert ssl tls expiry renew https	aws-acm
+ACM · certificates in every region	acm certificate cert ssl all regions	aws-acm -A
+ACM · certificates expiring soon (all regions)	cert ssl tls expiring expiry renew	aws-acm expiring %1	Days ahead:=60
+WAF · web ACLs - rules, what they protect	waf firewall web acl rules managed protect alb cloudfront	aws-waf
+WAF · IP sets	waf ip set allowlist blocklist	aws-waf ipsets
+API Gateway · REST / HTTP APIs - stages, logging, WAF	api gateway apigw rest http websocket stage throttle invoke url	aws-apigw
+API Gateway · custom domains - cert expiry, mappings	api gateway custom domain mapping base path certificate	aws-apigw domains
+DynamoDB · tables - billing, items, size, PITR, TTL, cost	dynamodb ddb table nosql capacity rcu wcu pitr ttl	aws-dynamodb
+DynamoDB · on-demand backups	dynamodb backup table	aws-dynamodb backups
+ElastiCache · Redis / Valkey / Memcached - nodes, endpoints	elasticache redis valkey memcached cache endpoint node	aws-elasticache
+ElastiCache · endpoints	redis memcached endpoint host port	aws-elasticache endpoints
+SQS · queues - depth, oldest message, DLQ	sqs queue messages backlog depth age dlq fifo	aws-sqs
+SQS · dead-letter queues with messages	dlq dead letter failed messages	aws-sqs dlq
+SNS · topics and subscriptions	sns topic notification alert email subscription	aws-sns
+SNS · all subscriptions (pending confirmation)	sns subscription pending confirm email endpoint	aws-sns subs
+SES · sending identities - verified, DKIM, MAIL FROM, DNS check	ses email mail domain identity verify dkim spf dmarc mail from sender	aws-ses
+SES · identities in every region	ses email identity all regions	aws-ses -A
+SES · account - sandbox / production, quota, sending paused, probation	ses email quota limit sandbox production probation shutdown send rate	aws-ses account
+SES · bounces and complaints per day (rates vs thresholds)	ses email bounce complaint reject reputation statistics deliverability	aws-ses stats
+SES · suppression list - remove addresses	ses email suppressed suppression bounce complaint blocked unsuppress remove	aws-ses suppressed
+SES · configuration sets - event destinations, tracking	ses email configuration set event destination tracking reputation	aws-ses configsets
+EFS · file systems - size, cost, mount targets	efs nfs file system mount storage	aws-efs
+OpenSearch · domains - version, storage, health	opensearch elasticsearch elk es domain cluster kibana	aws-opensearch
+KMS · customer keys - rotation, deletion, policy	kms key encryption cmk alias rotation	aws-kms
+KMS · all keys incl. AWS-managed	kms aws managed key alias	aws-kms all
+Backup · jobs, last 24h	backup aws backup job failed snapshot	aws-backup jobs %1	Hours back:=24
+Backup · failed jobs (7 days)	backup failed error expired aborted	aws-backup failed %1	Hours back:=168
+Backup · plans, rules and selections	backup plan schedule retention rule	aws-backup plans
+Backup · vaults and recovery points	backup vault recovery point restore lock	aws-backup vaults
+Backup · copy / restore jobs	backup copy cross-region restore	aws-backup restore %1	Hours back:=168
+Security · audit - root MFA, old keys, public S3, open SGs, IMDSv1	audit posture cis compliance check mfa root public open security best practice	aws-audit
+Security · audit, every region	audit posture all regions	aws-audit -A
+Security · findings - Security Hub, Access Analyzer, Config, Inspector	security hub findings inspector cve vulnerability config compliance access analyzer	aws-security
+Security · Inspector vulnerabilities (CRITICAL/HIGH)	inspector cve vulnerability patch package	aws-security inspector
+Security · Config non-compliant rules	config compliance noncompliant rule	aws-security config
+ASG · Auto Scaling groups - capacity, instances, activities	asg autoscaling scaling group desired capacity launch template	aws-asg
+ASG · scaling activities	scaling activity history failed launch	aws-asg activities
+CloudWatch · alarms - firing first, actions, targets	alarm alarms cloudwatch alert monitoring sns firing	aws-alarms
+CloudWatch · alarms in ALARM now	alarm firing alert breach	aws-alarms -a
+CloudWatch · alarms with no data	insufficient data nodata alarm broken	aws-alarms nodata
+CloudWatch · alarms that notify nobody	alarm no actions silent sns missing	aws-alarms noactions
+CloudWatch · alarm history (went into ALARM)	alarm history flapping incidents	aws-alarms history %1	Hours back:=24
+CloudFormation · stacks - status, drift, outputs, events	cloudformation cfn stack template outputs parameters events	aws-cfn
+CloudFormation · failed / rollback stacks	cfn failed rollback stuck stack	aws-cfn failed
+CloudFormation · exports (ImportValue)	cfn export import value outputs	aws-cfn exports
+Health · scheduled maintenance, retirements, AWS events	health maintenance retirement scheduled reboot events outage	aws-health
+Health · scheduled maintenance, all regions	health maintenance retirement all regions	aws-health -A
+Health · service quotas vs usage	quota limit service quotas vcpu eip vpc usage	aws-health quotas
+Health · Trusted Advisor checks	trusted advisor checks recommendations	aws-health advisor
+Rightsize · EC2 over/under-provisioned (Compute Optimizer)	rightsizing compute optimizer oversized downsize savings instance	aws-rightsize
+Rightsize · everything by savings - EC2, EBS, RDS, Lambda, ECS, idle	rightsize savings optimize waste all	aws-rightsize all -n
+Rightsize · idle resources	idle unused waste delete savings	aws-rightsize idle
+Rightsize · EBS volumes	ebs volume gp2 gp3 iops rightsize	aws-rightsize ebs
+Rightsize · Lambda memory	lambda memory rightsize	aws-rightsize lambda
+Rightsize · RDS instance class / storage	rds database rightsize aurora iopt	aws-rightsize rds
+Account · who am I	identity account id alias whoami	aws-whoami
+Account · all profiles - account ids, working credentials	profiles accounts sso expired check	aws-whoami accounts
+Account · AWS Support plan per profile	support business enterprise plan	aws-whoami support
+EOF
+)"
+
+run_entry() {  # line [newwin]
+    local cmd prompts args=() w ans
+    cmd="$(cut -f3 <<<"$1")"; prompts="$(cut -f4 <<<"$1")"
+    declare -a answers=()
+    if [ -n "$prompts" ]; then
+        IFS='|' read -r -a plist <<<"$prompts"
+        for p in "${plist[@]}"; do
+            local q="$p" def=""
+            [[ "$p" == *:=* ]] && { q="${p%%:=*}:"; def="${p#*:=}"; }
+            ans="$(awsfz_ask "$q" "$def")" || return 0
+            [ -n "$ans" ] || return 0
+            answers+=("$ans")
+        done
+    fi
+    read -r -a words <<<"$cmd"
+    for w in "${words[@]}"; do
+        case "$w" in %[1-9]) args+=("${answers[${w#%} - 1]}") ;; *) args+=("$w") ;; esac
+    done
+    if [ -n "${2:-}" ] && [ -n "${TMUX:-}" ]; then
+        awsfz_window "aws:${args[0]#aws-}" "${args[@]}"
+        return
+    fi
+    clear
+    printf '%s› %s%s\n' "$C_PUR" "${args[*]}" "$C_RST" >&2
+    "${args[@]}"; local rc=$?
+    [ $rc -ne 0 ] && [ $rc -ne 130 ] && awsfz_pause
+}
+
+switch_profile() {
+    # shellcheck disable=SC1091
+    . "$HOME/asp_fzf_tmux.sh" >/dev/null 2>&1
+    case "$1" in
+        profile) asp >/dev/null ;;
+        region) asr >/dev/null ;;
+    esac
+    update_tmux_status 2>/dev/null
+}
+
+main() {
+    case "${1:-}" in -h|--help) awsfz_usage; exit 0 ;; esac
+    command -v fzf >/dev/null || die "fzf is not installed"
+    # pick up what asp/asr published to tmux
+    if [ -n "${TMUX:-}" ]; then
+        [ -z "${AWS_PROFILE:-}" ] && AWS_PROFILE="$(tmux_env AWS_PROFILE_STATUS)"
+        [ -z "${AWS_REGION:-}" ] && AWS_REGION="$(tmux_env AWS_REGION_STATUS)"
+        export AWS_PROFILE AWS_REGION AWS_DEFAULT_REGION="${AWS_REGION:-}"
+    fi
+    [ -n "${AWS_PROFILE:-}" ] || switch_profile profile
+    local q="" out key line
+    while :; do
+        out="$(awk -F'\t' -v D="$C_DIM" -v Z="$C_RST" -v P="$C_PINK" '{
+                  split($1, a, " · "); printf "%s\t%s\t%s\t%s\t%s%-17s%s %-60s %s%s%s\n", $1, $2, $3, $4, P, a[1], Z, a[2], D, $2, Z }' <<<"$MENU" \
+            | fzf --ansi --reverse --border=rounded --height=100% --info=inline-right \
+                --delimiter=$'\t' --with-nth=5 --tiebreak=index \
+                --print-query --query="$q" \
+                --border-label=" AWS · ${AWS_PROFILE:-no profile} · ${AWS_REGION:-no region} " --border-label-pos=3 \
+                --prompt="aws > " \
+                --header="${C_DIM}enter: run · ctrl-w: new window · ctrl-p: profile · ctrl-g: region · esc: close${C_RST}" \
+                --expect=ctrl-w,ctrl-p,ctrl-g)" || exit 0
+        q="$(sed -n 1p <<<"$out")"; key="$(sed -n 2p <<<"$out")"; line="$(sed -n 3p <<<"$out")"
+        case "$key" in
+            ctrl-p) switch_profile profile; continue ;;
+            ctrl-g) switch_profile region; continue ;;
+        esac
+        [ -n "$line" ] || continue
+        run_entry "$line" "$([ "$key" = ctrl-w ] && echo 1)"
+    done
+}
+main "$@"

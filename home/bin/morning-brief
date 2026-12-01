@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# morning-brief — what happened while you were away, in one list. No AI unless you ask.
+#
+#   morning-brief [-s SINCE] [-p]          (Alt+B, Alt+m B)
+#     -s SINCE   start: 14h, "yesterday 18:00", any `date -d`; default the time of your last
+#                shift note (~/shift-notes), else 18:00 yesterday
+#     -p         print it and exit
+#
+# Sections (each only when that tool has a login; read-only, gathered in parallel):
+#   Zabbix        open now (worst first), and what started / resolved since
+#   incident.io   active incidents, and updates since
+#   Kubernetes    production pods failing now (k8s-health)
+#   Jira          issues assigned to you, you reported or watch that others changed (+ new ones)
+#   Confluence    pages you watch that others edited
+#   Jenkins       builds that failed since
+#   Claude        windows waiting for you; the open items of your last shift note
+#   Your setup    tm-doctor's problems: expired logins, files others can read, old keys
+# Keys: Enter open the item (jira-fzf, confluence-fzf, Zabbix, incident, k8s-fzf, Jenkins log,
+#       the Claude window, the note, the full tm-doctor report) · C-y copy link · A-c ✻ Claude: triage it (what needs you
+#       first, which alerts belong together, what last shift left open) · C-u refresh · Esc quit
+set -u
+self=$(readlink -f "$0")
+BIN=${self%/*}
+NOTES=$HOME/shift-notes
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_YEL:=$'\e[33m'}" "${C_ORG:=$'\e[33m'}" "${C_GRN:=$'\e[32m'}" "${C_DIM:=$'\e[2m'}" "${C_CYN:=$'\e[36m'}" "${C_PUR:=$'\e[35m'}" "${C_BOLD:=$'\e[1m'}" "${C_OFF:=$'\e[0m'}"
+die() { echo "morning-brief: $*" >&2; exit 1; }
+
+last_note() { ls -t "$NOTES"/*.md 2>/dev/null | head -1; }
+
+since_default() {
+  local n; n=$(last_note)
+  if [[ -n $n ]]; then stat -c %Y "$n"; else date -d 'yesterday 18:00' +%s; fi
+}
+
+#--------------------------------------------------------------------------
+# sources → rows: section<TAB>sortkey<TAB>kind<TAB>ref<TAB>text
+#--------------------------------------------------------------------------
+src_zabbix() {
+  "$BIN/zabbix-fzf" _summary | awk -F'\t' -v OFS='\t' '
+    BEGIN { split("N/C INFO WARNING AVERAGE HIGH DISASTER", n, " ") }
+    { print "zabbix", 9 - $2, "zbx", $1, n[$2 + 1] " " $4 " — " $5 ($3 == "1" ? " ✔acked" : "") }'
+  "$BIN/zabbix-fzf" _events "$SINCE" "$NOW" | awk -F'\t' -v OFS='\t' '
+    $3 ~ /^resolved/ { r++; next } $3 ~ /^ack on/ { next } { s++ }
+    END { print "zabbix", 99, "note", "", "since then: " s + 0 " problems started, " r + 0 " resolved" }'
+}
+
+src_incident() {
+  "$BIN/incident-fzf" _summary | awk -F'\t' -v OFS='\t' '{print "incident", 1, "inc", $1, $2 " [" $3 " · " $4 "] " $5}'
+  "$BIN/incident-fzf" _events "$SINCE" "$NOW" | awk -F'\t' -v OFS='\t' '{print "incident", 2, "url", $4, "  " $3}'
+}
+
+src_k8s() {
+  "$BIN/k8s-health" refresh >/dev/null 2>&1
+  "$BIN/k8s-health" show | awk -v OFS='\t' 'NR == 1 { next } { pod = $3; sub(/^ +/, ""); print "k8s", 1, "pod", pod, $0 }'
+}
+
+src_jira()       { "$BIN/jira-fzf" _brief "$SINCE" | awk -F'\t' -v OFS='\t' '{o = $2 == "assigned" ? 1 : $2 == "mentioned" ? 2 : $2 == "reported" ? 3 : 4; print "jira", o, "jira", $4, $2 ": " $3}'; }
+src_confluence() { "$BIN/confluence-fzf" _brief "$SINCE" | awk -F'\t' -v OFS='\t' '{print "confluence", 1, "page", $4, $3}'; }
+src_jenkins()    { "$BIN/jenkins-fzf" _events "$SINCE" "$NOW" | awk -F'\t' -v OFS='\t' '$3 ~ / (FAILURE|UNSTABLE|ABORTED) / { split($3, f, " #"); job = f[1]; split(f[2], g, " "); n[job]++; if (!(job in last) || $1 > t[job]) { t[job] = $1; last[job] = "#" g[1] " " g[2]; u[job] = $4 } } END { for (k in n) print "jenkins", 1, "build", u[k], k " — last " last[k] (n[k] > 1 ? ", " n[k] " failed since" : "") }' | sort; }
+
+src_claude() {
+  "$BIN/claude-waiting" 2>/dev/null | awk -v OFS='\t' '{print "claude", 1, "claude", "", $0}'
+  local n; n=$(last_note)
+  [[ -n $n ]] || return 0
+  printf 'claude\t2\tnote\t%s\tlast shift note: %s\n' "$n" "${n/#$HOME/\~}"
+  awk '/^#+ .*([Oo]pen|[Ww]atch|[Nn]ext)/ {on = 1; next} /^#/ {on = 0} on && /^ *[-*] / {sub(/^ *[-*] /, ""); print}' "$n" |
+    head -8 | awk -v OFS='\t' -v f="$n" '{print "claude", 3, "note", f, "  open: " $0}'
+}
+
+# your own setup (tm-doctor): expired logins, open key files… — problems only
+src_setup() { "$BIN/tm-doctor" -q | awk -v OFS='\t' '{print "setup", ($1 == "✖" ? 1 : 2), "doctor", "", $0}'; }
+
+SECTIONS=(incident zabbix k8s jira confluence jenkins claude setup)
+declare -A TITLE=([zabbix]="Zabbix — open now" [incident]="incident.io" [k8s]="Kubernetes — failing now"
+  [jira]="Jira — changed by others" [confluence]="Confluence — pages you watch" [jenkins]="Jenkins — failed builds"
+  [claude]="Claude and last shift" [setup]="Your setup — tm-doctor")
+
+gather() {
+  local s
+  for s in "${SECTIONS[@]}"; do
+    ( { timeout 90 bash -c "$(declare -f "src_$s"); BIN='$BIN' SINCE=$SINCE NOW=$NOW NOTES='$NOTES'; $(declare -f last_note); src_$s"; } </dev/null >"$W/$s.out" 2>"$W/$s.err"; echo $? >"$W/$s.rc" ) &
+  done
+  wait
+}
+
+rows() {   # → kind<TAB>ref<TAB>display
+  local s rc n col
+  for s in "${SECTIONS[@]}"; do
+    rc=$(cat "$W/$s.rc" 2>/dev/null || echo 1); n=$(grep -c . "$W/$s.out" 2>/dev/null)
+    if [[ $rc != 0 && $n == 0 ]]; then
+      printf 'head\t\t%s%s%s  %sskipped: %s%s\n' "$C_BOLD" "${TITLE[$s]}" "$C_OFF" "$C_DIM" "$(sed 's/^[a-z-]*: //' "$W/$s.err" | grep -m1 . | cut -c1-70 || echo 'no login')" "$C_OFF"
+      continue
+    fi
+    printf 'head\t\t%s%s%s  %s(%s)%s\n' "$C_BOLD" "${TITLE[$s]}" "$C_OFF" "$C_DIM" "$n" "$C_OFF"
+    (( n )) || { printf 'none\t\t  %snothing%s\n' "$C_DIM" "$C_OFF"; continue; }
+    sort -t$'\t' -k2,2n -s "$W/$s.out" | awk -F'\t' -v OFS='\t' -v red="$C_RED" -v yel="$C_YEL" -v org="$C_ORG" -v grn="$C_GRN" -v dim="$C_DIM" -v off="$C_OFF" '
+      { t = $5; c = ""
+        if (t ~ /^(DISASTER|HIGH)|Critical|FAILURE|✖|Failed|failing/) c = red
+        else if (t ~ /^AVERAGE|^WARNING|UNSTABLE|triage|waiting|^⚠/) c = yel
+        else if ($3 == "note" && t !~ /^  open/) c = dim
+        print $3, $4, "  " c t off }'
+  done
+}
+
+plain() {
+  echo "# Morning brief — since $(date -d "@$SINCE" '+%a %H:%M') ($(date -u -d "@$SINCE" '+%H:%M') UTC) → $(date '+%H:%M')"
+  rows | cut -f3 | sed 's/\x1b\[[0-9;]*m//g'
+}
+
+open_item() {   # kind ref
+  case $1 in
+    jira)   "$BIN/jira-fzf" "$2" ;;
+    page)   "$BIN/confluence-fzf" "$2" ;;
+    zbx)    "$BIN/zabbix-fzf" ;;
+    inc)    "$BIN/incident-fzf" ;;
+    url)    [[ -n $2 ]] && { tmux set-buffer -w -- "$2" 2>/dev/null; echo "copied $2"; sleep 1; } ;;
+    pod)    "$BIN/k8s-fzf" -p ;;
+    build)  "$BIN/jenkins-fzf" follow "$2" ;;
+    claude) "$BIN/claude-waiting" next "$(tmux display -p '#{client_name}' 2>/dev/null)" ;;
+    note)   [[ -r $2 ]] && less "$2" ;;
+    doctor) clear; "$BIN/tm-doctor"; read -rsn1 -p $'\npress a key' </dev/tty ;;
+  esac
+}
+
+ask_claude() {
+  plain >"$W/brief.md"
+  local n; n=$(last_note)
+  "$BIN/claude-ask" -k shift -n "brief $(date +%a\ %d)" -d "${NOTES}" -f "$W/brief.md" \
+    "This is my morning brief (what changed since $(date -d "@$SINCE" '+%a %H:%M')). Triage it for me: 1) what needs me first and why, 2) which alerts and incidents belong together (one cause, many symptoms), 3) what my last shift note${n:+ ($n)} left open and whether it is still open, 4) a short to-do list in order. Check details with the read-only tools (Zabbix, Loki, k8s-metrics, Jira, Confluence) where it matters. Keep it short. Do not post, acknowledge or change anything."
+}
+
+#--------------------------------------------------------------------------
+case "${1:-}" in _rows) W=$2; rows; exit ;; esac
+since_arg="" PRINT=0
+while getopts 's:ph' o; do
+  case $o in s) since_arg=$OPTARG ;; p) PRINT=1 ;; *) sed -n '2,20p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+done
+if [[ -z $since_arg ]]; then SINCE=$(since_default)
+else case $since_arg in
+  *[0-9]h) SINCE=$(date -d "-${since_arg%h} hours" +%s) ;;
+  *[0-9]m) SINCE=$(date -d "-${since_arg%m} minutes" +%s) ;;
+  *)       SINCE=$(date -d "$since_arg" +%s 2>/dev/null) || die "cannot read the time '$since_arg'" ;;
+esac; fi
+NOW=$(date +%s)
+(( NOW - SINCE > 3 * 86400 )) && SINCE=$(( NOW - 3 * 86400 ))   # a note from last week: cap at 3 days
+W=${XDG_RUNTIME_DIR:-$HOME/.cache}/morning-brief.$$
+mkdir -p -m 700 "$W"
+trap 'find "$W" -mindepth 1 -delete 2>/dev/null; rmdir "$W" 2>/dev/null' EXIT
+
+[[ -t 2 ]] && printf '%sGathering since %s…%s\n' "$C_BOLD" "$(date -d "@$SINCE" '+%a %H:%M')" "$C_OFF" >&2
+gather
+if (( PRINT )); then plain; exit 0; fi
+
+while :; do
+  out=$(rows | fzf --reverse --no-sort --ansi --color "$FZF_COLORS" -d $'\t' --with-nth 3 \
+    --prompt " brief ❯ " --header "since $(date -d "@$SINCE" '+%a %H:%M') ($(date -u -d "@$SINCE" '+%H:%M') UTC)
+Enter open · C-y copy link · A-c ✻ Claude: triage · C-u refresh · Esc quit" \
+    --bind 'ctrl-y:execute-silent(tmux set-buffer -w -- {2})' \
+    --expect=enter,alt-c,ctrl-u) || exit 0
+  key=$(sed -n 1p <<<"$out"); IFS=$'\t' read -r kind ref _ < <(sed -n 2p <<<"$out")
+  case $key in
+    alt-c)  ask_claude; exit 0 ;;
+    ctrl-u) NOW=$(date +%s); gather ;;
+    *)      [[ -n ${kind:-} && $kind != head && $kind != none ]] && open_item "$kind" "$ref" ;;
+  esac
+done

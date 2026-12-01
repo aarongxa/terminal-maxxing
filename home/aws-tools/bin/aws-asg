@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# aws-asg — EC2 Auto Scaling groups: capacity, launch template, health,
+#           instances, scaling activities, policies and schedules.
+#
+# Usage:
+#   aws-asg [filter]            ASG picker
+#   aws-asg activities [ASG]    scaling activities (all groups, or one), newest first
+#
+# Picker: enter full report · ctrl-a activities · ctrl-y copy name
+#         ctrl-s set desired capacity (asks, then confirms)
+#         ctrl-i start an instance refresh (type the name to confirm)
+# Launch configurations are flagged "LC (legacy)": AWS is retiring them.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+asg_json() {
+    [ -s "$AWSFZ_TMP/asg.json" ] && [ -z "${AWSFZ_RELOAD:-}" ] && { cat "$AWSFZ_TMP/asg.json"; return; }
+    awsj autoscaling describe-auto-scaling-groups >"$AWSFZ_TMP/asg.json.part" || return 1
+    mv "$AWSFZ_TMP/asg.json.part" "$AWSFZ_TMP/asg.json"; cat "$AWSFZ_TMP/asg.json"
+}
+
+src_asgs() {
+    asg_json >/dev/null || return 1
+    jqf -r '.AutoScalingGroups[] | . as $g
+      | ([.Instances[] | select(.LifecycleState == "InService")] | length) as $in
+      | [.AutoScalingGroupName, .AutoScalingGroupName,
+         "\(.MinSize)/\(.DesiredCapacity)/\(.MaxSize)",
+         ("\($in)/\(.Instances | length)" | if $in < $g.DesiredCapacity then orange else . end),
+         (if .LaunchTemplate then "LT \(.LaunchTemplate.LaunchTemplateName):\(.LaunchTemplate.Version)"
+          elif .MixedInstancesPolicy then "LT \(.MixedInstancesPolicy.LaunchTemplate.LaunchTemplateSpecification.LaunchTemplateName) (mixed)"
+          elif .LaunchConfigurationName then "LC (legacy) \(.LaunchConfigurationName)" | orange else "-" end),
+         .HealthCheckType,
+         (.AvailabilityZones | map(.[-1:]) | join(",")),
+         ((.TargetGroupARNs // []) | length | tostring),
+         ((.SuspendedProcesses // []) | if length > 0 then "\(length) suspended" | red else "-" end),
+         (.Status // "-" | cell)] | @tsv' "$AWSFZ_TMP/asg.json" | sort -t$'\t' -k2,2f
+}
+H_ASG=$'NAME\tMIN/DES/MAX\tIN_SVC\tLAUNCH\tHEALTH\tAZS\tTGS\tSUSPENDED\tSTATUS'
+
+asg() { jq --arg n "$1" '.AutoScalingGroups[] | select(.AutoScalingGroupName == $n)' "$AWSFZ_TMP/asg.json"; }
+
+activities_json() {  # [asg] [max]
+    local a=()
+    [ -n "${1:-}" ] && a=(--auto-scaling-group-name "$1")
+    awsj autoscaling describe-scaling-activities "${a[@]}" --max-items "${2:-10}"
+}
+JQ_ACT='.Activities[] | "\(.StartTime | d | dim)  \(.StatusCode | if . == "Successful" then green elif (. == "Failed" or . == "Cancelled") then red else orange end)  \(.AutoScalingGroupName | pink)  \(.Description)\(if .StatusMessage then "\n      " + (.StatusMessage | red) else "" end)"'
+
+prev_asg() {
+    local n="$1" t="$AWSFZ_TMP/p.$$"
+    [ -s "$AWSFZ_TMP/asg.json" ] || asg_json >/dev/null
+    # parallel detail calls
+    activities_json "$n" 10 >"$t.act" 2>/dev/null &
+    awsj autoscaling describe-policies --auto-scaling-group-name "$n" >"$t.pol" 2>/dev/null &
+    awsj autoscaling describe-scheduled-actions --auto-scaling-group-name "$n" >"$t.sch" 2>/dev/null &
+    awsj autoscaling describe-instance-refreshes --auto-scaling-group-name "$n" --max-records 1 >"$t.ref" 2>/dev/null &
+    wait
+    asg "$n" | jqf -r '{Group: .AutoScalingGroupName, "Min/Desired/Max": "\(.MinSize)/\(.DesiredCapacity)/\(.MaxSize)",
+        Launch: (.LaunchTemplate // .MixedInstancesPolicy.LaunchTemplate.LaunchTemplateSpecification
+                 | if . then "\(.LaunchTemplateName) (\(.LaunchTemplateId)) version \(.Version // "$Default")" else null end),
+        LaunchConfig: (.LaunchConfigurationName | if . then "\(.) - legacy, migrate to a launch template" else null end),
+        MixedTypes: (.MixedInstancesPolicy.LaunchTemplate.Overrides // null | if . then map(.InstanceType) else null end),
+        Health: "\(.HealthCheckType), grace \(.HealthCheckGracePeriod)s",
+        AZs: .AvailabilityZones, Subnets: (.VPCZoneIdentifier | split(",")),
+        TargetGroups: ((.TargetGroupARNs // []) | map(split("/")[1])), LoadBalancers: .LoadBalancerNames,
+        Suspended: ((.SuspendedProcesses // []) | map(.ProcessName)), Cooldown: .DefaultCooldown,
+        Termination: .TerminationPolicies, Protected: .NewInstancesProtectedFromScaleIn,
+        Created: (.CreatedTime | d), Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | with_entries(select(.value != null and .value != [])) | kv'
+    jqf -r '.InstanceRefreshes[0] // empty | "\n\("instance refresh" | cyan)  \(.Status | st) \(.PercentageComplete // 0)% started \(.StartTime | d)\(if .StatusReason then " - " + .StatusReason else "" end)"' "$t.ref" 2>/dev/null
+    section "Instances"
+    asg "$n" | jqf -r '.Instances | if length == 0 then "  none" else .[] |
+        "  \(.InstanceId)  \(.LifecycleState | st)  \(.HealthStatus | st)  \(.InstanceType // "-")  \(.AvailabilityZone)\(if .ProtectedFromScaleIn then "  protected" else "" end)" end'
+    section "Last scaling activities"
+    jqf -r "$JQ_ACT" "$t.act" 2>/dev/null | sed 's/^/  /'
+    section "Scaling policies"
+    jqf -r '.ScalingPolicies | if length == 0 then "  none" else .[] |
+        "  \(.PolicyName | pink)  \(.PolicyType)  \(.TargetTrackingConfiguration | if . then "target \(.PredefinedMetricSpecification.PredefinedMetricType // .CustomizedMetricSpecification.MetricName) = \(.TargetValue)" else "" end)\(.ScalingAdjustment // "" | tostring)" end' "$t.pol" 2>/dev/null
+    section "Scheduled actions"
+    jqf -r '.ScheduledUpdateGroupActions | if length == 0 then "  none" else .[] |
+        "  \(.ScheduledActionName | pink)  \(.Recurrence // (.StartTime | d))  min=\(.MinSize // "-") desired=\(.DesiredCapacity // "-") max=\(.MaxSize // "-")" end' "$t.sch" 2>/dev/null
+    rm -f "$t".*
+}
+
+activities() {  # [asg]
+    { printf '%sScaling activities%s · %s%s\n\n' "$C_PINK$C_B" "${1:+ · $1}" "$(awsfz_where)" "$C_RST"
+      activities_json "${1:-}" 100 | jqf -r "$JQ_ACT"; } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+set_desired() {
+    local n="$1" min max cur v
+    read -r min cur max < <(asg "$n" | jq -r '"\(.MinSize) \(.DesiredCapacity) \(.MaxSize)"')
+    v="$(awsfz_ask "Desired capacity for $n ($min..$max, now $cur):" "$cur")" || return
+    [[ "$v" =~ ^[0-9]+$ ]] && [ "$v" -ge "$min" ] && [ "$v" -le "$max" ] || { warn "must be a number between $min and $max"; awsfz_pause; return; }
+    [ "$v" = "$cur" ] && return
+    awsfz_confirm "Set desired capacity of $n from $cur to $v?" || return
+    awsj autoscaling set-desired-capacity --auto-scaling-group-name "$n" --desired-capacity "$v" >/dev/null && ok "desired capacity of $n is now $v"
+    AWSFZ_RELOAD=1 asg_json >/dev/null; awsfz_rows src_asgs >/dev/null; awsfz_pause
+}
+
+refresh() {
+    local n="$1"
+    awsfz_confirm_typed "Start an instance refresh of $n: every instance is replaced (rolling, min healthy 90%)." "$n" || { awsfz_pause; return; }
+    awsj autoscaling start-instance-refresh --auto-scaling-group-name "$n" --preferences MinHealthyPercentage=90 \
+        | jq -r '"refresh id: \(.InstanceRefreshId)"' && ok "instance refresh started (progress shows in the preview)"
+    awsfz_pause
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        act|activity|activities) activities "${2:-}"; exit ;;
+    esac
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_ASG" src_asgs; exit; fi
+    while awsfz_pick --source src_asgs --header "$H_ASG" --title "Auto Scaling" --preview prev_asg \
+            --expect ctrl-a,ctrl-s,ctrl-i \
+            --keys "enter: report · ctrl-a: activities · ctrl-s: set desired · ctrl-i: instance refresh"; do
+        case "$PICK_KEY" in
+            ctrl-a) activities "$PICK_ID" ;;
+            ctrl-s) set_desired "$PICK_ID" ;;
+            ctrl-i) refresh "$PICK_ID" ;;
+            *) prev_asg "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+awsfz_run "$@"

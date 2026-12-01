@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# aws-efs — EFS file systems: size by storage class, ~monthly cost, modes,
+#           encryption, mount targets, access points, lifecycle, backups.
+#
+# Usage:
+#   aws-efs [filter]   file system picker (preview: mount targets per AZ with
+#                      IPs, access points, lifecycle, backup policy)
+#
+# Picker: enter full report · ctrl-y copy the mount DNS name
+# Cost is approximate (us-east-1): Standard $0.30, IA $0.016, Archive $0.008
+# per GB-month; access/throughput charges are not included.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# boto3: the five per-file-system lookups in one process (aws-cli costs ~1s CPU each)
+PYPRE='
+import boto3, json, os, sys
+from concurrent.futures import ThreadPoolExecutor
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+COST='((.SizeInBytes.ValueInStandard // .SizeInBytes.Value // 0) * 0.30 + (.SizeInBytes.ValueInIA // 0) * 0.016 + (.SizeInBytes.ValueInArchive // 0) * 0.008) / 1073741824'
+
+src_fs() {
+    awsj efs describe-file-systems >"$AWSFZ_TMP/fs.json" || return 1
+    jqf -r '.FileSystems[] | [.FileSystemId, .FileSystemId, (.Name // "-" | cell), (.LifeCycleState | st),
+        (.SizeInBytes.Value | hb), (.SizeInBytes.ValueInStandard // 0 | hb), (.SizeInBytes.ValueInIA // 0 | hb), (.SizeInBytes.ValueInArchive // 0 | hb),
+        (.PerformanceMode | sub("generalPurpose"; "general") | sub("maxIO"; "max-io")),
+        (.ThroughputMode + (if .ProvisionedThroughputInMibps then " \(.ProvisionedThroughputInMibps)MiB/s" else "" end)),
+        (if .Encrypted then "yes" else "no" | orange end), (.NumberOfMountTargets | tostring),
+        ("$" + ('"$COST"' | money)), ((.SizeInBytes.Value // 0) | tostring)] | @tsv' "$AWSFZ_TMP/fs.json" \
+      | sort -t$'\t' -k14,14nr | cut -f1-13
+}
+H_FS=$'FS_ID\tNAME\tSTATE\tSIZE\tSTANDARD\tIA\tARCHIVE\tPERF\tTHROUGHPUT\tENCRYPTED\tMOUNTS\t~$/MONTH'
+
+fsj() {
+    [ -s "$AWSFZ_TMP/fs.json" ] || awsj efs describe-file-systems >"$AWSFZ_TMP/fs.json"
+    jq --arg id "$1" '.FileSystems[] | select(.FileSystemId == $id)' "$AWSFZ_TMP/fs.json"
+}
+dns_of() { printf '%s.efs.%s.amazonaws.com' "$1" "$AWS_REGION"; }
+
+prev_fs() {
+    local id="$1" d="$AWSFZ_TMP/fs-$1"
+    mkdir -p "$d"
+    [ -s "$d/x.json" ] || pyaws '
+efs, f = C("efs"), sys.argv[1]
+calls = {"mt": efs.describe_mount_targets, "ap": efs.describe_access_points, "lc": efs.describe_lifecycle_configuration,
+         "bp": efs.describe_backup_policy, "rp": efs.describe_replication_configurations}
+out({k: safe(fn, FileSystemId=f) for k, fn in calls.items()})   # sequential: EFS throttles parallel calls
+' "$id" >"$d/x.json"
+    fsj "$id" | jqf -r --arg dns "$(dns_of "$id")" '{FileSystem: .FileSystemId, Name, State: (.LifeCycleState | st), DNS: $dns,
+        Size: "\(.SizeInBytes.Value | hb) (standard \(.SizeInBytes.ValueInStandard // 0 | hb), IA \(.SizeInBytes.ValueInIA // 0 | hb), archive \(.SizeInBytes.ValueInArchive // 0 | hb))",
+        "SizeMeasured": (.SizeInBytes.Timestamp | d), "~Storage $/month": ("$" + ('"$COST"' | money)),
+        Performance: .PerformanceMode, Throughput: (.ThroughputMode + (if .ProvisionedThroughputInMibps then " \(.ProvisionedThroughputInMibps) MiB/s" else "" end)),
+        Encrypted, KmsKey: .KmsKeyId, AZ: (.AvailabilityZoneName // "regional (multi-AZ)"),
+        ReplicationProtection: .FileSystemProtection.ReplicationOverwriteProtection, Created: (.CreationTime | d),
+        Tags: ((.Tags // []) | map(select(.Key != "Name") | {(.Key): .Value}) | add)} | kv'
+    section "Mount targets"
+    jqf -r '.mt.MountTargets // [] | if length == 0 then "  none" else (sort_by(.AvailabilityZoneName)[] | "  \(.AvailabilityZoneName | cyan)  \(.IpAddress)  \(.SubnetId)  \(.LifeCycleState | st)  \(.MountTargetId)") end' "$d/x.json" 2>/dev/null
+    section "Access points"
+    jqf -r '.ap.AccessPoints // [] | if length == 0 then "  none" else (.[] | "  \(.AccessPointId | cyan)  \(.Name // "-")  path \(.RootDirectory.Path // "/")  uid/gid \(.PosixUser.Uid // "-")/\(.PosixUser.Gid // "-")  \(.LifeCycleState | st)") end' "$d/x.json" 2>/dev/null
+    section "Lifecycle / backup / replication"
+    jqf -r '[.lc.LifecyclePolicies[]? | to_entries[] | "\(.key)=\(.value)"] | "  lifecycle: " + (if length == 0 then "none" else join(", ") end)' "$d/x.json" 2>/dev/null
+    jqf -r '"  automatic backups: " + (.bp.BackupPolicy.Status // "unknown" | if . == "ENABLED" then green else orange end)' "$d/x.json" 2>/dev/null
+    jqf -r '.rp.Replications // [] | if length == 0 then "  replication: none" else (.[] | .Destinations[] | "  replication: -> \(.Region) \(.FileSystemId) \(.Status | st) last sync \(.LastReplicatedTimestamp | d)") end' "$d/x.json" 2>/dev/null
+    printf '\n%smount: sudo mount -t efs -o tls %s:/ /mnt/efs   (or nfs4 %s:/)%s\n' "$C_DIM" "$id" "$(dns_of "$id")" "$C_RST"
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_FS" src_fs; exit; fi
+    while awsfz_pick --source src_fs --header "$H_FS" --title EFS --preview prev_fs --copy dns_of \
+            --keys "enter: report · ctrl-y: copy DNS name"; do
+        prev_fs "$PICK_ID" | awsfz_page
+    done
+}
+awsfz_run "$@"

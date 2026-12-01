@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+# aws-elb — load balancers (ALB / NLB / GWLB / Classic), listeners, target health.
+#
+# Usage:
+#   aws-elb [filter]     load balancer picker; preview shows listeners, rules,
+#                        target groups and how many targets are healthy
+#   aws-elb unused [-A]  load balancers with no registered/healthy targets
+#                        (cost clean-up; -A = every enabled region)
+#   aws-elb tg           target groups and the health of every target
+#
+# Picker: enter full report · ctrl-y copy DNS name · ctrl-t its target groups
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+src_lbs() {
+    local r="${1:-$AWS_REGION}"
+    { awsj elbv2 describe-load-balancers --region "$r" || echo '{}'; } >"$AWSFZ_TMP/v2.json"
+    { awsj elb describe-load-balancers --region "$r" 2>/dev/null || echo '{}'; } >"$AWSFZ_TMP/v1.json"
+    jqf -r '.LoadBalancers[]? | [.LoadBalancerArn, .LoadBalancerName, .Type, .Scheme, (.State.Code | st),
+        (.VpcId | cell), ([.AvailabilityZones[]?.ZoneName | .[-1:]] | join(",")), (.CreatedTime | day), .DNSName] | @tsv' "$AWSFZ_TMP/v2.json"
+    jqf -r '.LoadBalancerDescriptions[]? | ["classic:" + .LoadBalancerName, .LoadBalancerName, "classic", .Scheme, "-",
+        (.VPCId | cell), ([.AvailabilityZones[]? | .[-1:]] | join(",")), (.CreatedTime | day), .DNSName] | @tsv' "$AWSFZ_TMP/v1.json"
+}
+H_LB=$'NAME\tTYPE\tSCHEME\tSTATE\tVPC\tAZS\tCREATED\tDNS'
+
+lb_dns() {
+    case "$1" in
+        classic:*) jq -r --arg n "${1#classic:}" '.LoadBalancerDescriptions[] | select(.LoadBalancerName == $n) | .DNSName' "$AWSFZ_TMP/v1.json" ;;
+        *) jq -r --arg a "$1" '.LoadBalancers[] | select(.LoadBalancerArn == $a) | .DNSName' "$AWSFZ_TMP/v2.json" ;;
+    esac
+}
+
+tg_health() {  # tg-arn → "healthy/total" + per-target lines with -v
+    cached "th-$1" awsj elbv2 describe-target-health --target-group-arn "$1"
+}
+
+prev_lb() {
+    local id="$1"
+    if [[ "$id" == classic:* ]]; then
+        local n="${id#classic:}"
+        jq --arg n "$n" '.LoadBalancerDescriptions[] | select(.LoadBalancerName == $n)
+            | {Name: .LoadBalancerName, Type: "classic", Scheme, DNSName, VPC: .VPCId, Subnets, SecurityGroups,
+               Listeners: [.ListenerDescriptions[].Listener | "\(.Protocol):\(.LoadBalancerPort) → \(.InstanceProtocol):\(.InstancePort)"],
+               HealthCheck: .HealthCheck.Target, Instances: [.Instances[].InstanceId]}' "$AWSFZ_TMP/v1.json" | kv
+        section "Instance health"
+        cached "ih-$n" awsj elb describe-instance-health --load-balancer-name "$n" \
+            | jqf -r '.InstanceStates[] | [.InstanceId, (.State | if . == "InService" then green else red end), (.Description | .[0:60])] | @tsv' \
+            | table $'INSTANCE\tSTATE\tDETAIL'
+        return
+    fi
+    jq --arg a "$id" '.LoadBalancers[] | select(.LoadBalancerArn == $a)
+        | {Name: .LoadBalancerName, Type, Scheme, State: .State.Code, DNSName, VPC: .VpcId,
+           Subnets: [.AvailabilityZones[]? | "\(.ZoneName) \(.SubnetId)"], SecurityGroups, IpType: .IpAddressType, Created: .CreatedTime}' "$AWSFZ_TMP/v2.json" | kv
+    section "Listeners"
+    local l
+    l="$(cached "lis-$id" awsj elbv2 describe-listeners --load-balancer-arn "$id")"
+    jqf -r '.Listeners[] | "  \("\(.Protocol):\(.Port)" | pad(11) | cyan) → \(.DefaultActions | map(
+        if .Type == "forward" then "forward " + ((.TargetGroupArn // .ForwardConfig.TargetGroups[0].TargetGroupArn) | split("/")[1])
+        elif .Type == "redirect" then "redirect \(.RedirectConfig.Protocol):\(.RedirectConfig.Port) \(.RedirectConfig.StatusCode)"
+        elif .Type == "fixed-response" then "fixed \(.FixedResponseConfig.StatusCode)"
+        else .Type end) | join(", "))\(if .Certificates then "  " + ("cert" | dim) else "" end)"' <<<"$l"
+    # Non-default rules (ALB host/path routing)
+    local la
+    for la in $(jq -r '.Listeners[] | select(.Protocol == "HTTPS" or .Protocol == "HTTP") | .ListenerArn' <<<"$l"); do
+        cached "rules-$la" awsj elbv2 describe-rules --listener-arn "$la" | jqf -r --arg p "$(jq -r --arg a "$la" '.Listeners[] | select(.ListenerArn == $a) | "\(.Port)"' <<<"$l")" '
+          .Rules[] | select(.IsDefault | not)
+          | "    \($p | dim) #\(.Priority) \([.Conditions[] | (.Field + "=" + ((.Values // .HostHeaderConfig.Values // .PathPatternConfig.Values // []) | join(",")))] | join(" ")) → \(.Actions[0] | if .Type == "forward" then ((.TargetGroupArn // .ForwardConfig.TargetGroups[0].TargetGroupArn) | split("/")[1]) else .Type end)"'
+    done
+    section "Target groups"
+    local tgs tg
+    tgs="$(cached "tgs-$id" awsj elbv2 describe-target-groups --load-balancer-arn "$id")"
+    for tg in $(jq -r '.TargetGroups[].TargetGroupArn' <<<"$tgs"); do
+        jqf -r --arg a "$tg" --argjson h "$(tg_health "$tg")" '.TargetGroups[] | select(.TargetGroupArn == $a)
+          | ($h.TargetHealthDescriptions | length) as $n | ([$h.TargetHealthDescriptions[] | select(.TargetHealth.State == "healthy")] | length) as $ok
+          | "  \(.TargetGroupName | pink)  \(.Protocol // "-"):\(.Port // "-")  \(.TargetType)  \("\($ok)/\($n) healthy" | if $n == 0 then orange elif $ok < $n then red else green end)  \("hc " + (.HealthCheckPath // .HealthCheckProtocol // "") | dim)",
+            ($h.TargetHealthDescriptions[] | "      \(.Target.Id):\(.Target.Port)  \(.TargetHealth.State | st)  \(.TargetHealth.Description // "" | dim)")' <<<"$tgs"
+    done
+}
+
+lbs() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_LB" src_lbs; return; fi
+    while awsfz_pick --source src_lbs --header "$H_LB" --title "Load balancers" --preview prev_lb \
+            --copy lb_dns --expect ctrl-t --keys "enter: report · ctrl-y: copy DNS · ctrl-t: target groups"; do
+        case "$PICK_KEY" in
+            ctrl-t) [[ "$PICK_ID" == classic:* ]] && { prev_lb "$PICK_ID" | awsfz_page; continue; }
+                    TG_LB="$PICK_ID" tgroups ;;
+            *) prev_lb "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Target groups ------------------------------------------------------------------------------------
+src_tgs() {
+    local f=(); [ -n "${TG_LB:-}" ] && f=(--load-balancer-arn "$TG_LB")
+    awsj elbv2 describe-target-groups "${f[@]}" >"$AWSFZ_TMP/tgs.json" || return 1
+    local tg
+    for tg in $(jq -r '.TargetGroups[].TargetGroupArn' "$AWSFZ_TMP/tgs.json"); do
+        jqf -r --arg a "$tg" --argjson h "$(tg_health "$tg")" '.TargetGroups[] | select(.TargetGroupArn == $a)
+          | ($h.TargetHealthDescriptions | length) as $n | ([$h.TargetHealthDescriptions[] | select(.TargetHealth.State == "healthy")] | length) as $ok
+          | [.TargetGroupArn, .TargetGroupName, "\(.Protocol // "-"):\(.Port // "-")", .TargetType,
+             ("\($ok)/\($n)" | if $n == 0 then orange elif $ok < $n then red else green end),
+             ([.LoadBalancerArns[] | split("/")[2]] | join(",") | cell), (.HealthCheckPath // "-")] | @tsv' "$AWSFZ_TMP/tgs.json"
+    done
+}
+H_TG=$'TARGET_GROUP\tPORT\tTYPE\tHEALTHY\tLOAD_BALANCERS\tHEALTH_CHECK'
+prev_tg() {
+    jq --arg a "$1" '.TargetGroups[] | select(.TargetGroupArn == $a) | {TargetGroupName, Protocol, Port, TargetType, VpcId,
+        HealthCheck: "\(.HealthCheckProtocol) \(.HealthCheckPort) \(.HealthCheckPath // "") every \(.HealthCheckIntervalSeconds)s, \(.HealthyThresholdCount)/\(.UnhealthyThresholdCount)",
+        Matcher: (.Matcher.HttpCode // .Matcher.GrpcCode)}' "$AWSFZ_TMP/tgs.json" | kv
+    section "Targets"
+    tg_health "$1" | jqf -r '.TargetHealthDescriptions[] | [.Target.Id, (.Target.Port | tostring), (.Target.AvailabilityZone // "-"), (.TargetHealth.State | st), (.TargetHealth.Reason // "-"), (.TargetHealth.Description // "-" | .[0:50])] | @tsv' \
+        | table $'TARGET\tPORT\tAZ\tSTATE\tREASON\tDETAIL'
+}
+tgroups() {
+    export TG_LB
+    rm -f "$AWSFZ_TMP/rows.src_tgs"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_TG" src_tgs; return; fi
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_tgs --header "$H_TG" --title "Target groups" --preview prev_tg --keys "enter: targets"; do
+        prev_tg "$PICK_ID" | awsfz_page
+    done
+    PICK_QUERY="$q"
+}
+
+# --- Unused ---------------------------------------------------------------------------------------------
+unused() {
+    local regions="$AWS_REGION" r
+    [ "${1:-}" = -A ] && regions="$(awsfz_regions)"
+    {
+        printf '%sLoad balancers with nothing behind them · %s%s\n\n' "$C_PINK$C_B" "${AWS_PROFILE:-env}" "$C_RST"
+        for r in $regions; do
+            [ "$regions" != "$AWS_REGION" ] && info "checking $r…"
+            awsj elbv2 describe-load-balancers --region "$r" 2>/dev/null | jq -c '.LoadBalancers[]?' | while read -r lb; do
+                local arn n tgs total=0 healthy=0 tg
+                arn="$(jq -r .LoadBalancerArn <<<"$lb")"; n="$(jq -r .LoadBalancerName <<<"$lb")"
+                tgs="$(aws elbv2 describe-target-groups --region "$r" --load-balancer-arn "$arn" --query 'TargetGroups[].TargetGroupArn' --output text 2>/dev/null)"
+                for tg in $tgs; do
+                    read -r t h < <(aws elbv2 describe-target-health --region "$r" --target-group-arn "$tg" --output json 2>/dev/null \
+                        | jq -r '[(.TargetHealthDescriptions | length), ([.TargetHealthDescriptions[] | select(.TargetHealth.State == "healthy")] | length)] | @tsv')
+                    total=$((total + ${t:-0})); healthy=$((healthy + ${h:-0}))
+                done
+                if [ "$healthy" -eq 0 ]; then
+                    printf '%s\t%s\t%s\t%s\t%s\n' "$r" "$n" "$(jq -r .Type <<<"$lb")" "${C_ORA}$(wc -w <<<"$tgs") TGs, $total targets, 0 healthy${C_RST}" "$(jq -r '.CreatedTime[0:10]' <<<"$lb")"
+                fi
+            done
+            awsj elb describe-load-balancers --region "$r" 2>/dev/null | jq -r --arg r "$r" '.LoadBalancerDescriptions[]?
+                | select((.Instances | length) == 0) | [$r, .LoadBalancerName, "classic", "no instances", .CreatedTime[0:10]] | @tsv'
+        done | table $'REGION\tNAME\tTYPE\tWHY\tCREATED'
+        printf '\n%sEach idle ALB/NLB still costs ~$16-23/month plus LCUs.%s\n' "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local cmd="${1:-}"
+    awsfz_init
+    case "$cmd" in
+        unused|idle) shift; unused "$@" ;;
+        tg|tgs|target-groups) tgroups ;;
+        *) lbs "$@" ;;
+    esac
+}
+awsfz_run "$@"

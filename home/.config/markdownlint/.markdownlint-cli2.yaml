@@ -1,0 +1,9 @@
+# Global markdownlint rules for Neovim (lua/plugins/markdown.lua passes this with --config).
+# Off: the "blank line around …" and line-length style rules — noise, not errors.
+config:
+  MD012: false   # no-multiple-blanks
+  MD013: false   # line-length
+  MD022: false   # blanks-around-headings
+  MD031: false   # blanks-around-fences
+  MD032: false   # blanks-around-lists
+  MD058: false   # blanks-around-tables

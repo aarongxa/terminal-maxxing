@@ -1,0 +1,5 @@
+# AWS profiles whose instances are reached with gotoaws (SSM Session Manager),
+# not SSH. One per line; shell globs allowed (e.g. prod_acct*).
+# Read by: ec2-fzf (GetInstances / Alt+i), clssh.sh (Ctrl+e), ssh-config-gen,
+# and the ssh() wrapper in ~/.bashrc.
+# prod_acct-admin

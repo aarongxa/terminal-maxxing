@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# aws-sfn — Step Functions state machines and their executions.
+#
+# Usage:
+#   aws-sfn [filter]         state machine picker (last run, failures in 24h)
+#   aws-sfn executions NAME  executions of one state machine
+#   aws-sfn failed [HOURS]   failed / timed-out / aborted executions of every
+#                            state machine (default last 24 h)
+#
+# Machines:   enter executions · ctrl-d definition · ctrl-y copy ARN
+# Executions: enter input, output, error and the failing step · ctrl-y copy ARN
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# ISO time with offset ("2026-11-05T10:00:00.1-04:00") → epoch seconds
+EPOCH_JQ='def epoch: (.[0:19] + "Z" | fromdateiso8601) - (.[-6:] | if test("^[+-][0-9]{2}:[0-9]{2}$")
+    then ((.[1:3] | tonumber) * 3600 + (.[4:6] | tonumber) * 60) * (if .[0:1] == "-" then -1 else 1 end) else 0 end);'
+
+safe() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+recent() {  # machine-arn → last 50 executions JSON (one worker, run in parallel)
+    aws stepfunctions list-executions --state-machine-arn "$1" --max-items 50 --output json 2>/dev/null \
+        >"$AWSFZ_TMP/ex.$(safe "${1##*:}")" || echo '{"executions":[]}' >"$AWSFZ_TMP/ex.$(safe "${1##*:}")"
+}
+
+src_machines() {
+    awsj stepfunctions list-state-machines >"$AWSFZ_TMP/sm.json" || return 1
+    jq -r '.stateMachines[].stateMachineArn' "$AWSFZ_TMP/sm.json" | xargs -r -P 8 -I{} "$SELF" --_call recent {}
+    jq -r '.stateMachines[].name' "$AWSFZ_TMP/sm.json" | while read -r n; do
+        jq -c --arg n "$n" '{($n): .executions}' "$AWSFZ_TMP/ex.$(safe "$n")" 2>/dev/null || echo "{\"$n\": []}"
+    done | jq -s 'add // {}' >"$AWSFZ_TMP/exall.json"
+    jqf -r --slurpfile x "$AWSFZ_TMP/exall.json" "$EPOCH_JQ"'
+      .stateMachines[] | ($x[0][.name] // []) as $e | ($e | sort_by(.startDate) | last) as $l
+      | ($e | map(select(.status != "SUCCEEDED" and .status != "RUNNING" and (.startDate | epoch) > now - 86400)) | length) as $bad
+      | [.name, .name, .type, ($l.status // "-" | st), ($l.startDate | d),
+         ($e | map(select(.status == "RUNNING")) | length | tostring),
+         ($bad | if . > 0 then tostring | red else "0" end), (.creationDate | day)] | @tsv' "$AWSFZ_TMP/sm.json" | sort -f
+}
+H_M=$'STATE_MACHINE\tTYPE\tLAST_RUN\tLAST_START\tRUNNING\tFAILED_24H\tCREATED'
+
+sm_arn() { jq -r --arg n "$1" '.stateMachines[] | select(.name == $n) | .stateMachineArn' "$AWSFZ_TMP/sm.json"; }
+
+prev_machine() {
+    jqf -r --arg n "$1" "$EPOCH_JQ"'.[$n] // [] | sort_by(.startDate) | reverse | .[0:15][]
+      | [(.status | st), (.startDate | d), (if .stopDate then "\((.stopDate | epoch) - (.startDate | epoch) | floor)s" else "-" end), .name] | @tsv' \
+      "$AWSFZ_TMP/exall.json" | table $'STATUS\tSTARTED\tDURATION\tEXECUTION'
+}
+
+definition() {
+    aws stepfunctions describe-state-machine --state-machine-arn "$(sm_arn "$1")" --output json \
+        | jq -C '{name, type, status, roleArn, loggingConfiguration, tracingConfiguration, definition: (.definition | fromjson)}' | awsfz_page
+}
+
+machines() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_M" src_machines; return; fi
+    while awsfz_pick --source src_machines --header "$H_M" --title "Step Functions" --preview prev_machine --copy sm_arn \
+            --expect ctrl-d --keys "enter: executions · ctrl-d: definition · ctrl-y: ARN"; do
+        case "$PICK_KEY" in
+            ctrl-d) definition "$PICK_ID" ;;
+            *) local q="$PICK_QUERY"; SM="$PICK_ID" executions; PICK_QUERY="$q" ;;
+        esac
+    done
+}
+
+# --- Executions -------------------------------------------------------------------------------
+src_exec() {
+    awsj stepfunctions list-executions --state-machine-arn "$SM_ARN" --max-items 200 >"$AWSFZ_TMP/exec.json" || return 1
+    jqf -r "$EPOCH_JQ"'.executions | sort_by(.startDate) | reverse | .[]
+      | [.executionArn, .name, (.status | if . == "TIMED_OUT" or . == "ABORTED" then red else st end), (.startDate | d),
+         (if .stopDate then "\((.stopDate | epoch) - (.startDate | epoch) | floor)s" else "running" end)] | @tsv' "$AWSFZ_TMP/exec.json"
+}
+H_E=$'EXECUTION\tSTATUS\tSTARTED\tDURATION'
+
+prev_exec() {
+    local d
+    d="$(cached "ex-$1" aws stepfunctions describe-execution --execution-arn "$1" --output json)" || return
+    jqf -r '{Execution: .name, Status: (.status | st), Started: (.startDate | d), Stopped: (.stopDate | d),
+             Error: .error, Cause: (.cause // null | if . then .[0:400] else null end)} | kv' <<<"$d"
+    if [ "$(jq -r .status <<<"$d")" != SUCCEEDED ] && [ "$(jq -r .status <<<"$d")" != RUNNING ]; then
+        section "Failing step"
+        cached "hist-$1" aws stepfunctions get-execution-history --execution-arn "$1" --reverse-order --max-items 40 --output json \
+          | jqf -r '[.events[] | select(.type | test("Failed|TimedOut|Aborted"))] | .[0:3][]
+              | "\(.type | red)  \((.. | objects | select(has("error")) | "\(.error): \(.cause // "" | .[0:300])") // "")"' 2>/dev/null
+        jqf -r '[.events[] | select(.type | endswith("StateEntered"))][0].stateEnteredEventDetails.name // empty | "last state entered: \(. | orange)"' \
+          <<<"$(cached "hist-$1" true)" 2>/dev/null
+    fi
+    section "Input"; jq -r '.input // "-"' <<<"$d" | jq -C . 2>/dev/null || jq -r '.input' <<<"$d"
+    section "Output"; jq -r '.output // "null"' <<<"$d" | jq -C . 2>/dev/null || jq -r '.output' <<<"$d"
+}
+
+executions() {
+    [ -n "${SM:-}" ] || die "usage: aws-sfn executions NAME"
+    [ -s "$AWSFZ_TMP/sm.json" ] || awsj stepfunctions list-state-machines >"$AWSFZ_TMP/sm.json" || exit 1
+    SM_ARN="$(sm_arn "$SM")"; [ -n "$SM_ARN" ] || die "no state machine named '$SM'"
+    export SM SM_ARN; rm -f "$AWSFZ_TMP/rows.src_exec"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_E" src_exec; return; fi
+    PICK_QUERY=""
+    while awsfz_pick --source src_exec --header "$H_E" --title "SFN $SM" --preview prev_exec --keys "enter: details"; do
+        prev_exec "$PICK_ID" | awsfz_page
+    done
+}
+
+failed() {
+    local hours="${1:-24}" since
+    [[ "$hours" =~ ^[0-9]+$ ]] || die "HOURS must be a number"
+    since="$(date -u -d "-$hours hour" +%s)"
+    awsj stepfunctions list-state-machines >"$AWSFZ_TMP/sm.json" || exit 1
+    {
+        printf '%sStep Functions failures, last %sh · %s%s\n\n' "$C_PINK$C_B" "$hours" "$(awsfz_where)" "$C_RST"
+        jq -r '.stateMachines[].stateMachineArn' "$AWSFZ_TMP/sm.json" | while read -r a; do
+            for s in FAILED TIMED_OUT ABORTED; do
+                aws stepfunctions list-executions --state-machine-arn "$a" --status-filter "$s" --max-items 100 --output json 2>/dev/null \
+                  | jqf -r --argjson since "$since" --arg m "${a##*:}" "$EPOCH_JQ"'.executions[] | select((.startDate | epoch) >= $since)
+                      | [$m, (.status | red), (.startDate | d), .name] | @tsv' &
+            done
+            wait
+        done | sort -t$'\t' -k3,3r | table $'STATE_MACHINE\tSTATUS\tSTARTED\tEXECUTION'
+        printf '\n%s(no rows = nothing failed) · details: aws-sfn executions NAME%s\n' "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        executions|exec|ex) SM="${2:-}" executions ;;
+        failed|failures) failed "${2:-24}" ;;
+        *) machines "$@" ;;
+    esac
+}
+awsfz_run "$@"

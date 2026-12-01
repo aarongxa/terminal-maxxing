@@ -1,0 +1,293 @@
+#!/usr/bin/env bash
+# aws-ec2 — EC2 lookups: instance type, VPC/subnet, AMI, security groups,
+#           volumes, Elastic IPs and estimated monthly cost.
+#
+# Usage:
+#   aws-ec2 [instances] [-a] [filter]   instance picker (-a = all states)
+#   aws-ec2 volumes [-u]                EBS volumes (-u = unattached only)
+#   aws-ec2 eips                        Elastic IPs and what they're attached to
+#   aws-ec2 amis                        AMIs in use by instances (flags deregistered)
+#   aws-ec2 cost                        on-demand monthly estimate for running instances
+#   aws-ec2 type t3.large               specs + on-demand price for an instance type
+#
+# Instances:  enter details · ctrl-o connect (ssh, or gotoaws for SSM profiles)
+#             ctrl-g security group rules · ctrl-v volumes
+# Prices are on-demand list prices from the AWS Pricing API (cached 30 days);
+# they ignore Savings Plans/RIs — use aws-cost for what you actually pay.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- Pricing ------------------------------------------------------------------------
+# ec2_hourly TYPE [OS]  → on-demand USD/hour in $AWS_REGION ("" if unknown)
+ec2_hourly() {
+    local t="$1" os="${2:-Linux}" f="$AWSFZ_CACHE/price-ec2.tsv" p
+    touch "$f"
+    p="$(awk -F'\t' -v r="$AWS_REGION" -v t="$t" -v o="$os" -v now="$(date +%s)" \
+        '$1 == r && $2 == t && $3 == o && now - $5 < 2592000 { print $4; exit }' "$f")"
+    if [ -z "$p" ]; then
+        p="$(aws pricing get-products --region us-east-1 --service-code AmazonEC2 --max-items 1 --output json \
+              --filters Type=TERM_MATCH,Field=instanceType,Value="$t" \
+                        Type=TERM_MATCH,Field=regionCode,Value="$AWS_REGION" \
+                        Type=TERM_MATCH,Field=operatingSystem,Value="$os" \
+                        Type=TERM_MATCH,Field=tenancy,Value=Shared \
+                        Type=TERM_MATCH,Field=preInstalledSw,Value=NA \
+                        Type=TERM_MATCH,Field=licenseModel,Value="No License required" \
+                        Type=TERM_MATCH,Field=capacitystatus,Value=Used 2>/dev/null \
+            | jq -r '.PriceList[0] // empty | fromjson | .terms.OnDemand[].priceDimensions[].pricePerUnit.USD' 2>/dev/null | head -1)"
+        [ -n "$p" ] && printf '%s\t%s\t%s\t%s\t%s\n' "$AWS_REGION" "$t" "$os" "$p" "$(date +%s)" >>"$f"
+    fi
+    printf '%s' "$p"
+}
+os_of() {  # PlatformDetails → Pricing API operatingSystem
+    case "$1" in
+        *Windows*) echo Windows ;; *"Red Hat"*) echo RHEL ;; *SUSE*) echo SUSE ;; *) echo Linux ;;
+    esac
+}
+monthly() { [ -n "$1" ] && awk -v h="$1" 'BEGIN { printf "%.2f", h * 730 }'; }
+
+type_specs() {  # TYPE → JSON of describe-instance-types (cached a day per region)
+    local f="$AWSFZ_CACHE/itype-$AWS_REGION-$1.json"
+    if [ -z "$(find "$f" -mmin -1440 2>/dev/null)" ]; then
+        awsj ec2 describe-instance-types --instance-types "$1" >"$f.part" 2>/dev/null && mv "$f.part" "$f"
+    fi
+    cat "$f" 2>/dev/null
+}
+
+# --- Instances ----------------------------------------------------------------------
+src_instances() {
+    local filters=()
+    [ -z "$ALL_STATES" ] && filters=(--filters Name=instance-state-name,Values=running,pending,stopping)
+    awsj ec2 describe-instances "${filters[@]}" >"$AWSFZ_TMP/instances.json" || return 1
+    jqf -r '.Reservations[].Instances[]
+      | [.InstanceId, (name | cell), .InstanceId, (.State.Name | st), .InstanceType,
+         (.PrivateIpAddress | cell), (.PublicIpAddress | cell), .Placement.AvailabilityZone,
+         (.VpcId | cell), (.LaunchTime | ago)] | @tsv' "$AWSFZ_TMP/instances.json" | sort -t$'\t' -k2,2f
+}
+H_INST=$'NAME\tINSTANCE_ID\tSTATE\tTYPE\tPRIVATE_IP\tPUBLIC_IP\tAZ\tVPC\tUP'
+
+inst() { jq --arg id "$1" '.Reservations[].Instances[] | select(.InstanceId == $id)' "$AWSFZ_TMP/instances.json"; }
+
+prev_instance() {
+    local j t os h vpcs subnets
+    j="$(inst "$1")"; [ -n "$j" ] || return
+    t="$(jq -r .InstanceType <<<"$j")"; os="$(os_of "$(jq -r '.PlatformDetails // ""' <<<"$j")")"
+    h="$(ec2_hourly "$t" "$os")"
+    vpcs="$(cached vpcs awsj ec2 describe-vpcs)"; subnets="$(cached subnets awsj ec2 describe-subnets)"
+    jqf -r --argjson spec "$(type_specs "$t" | jq '.InstanceTypes[0] // {}')" \
+          --arg hourly "$h" --arg os "$os" \
+          --argjson vpcs "${vpcs:-{\}}" --argjson subnets "${subnets:-{\}}" '
+      . as $i
+      | ($vpcs.Vpcs // [] | map(select(.VpcId == $i.VpcId)) | .[0]) as $v
+      | ($subnets.Subnets // [] | map(select(.SubnetId == $i.SubnetId)) | .[0]) as $s
+      | { Name: name, InstanceId, State: (.State.Name | st), Type: .InstanceType,
+          Specs: (if $spec.VCpuInfo then "\($spec.VCpuInfo.DefaultVCpus) vCPU · \($spec.MemoryInfo.SizeInMiB / 1024) GiB · \($spec.NetworkInfo.NetworkPerformance) · \($spec.ProcessorInfo.SupportedArchitectures | join("/"))" else null end),
+          "Est. on-demand": (if $hourly != "" then "$\($hourly | tonumber | tostring)/h ≈ $\($hourly | tonumber * 730 | money)/month (\($os))" else "unavailable (pricing:GetProducts?)" end),
+          Platform: .PlatformDetails, Launched: "\(.LaunchTime | d) (\(.LaunchTime | ago))",
+          VPC: "\(.VpcId // "-") \($v | if . then "(" + name + ", " + .CidrBlock + ")" else "" end)",
+          Subnet: "\(.SubnetId // "-") \($s | if . then "(" + name + ", " + .CidrBlock + ")" else "" end)",
+          AZ: .Placement.AvailabilityZone,
+          PrivateIp: .PrivateIpAddress, PublicIp: .PublicIpAddress,
+          SecurityGroups: [.SecurityGroups[]? | "\(.GroupName) (\(.GroupId))"],
+          IamRole: (.IamInstanceProfile.Arn // null | if . then split("/")[-1] else null end),
+          KeyName, AMI: .ImageId, Monitoring: .Monitoring.State,
+          Volumes: [.BlockDeviceMappings[]? | "\(.DeviceName) \(.Ebs.VolumeId)"],
+          Tags: ((.Tags // []) | map({(.Key): .Value}) | add) } | kv' <<<"$j"
+}
+
+# What to run to connect: gotoaws for SSM profiles / SSM-only hosts, else ssh
+connect_cmd() {  # id
+    local id="$1" ssm=()
+    if is_ssm_profile "$AWS_PROFILE"; then
+        echo gotoaws ec2 session -t "$id" --profile "$AWS_PROFILE" --region "$AWS_REGION"; return
+    fi
+    read -r -a ssm < <(ssh -G "$id" 2>/dev/null | awk '$1 == "proxycommand" && $2 ~ /ec2-ssm-only$/ { print $3, $4, $5; exit }')
+    if [ ${#ssm[@]} -eq 3 ]; then echo gotoaws ec2 session -t "${ssm[0]}" --profile "${ssm[1]}" --region "${ssm[2]}"
+    elif ssh -G "$id" 2>/dev/null | grep -qi "^hostname " && [ "$(ssh -G "$id" | awk '$1=="hostname"{print $2}')" != "$id" ]; then echo ssh "$id"
+    else echo ec2-fzf -f "$id"; fi
+}
+is_ssm_profile() {
+    local pat f="${EC2_SSM_PROFILES:-$HOME/.config/ec2-fzf/ssm-profiles}"
+    [ -n "$1" ] && [ -f "$f" ] || return 1
+    while read -r pat; do
+        case "$pat" in ''|'#'*) continue ;; esac
+        # shellcheck disable=SC2254
+        case "$1" in $pat) return 0 ;; esac
+    done <"$f"; return 1
+}
+
+sg_rules() {  # sg-ids... → inbound/outbound rule tables
+    local j
+    j="$(awsj ec2 describe-security-groups --group-ids "$@")" || return
+    jqf -r '.SecurityGroups[] | "\n\(.GroupName | pink)  \(.GroupId)  \(.Description | dim)",
+      (["IN", .IpPermissions[]], ["OUT", .IpPermissionsEgress[]] | .[0] as $dir | .[1:][]
+        | (if .IpProtocol == "-1" then "all" else "\(.IpProtocol)/\(if .FromPort == .ToPort then .FromPort else "\(.FromPort)-\(.ToPort)" end)" end) as $port
+        | ((.IpRanges // [] | map(.CidrIp + (if .Description then " (" + .Description + ")" else "" end)))
+           + (.Ipv6Ranges // [] | map(.CidrIpv6))
+           + (.UserIdGroupPairs // [] | map(.GroupId + (if .Description then " (" + .Description + ")" else "" end)))
+           + (.PrefixListIds // [] | map(.PrefixListId)))[]
+        | "  \($dir | pad(4) | if . == "IN  " then green else orange end) \($port | pad(14)) \(.)")' <<<"$j"
+}
+
+instances() {
+    local q="" o
+    while [ $# -gt 0 ]; do case "$1" in -a) ALL_STATES=1 ;; *) q="$q $1" ;; esac; shift; done
+    export ALL_STATES; PICK_QUERY="${q# }"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_INST" src_instances; return; fi
+    while awsfz_pick --source src_instances --header "$H_INST" --title EC2 --multi \
+            --preview prev_instance --expect ctrl-o,ctrl-g,ctrl-v \
+            --keys "enter: details · ctrl-o: connect · ctrl-g: SG rules · ctrl-v: volumes"; do
+        case "$PICK_KEY" in
+            ctrl-o) for id in "${PICK_IDS[@]}"; do
+                        read -r -a o < <(connect_cmd "$id")
+                        awsfz_window "$(inst "$id" | jqf -r name)" "${o[@]}"
+                    done ;;
+            ctrl-g) sg_rules $(inst "$PICK_ID" | jq -r '.SecurityGroups[].GroupId') | awsfz_page ;;
+            ctrl-v) VOL_FILTER="attachment.instance-id=$PICK_ID" volumes ;;
+            *) { prev_instance "$PICK_ID"; section "Raw JSON"; inst "$PICK_ID" | jq -C .; } | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Volumes ------------------------------------------------------------------------
+VOL_PRICE='{"gp3":0.08,"gp2":0.10,"io1":0.125,"io2":0.125,"st1":0.045,"sc1":0.015,"standard":0.05}'
+src_volumes() {
+    local f=()
+    [ -n "$VOL_FILTER" ] && f=(--filters "Name=${VOL_FILTER%%=*},Values=${VOL_FILTER#*=}")
+    awsj ec2 describe-volumes "${f[@]}" >"$AWSFZ_TMP/volumes.json" || return 1
+    jqf -r --argjson p "$VOL_PRICE" '.Volumes[]
+      | [.VolumeId, .VolumeId, (name | cell), (.State | if . == "available" then "unattached" | orange else st end),
+         "\(.Size)G", .VolumeType, (.Iops | cell), .AvailabilityZone,
+         (.Attachments[0] | if . then "\(.InstanceId) \(.Device)" else "-" end),
+         "$\(.Size * ($p[.VolumeType] // 0.08) | money)", (.CreateTime | day)] | @tsv' "$AWSFZ_TMP/volumes.json"
+}
+H_VOL=$'VOLUME\tNAME\tSTATE\tSIZE\tTYPE\tIOPS\tAZ\tATTACHED\t~$/MO\tCREATED'
+prev_volume() {
+    jq --arg id "$1" '.Volumes[] | select(.VolumeId == $id)' "$AWSFZ_TMP/volumes.json" | jqf -r '
+      {Name: name, VolumeId, State: (.State | st), Size: "\(.Size) GiB", VolumeType, Iops, Throughput,
+       Encrypted, KmsKeyId, AZ: .AvailabilityZone, SnapshotId, Created: (.CreateTime | d),
+       Attachments: [.Attachments[]? | {InstanceId, Device, State, DeleteOnTermination}],
+       Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv'
+    printf '\n%s~$/MO uses us-east-1 list prices per GB-month (gp3 $0.08, gp2 $0.10).%s\n' "$C_DIM" "$C_RST"
+}
+volumes() {
+    [ "${1:-}" = -u ] && VOL_FILTER="status=available"
+    export VOL_FILTER
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_VOL" src_volumes; return; fi
+    while awsfz_pick --source src_volumes --header "$H_VOL" --title "EBS${VOL_FILTER:+ ($VOL_FILTER)}" \
+            --preview prev_volume --expect ctrl-x --keys "enter: JSON · ctrl-x: delete (unattached only)"; do
+        case "$PICK_KEY" in
+            ctrl-x)
+                st="$(jq -r --arg id "$PICK_ID" '.Volumes[] | select(.VolumeId == $id) | .State' "$AWSFZ_TMP/volumes.json")"
+                [ "$st" = available ] || { warn "$PICK_ID is $st — only unattached volumes can be deleted here"; awsfz_pause; continue; }
+                awsfz_confirm_typed "Permanently delete EBS volume $PICK_ID (no snapshot is taken)." "$PICK_ID" \
+                    && awsj ec2 delete-volume --volume-id "$PICK_ID" >/dev/null && ok "deleted $PICK_ID" \
+                    && awsfz_rows src_volumes >/dev/null
+                awsfz_pause ;;
+            *) jq --arg id "$PICK_ID" '.Volumes[] | select(.VolumeId == $id)' "$AWSFZ_TMP/volumes.json" | awsfz_json ;;
+        esac
+    done
+}
+
+# --- Elastic IPs --------------------------------------------------------------------
+src_eips() {
+    awsj ec2 describe-addresses >"$AWSFZ_TMP/eips.json" || return 1
+    local names; names="$(cached instances-all awsj ec2 describe-instances \
+        | jqf '[.Reservations[].Instances[] | {key: .InstanceId, value: name}] | from_entries')"
+    jqf -r --argjson n "${names:-{\}}" '.Addresses[]
+      | [.AllocationId // .PublicIp, .PublicIp, (name | cell),
+         (if .AssociationId then "associated" | green else "UNUSED" | orange end),
+         (.InstanceId // "-"), (if .InstanceId then $n[.InstanceId] // "-" else "-" end),
+         (.PrivateIpAddress | cell), (.NetworkInterfaceId | cell), (.AllocationId | cell)] | @tsv' "$AWSFZ_TMP/eips.json"
+}
+H_EIP=$'PUBLIC_IP\tNAME\tSTATE\tINSTANCE\tINSTANCE_NAME\tPRIVATE_IP\tENI\tALLOCATION'
+eips() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_EIP" src_eips; return; fi
+    while awsfz_pick --source src_eips --header "$H_EIP" --title "Elastic IPs" \
+            --keys "enter: JSON · public IPv4 costs ~\$3.65/month each, used or not"; do
+        jq --arg id "$PICK_ID" '.Addresses[] | select((.AllocationId // .PublicIp) == $id)' "$AWSFZ_TMP/eips.json" | awsfz_json
+    done
+}
+
+# --- AMIs in use --------------------------------------------------------------------
+src_amis() {
+    cached instances-all awsj ec2 describe-instances >"$AWSFZ_TMP/ami-inst.json" || return 1
+    local ids; ids="$(jq -r '[.Reservations[].Instances[] | select(.State.Name != "terminated") | .ImageId] | unique | .[]' "$AWSFZ_TMP/ami-inst.json")"
+    [ -n "$ids" ] || return 0
+    # shellcheck disable=SC2086
+    awsj ec2 describe-images --image-ids $ids >"$AWSFZ_TMP/amis.json" 2>/dev/null \
+        || awsj ec2 describe-images --filters "Name=image-id,Values=$(tr '\n' ',' <<<"$ids" | sed 's/,$//')" >"$AWSFZ_TMP/amis.json" \
+        || echo '{"Images":[]}' >"$AWSFZ_TMP/amis.json"
+    jqf -r --slurpfile i "$AWSFZ_TMP/ami-inst.json" '
+      (.Images | map({key: .ImageId, value: .}) | from_entries) as $img
+      | [$i[0].Reservations[].Instances[] | select(.State.Name != "terminated")]
+      | group_by(.ImageId)[] | .[0].ImageId as $id | ($img[$id]) as $m
+      | [$id, $id, ($m.Name // "DEREGISTERED / not visible" | cell),
+         (if $m then ($m.State | st) else "MISSING" | red end), (length | tostring),
+         ($m.OwnerId // "-"), ($m.CreationDate | day), ($m.CreationDate | ago),
+         ($m.DeprecationTime | day)] | @tsv' "$AWSFZ_TMP/amis.json" | sort -t$'\t' -k5,5nr
+}
+H_AMI=$'AMI\tNAME\tSTATE\tINSTANCES\tOWNER\tCREATED\tAGE\tDEPRECATES'
+prev_ami() {
+    jq --arg id "$1" '.Images[] | select(.ImageId == $id) | {Name, ImageId, State, OwnerId, CreationDate, DeprecationTime, Description, PlatformDetails, Architecture, RootDeviceType, Public}' "$AWSFZ_TMP/amis.json" | kv
+    section "Instances using it"
+    jqf -r --arg id "$1" '.Reservations[].Instances[] | select(.ImageId == $id and .State.Name != "terminated")
+        | [(name), .InstanceId, (.State.Name | st)] | @tsv' "$AWSFZ_TMP/ami-inst.json" | table $'NAME\tID\tSTATE'
+}
+amis() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_AMI" src_amis; return; fi
+    while awsfz_pick --source src_amis --header "$H_AMI" --title "AMIs in use" --preview prev_amis_wrap \
+            --keys "enter: details · MISSING = AMI deregistered or not shared"; do
+        prev_ami "$PICK_ID" | awsfz_page
+    done
+}
+prev_amis_wrap() { prev_ami "$1"; }
+
+# --- Cost estimate ------------------------------------------------------------------
+cost() {
+    info "pricing running instances in $AWS_REGION (first run per type queries the Pricing API)…"
+    awsj ec2 describe-instances --filters Name=instance-state-name,Values=running >"$AWSFZ_TMP/run.json" || exit 1
+    local rows total=0
+    rows="$(jqf -r '.Reservations[].Instances[] | [(name | cell), .InstanceId, .InstanceType, (.PlatformDetails // "Linux/UNIX")] | @tsv' "$AWSFZ_TMP/run.json" |
+        while IFS=$'\t' read -r n id t plat; do
+            os="$(os_of "$plat")"; h="$(ec2_hourly "$t" "$os")"
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$n" "$id" "$t" "$os" "${h:-?}" "$(monthly "$h")"
+        done | sort -t$'\t' -k6,6nr)"
+    {
+        printf '%sOn-demand estimate · %s · %s running instances%s\n\n' "$C_PINK$C_B" "$(awsfz_where)" "$(grep -c . <<<"$rows")" "$C_RST"
+        printf '%s\n' "$rows" | awk -F'\t' -v OFS='\t' '{ $5 = ($5 == "?" ? "?" : sprintf("$%.4f", $5)); $6 = ($6 == "" ? "?" : "$" $6); print }' \
+            | table $'NAME\tINSTANCE\tTYPE\tOS\tPER_HOUR\tPER_MONTH'
+        section "By type"
+        printf '%s\n' "$rows" | awk -F'\t' '{ n[$3] ++; m[$3] += $6 } END { for (t in n) printf "%s\t%d\t%.2f\n", t, n[t], m[t] }' \
+            | sort -t$'\t' -k3,3 -g -r | awk -F'\t' -v OFS='\t' '{ $3 = "$" $3; print }' | table $'TYPE\tCOUNT\tPER_MONTH'
+        total="$(awk -F'\t' '{ s += $6 } END { printf "%.2f", s }' <<<"$rows")"
+        printf '\n%sTotal ≈ $%s / month%s  %s(730 h, list price, excludes EBS, data transfer, SP/RI discounts)%s\n' \
+            "$C_GREEN$C_B" "$total" "$C_RST" "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then strip_ansi; else awsfz_page; fi
+}
+
+type_info() {
+    [ -n "${1:-}" ] || die "usage: aws-ec2 type <instance-type> [Linux|Windows|RHEL|SUSE]"
+    local h; h="$(ec2_hourly "$1" "${2:-Linux}")"
+    type_specs "$1" | jqf -r --arg h "$h" '.InstanceTypes[0] // error("unknown type")
+      | {Type: .InstanceType, vCPU: .VCpuInfo.DefaultVCpus, "Memory GiB": (.MemoryInfo.SizeInMiB / 1024),
+         Network: .NetworkInfo.NetworkPerformance, Arch: .ProcessorInfo.SupportedArchitectures,
+         "Clock GHz": .ProcessorInfo.SustainedClockSpeedInGhz, Burstable: .BurstablePerformanceSupported,
+         "EBS optimized": .EbsInfo.EbsOptimizedSupport, Hypervisor,
+         "On-demand": (if $h != "" then "$\($h | tonumber | tostring)/h ≈ $\($h | tonumber * 730 | money)/month" else "unavailable" end)} | kv'
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local cmd="${1:-instances}"; [ $# -gt 0 ] && shift
+    case "$cmd" in
+        i|inst|instances) awsfz_init; instances "$@" ;;
+        -a) awsfz_init; instances -a "$@" ;;
+        v|vol|volumes|ebs) awsfz_init; volumes "$@" ;;
+        eip|eips) awsfz_init; eips ;;
+        ami|amis) awsfz_init; amis ;;
+        cost|costs) awsfz_init; cost ;;
+        type) awsfz_init; type_info "$@" | awsfz_page ;;
+        *) awsfz_init; instances "$cmd" "$@" ;;   # anything else = filter text
+    esac
+}
+awsfz_run "$@"

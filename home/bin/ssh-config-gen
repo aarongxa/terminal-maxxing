@@ -1,0 +1,473 @@
+#!/usr/bin/env -S python3 -I
+"""
+ssh-config-gen — build ~/.ssh/config.d/aws.conf from your AWS environments.
+
+For every profile in ~/.aws/config (all enabled regions) it:
+  * lists EC2 instances, VPC CIDRs, key pairs and AMI names
+  * matches each instance's KeyName to a local private key BY FINGERPRINT
+    (AWS-created: SHA1 of PKCS#8 private key; imported: MD5 of public key;
+    ed25519: SHA256), falling back to file name, with overrides from
+    ~/.config/ec2-fzf/keymap  (KeyName=path  or  i-xxxx=path; shared with ec2-fzf)
+  * finds each VPC's bastion: entries in /opt/shared/bconn/bastions.csv (used by
+    bconn) win; otherwise a running instance named *bastion* with a public IP
+  * routes through the VPC's bastion when there is one (same path as bconn);
+    otherwise probes TCP/22 per instance to see if this host reaches it
+    directly (cached; --probe to refresh)
+  * picks the login user from the AMI name (ubuntu/admin/centos/ec2-user)
+
+Output (Host aliases, tab-completable with `ssh <TAB>`):
+  bastion.<env>.<name>              the bastion itself
+  <env>.<name>  <instance-id>       every non-terminated instance
+  10.x.y.* patterns                 VPC CIDRs that are unique across accounts
+
+Usage: ssh-config-gen [--offline] [--probe] [--profiles p1,p2] [--out FILE] [--dry-run]
+"""
+import argparse, collections, concurrent.futures as cf, configparser, csv, hashlib
+import ipaddress, json, os, re, socket, subprocess, sys, tempfile, time
+
+HOME = os.path.expanduser("~")
+OUT_DEFAULT = f"{HOME}/.ssh/config.d/aws.conf"
+CACHE = f"{HOME}/.cache/ssh-config-gen"
+KEYMAP = os.environ.get("EC2_FZF_KEYMAP", f"{HOME}/.config/ec2-fzf/keymap")
+BASTIONS_CSV = "/opt/shared/bconn/bastions.csv"
+KEY_DIRS = [f"{HOME}/.ssh", "/opt/shared/bconn"]
+PRIORITY = {f"{HOME}/.ssh": 0, "/opt/shared/bconn": 1}
+# Profiles reached with gotoaws/SSM instead of SSH (shared with ec2-fzf, clssh.sh)
+SSM_PROFILES_FILE = os.environ.get("EC2_SSM_PROFILES", f"{HOME}/.config/ec2-fzf/ssm-profiles")
+
+
+def ssm_patterns():
+    try:
+        with open(SSM_PROFILES_FILE) as f:
+            return [l.strip() for l in f if l.strip() and not l.lstrip().startswith("#")]
+    except OSError:
+        return []
+
+
+def is_ssm(profile, pats):
+    import fnmatch
+    return any(fnmatch.fnmatchcase(profile, p) for p in pats)
+
+
+def log(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+def aws(profile, region, *args):
+    cmd = ["aws", *args, "--profile", profile, "--region", region, "--output", "json", "--no-cli-pager"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "aws failed")
+    return json.loads(r.stdout or "{}")
+
+
+# ---------------------------------------------------------------- discovery
+def discover_profile(profile):
+    try:
+        regions = [x["RegionName"] for x in aws(profile, "us-east-1", "ec2", "describe-regions")["Regions"]]
+    except Exception as e:
+        return profile, None, str(e)
+    data = {}
+
+    def one(region):
+        inst = [i for r in aws(profile, region, "ec2", "describe-instances")["Reservations"] for i in r["Instances"]]
+        inst = [i for i in inst if i["State"]["Name"] != "terminated"]
+        if not inst:
+            return region, None
+        vpcs = aws(profile, region, "ec2", "describe-vpcs")["Vpcs"]
+        keys = aws(profile, region, "ec2", "describe-key-pairs")["KeyPairs"]
+        imgs = {}
+        ids = sorted({i["ImageId"] for i in inst if i.get("ImageId")})
+        for chunk in (ids[n:n + 100] for n in range(0, len(ids), 100)):
+            try:
+                for im in aws(profile, region, "ec2", "describe-images", "--image-ids", *chunk)["Images"]:
+                    imgs[im["ImageId"]] = f'{im.get("Name","")} {im.get("Description","")}'
+            except Exception:  # a deregistered AMI fails the whole batch -> retry singly
+                for i in chunk:
+                    try:
+                        for im in aws(profile, region, "ec2", "describe-images", "--image-ids", i)["Images"]:
+                            imgs[im["ImageId"]] = f'{im.get("Name","")} {im.get("Description","")}'
+                    except Exception:
+                        pass
+        return region, {"instances": inst, "vpcs": vpcs, "keys": keys, "images": imgs}
+
+    with cf.ThreadPoolExecutor(8) as ex:
+        for region, d in ex.map(lambda r: _safe(one, r), regions):
+            if d:
+                data[region] = d
+    return profile, data, None
+
+
+def _safe(fn, region):
+    try:
+        return fn(region)
+    except Exception:
+        return region, None
+
+
+# ------------------------------------------------------------- fingerprints
+def local_keys():
+    files = set()
+    for d in KEY_DIRS:
+        if os.path.isdir(d):
+            for n in os.listdir(d):
+                p = os.path.join(d, n)
+                if os.path.isfile(p) and os.access(p, os.R_OK) and not n.endswith(".pub"):
+                    try:
+                        with open(p, "rb") as f:
+                            if b"PRIVATE KEY" in f.read(80):
+                                files.add(p)
+                    except OSError:
+                        pass
+    return sorted(files, key=lambda p: (PRIORITY.get(os.path.dirname(p), 9), p))
+
+
+def run(cmd, data=None):
+    r = subprocess.run(cmd, input=data, capture_output=True)
+    return r.stdout if r.returncode == 0 else None
+
+
+def fingerprints(path):
+    """Return set of AWS-style fingerprints for a private key (empty if encrypted)."""
+    fps = set()
+    with tempfile.TemporaryDirectory() as t:
+        k = os.path.join(t, "k")
+        with open(path, "rb") as s, open(k, "wb") as d:
+            d.write(s.read())
+        os.chmod(k, 0o600)
+        pub = run(["ssh-keygen", "-y", "-P", "", "-f", k])
+        if not pub:
+            return fps
+        with open(k + ".pub", "wb") as f:
+            f.write(pub)
+        out = run(["ssh-keygen", "-l", "-E", "sha256", "-f", k + ".pub"])
+        if out:
+            fps.add(out.split()[1].decode().removeprefix("SHA256:").rstrip("="))
+        if pub.startswith(b"ssh-rsa"):
+            pem = run(["ssh-keygen", "-e", "-m", "PKCS8", "-f", k + ".pub"])
+            der = pem and run(["openssl", "pkey", "-pubin", "-outform", "DER"], pem)
+            if der:
+                fps.add(":".join(f"{b:02x}" for b in hashlib.md5(der).digest()))
+            with open(k, "rb") as f:
+                if b"OPENSSH PRIVATE" in f.read(80):
+                    run(["ssh-keygen", "-p", "-m", "PEM", "-P", "", "-N", "", "-f", k])
+            der = run(["openssl", "pkcs8", "-topk8", "-nocrypt", "-in", k, "-outform", "DER"])
+            if der:
+                fps.add(":".join(f"{b:02x}" for b in hashlib.sha1(der).digest()))
+    return fps
+
+
+def fingerprint_index():
+    cache_f = f"{CACHE}/fingerprints.json"
+    cache = {}
+    if os.path.exists(cache_f):
+        cache = json.load(open(cache_f))
+    idx = collections.defaultdict(list)
+    for p in local_keys():
+        st = os.stat(p)
+        sig = f"{st.st_mtime_ns}:{st.st_size}"
+        if cache.get(p, {}).get("sig") != sig:
+            cache[p] = {"sig": sig, "fps": sorted(fingerprints(p))}
+        for fp in cache[p]["fps"]:
+            idx[fp.lower()].append(p)
+    json.dump(cache, open(cache_f, "w"), indent=1)
+    return idx
+
+
+def read_keymap():
+    m = {}
+    if os.path.exists(KEYMAP):
+        for line in open(KEYMAP):
+            line = line.rstrip("\n")
+            if line and not line.lstrip().startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                m[k] = os.path.expanduser(v)
+    return m
+
+
+# ------------------------------------------------------------------- helpers
+def tag(obj, k):
+    for t in obj.get("Tags") or []:
+        if t["Key"] == k:
+            return t["Value"]
+    return ""
+
+
+def slug(s):
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", s.strip()).strip("-.").lower()
+    return s or "unnamed"
+
+
+def user_for(ami_text, inst):
+    if tag(inst, "SSHUser"):
+        return tag(inst, "SSHUser")
+    t = (ami_text or "").lower()
+    for pat, u in (("ubuntu", "ubuntu"), ("debian", "admin"), ("centos", "centos"), ("bitnami", "bitnami")):
+        if pat in t:
+            return u
+    return "ec2-user"
+
+
+def cidr_globs(cidr):
+    """Expand an IPv4 CIDR into exact ssh Host globs (only for prefixes /8, /16, /17–/24)."""
+    n = ipaddress.ip_network(cidr)
+    if n.version != 4:
+        return []
+    o = str(n.network_address).split(".")
+    if n.prefixlen == 8:
+        return [f"{o[0]}.*"]
+    if n.prefixlen == 16:
+        return [f"{o[0]}.{o[1]}.*"]
+    if 17 <= n.prefixlen <= 24:
+        return [f"{o[0]}.{o[1]}.{int(o[2]) + i}.*" for i in range(2 ** (24 - n.prefixlen))]
+    if 9 <= n.prefixlen <= 15:
+        return [f"{o[0]}.{int(o[1]) + i}.*" for i in range(2 ** (16 - n.prefixlen))]
+    return []  # smaller than /24: too fine for globs, rely on aliases
+
+
+def tcp22(ip, timeout=3, tries=3):
+    for _ in range(tries):
+        try:
+            with socket.create_connection((ip, 22), timeout=timeout):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+# ---------------------------------------------------------------------- main
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--probe", action="store_true", help="re-test which VPCs are directly reachable")
+    ap.add_argument("--profiles", help="comma list (default: all in ~/.aws/config)")
+    ap.add_argument("--out", default=OUT_DEFAULT)
+    ap.add_argument("--dry-run", action="store_true", help="print config to stdout")
+    ap.add_argument("--offline", action="store_true", help="reuse the last AWS discovery (no AWS calls)")
+    a = ap.parse_args()
+    os.makedirs(CACHE, exist_ok=True)
+
+    cp = configparser.RawConfigParser()
+    cp.read(os.environ.get("AWS_CONFIG_FILE", f"{HOME}/.aws/config"))
+    profiles = [s.removeprefix("profile ").strip() for s in cp.sections() if s.startswith("profile ")]
+    if a.profiles:
+        profiles = a.profiles.split(",")
+
+    disc_f = f"{CACHE}/discovery.json"
+    if a.offline:
+        envs, failed = json.load(open(disc_f)).values()
+        log(f"Using cached discovery from {time.ctime(os.path.getmtime(disc_f))}")
+    else:
+        log(f"Discovering {len(profiles)} profiles (all regions)...")
+        envs, failed = {}, {}
+        with cf.ThreadPoolExecutor(12) as ex:
+            for p, d, err in ex.map(discover_profile, profiles):
+                if err:
+                    failed[p] = err
+                elif d:
+                    envs[p] = d
+        with open(disc_f, "w") as f:
+            json.dump({"envs": envs, "failed": failed}, f)
+        os.chmod(disc_f, 0o600)
+    log(f"  {len(envs)} profiles with instances, {len(failed)} unreadable")
+
+    log("Fingerprinting local keys...")
+    fpidx, keymap = fingerprint_index(), read_keymap()
+
+    # ---- flatten
+    insts, vpc_cidrs, keyfp = [], collections.defaultdict(set), {}
+    for p, regions in envs.items():
+        for r, d in regions.items():
+            for k in d["keys"]:
+                keyfp[(p, r, k["KeyName"])] = k.get("KeyFingerprint", "")
+            for v in d["vpcs"]:
+                for c in v.get("CidrBlockAssociationSet", []):
+                    if c["CidrBlockState"]["State"] == "associated":
+                        vpc_cidrs[(p, r, v["VpcId"])].add(c["CidrBlock"])
+            for i in d["instances"]:
+                insts.append({
+                    "env": p.removesuffix("-admin"), "profile": p, "region": r, "id": i["InstanceId"],
+                    "name": tag(i, "Name") or i["InstanceId"], "state": i["State"]["Name"],
+                    "priv": i.get("PrivateIpAddress", ""), "pub": i.get("PublicIpAddress", ""),
+                    "keyname": i.get("KeyName", ""), "vpc": i.get("VpcId", ""),
+                    "user": user_for(d["images"].get(i.get("ImageId")), i),
+                })
+
+    # ---- key resolution
+    def key_for(x):
+        if x["id"] in keymap:
+            return keymap[x["id"]], "keymap"
+        kn = x["keyname"]
+        if not kn:
+            return "", "no KeyName"
+        if kn in keymap:
+            return keymap[kn], "keymap"
+        fp = keyfp.get((x["profile"], x["region"], kn), "").lower().rstrip("=")
+        if fp and fpidx.get(fp):
+            return fpidx[fp][0], "fingerprint"
+        for d in KEY_DIRS:
+            for ext in ("", ".pem", ".key"):
+                c = os.path.join(d, kn + ext)
+                if os.path.isfile(c):
+                    return c, "filename"
+        return "", f"no local key for '{kn}'"
+
+    for x in insts:
+        x["key"], x["keyhow"] = key_for(x)
+
+    # ---- bastions: CSV first, then auto
+    bastions = {}  # vpc-key -> dict
+    by_pub = {x["pub"]: x for x in insts if x["pub"]}
+    csv_rows = []
+    if os.access(BASTIONS_CSV, os.R_OK):
+        csv_rows = list(csv.DictReader(open(BASTIONS_CSV)))
+    for row in csv_rows:
+        host = row["hostname"].strip()
+        try:
+            ip = socket.gethostbyname(host)
+        except OSError:
+            ip = host
+        x = by_pub.get(ip)
+        if not x:
+            continue
+        vk = (x["profile"], x["region"], x["vpc"])
+        b = bastions.setdefault(vk, {"inst": x, "host": host, "user": row["user"].strip(),
+                                     "keys": [], "csv": []})
+        b["csv"].append(row["name"])
+        for k in (x["key"], row["keyfile"].strip()):  # AWS-matched key first, then the bconn key
+            if k and os.path.isfile(os.path.expanduser(k)) and k not in b["keys"]:
+                b["keys"].append(k)
+    for x in insts:
+        vk = (x["profile"], x["region"], x["vpc"])
+        if vk in bastions or not x["pub"] or x["state"] != "running":
+            continue
+        if re.search(r"bastion|jump", x["name"], re.I):
+            bastions[vk] = {"inst": x, "host": x["pub"], "user": x["user"],
+                            "keys": [x["key"]] if x["key"] else [], "csv": []}
+    for b in bastions.values():
+        b["alias"] = f'bastion.{b["inst"]["env"]}.{slug(b["inst"]["name"])}'
+
+    # ---- reachability: per running instance (security groups differ inside a VPC), cached
+    reach_f = f"{CACHE}/reachable.json"
+    reach = json.load(open(reach_f)) if os.path.exists(reach_f) else {}
+    if not isinstance(next(iter(reach.values()), {}), dict):
+        reach = {}  # old per-VPC cache format
+    todo = [x for x in insts if x["state"] == "running" and x["priv"]
+            and (a.probe or reach.get(x["id"], {}).get("ip") != x["priv"])]
+    if todo:
+        log(f"Probing TCP/22 on {len(todo)} instances (3s timeout)...")
+        with cf.ThreadPoolExecutor(64) as ex:
+            for x, ok in zip(todo, ex.map(lambda x: tcp22(x["priv"]), todo)):
+                reach[x["id"]] = {"ip": x["priv"], "ok": ok}
+        json.dump(reach, open(reach_f, "w"), indent=1)
+    vpc_direct = collections.Counter()
+    for x in insts:
+        if reach.get(x["id"], {}).get("ok"):
+            vpc_direct["|".join((x["profile"], x["region"], x["vpc"]))] += 1
+    ip_count = collections.Counter(x["priv"] for x in insts if x["priv"])
+
+    # ---- render
+    seen, lines, stats = collections.Counter(), [], collections.Counter()
+    now = time.strftime("%Y-%m-%d %H:%M %Z")
+    lines += [f"# Generated by ssh-config-gen on {now}. DO NOT EDIT — rerun ssh-config-gen.",
+              f"# Key overrides: {KEYMAP}    Bastions: {BASTIONS_CSV}", ""]
+    if failed:
+        lines.append("# Profiles not readable (AssumeRole denied / no access):")
+        lines += [f"#   {p}" for p in sorted(failed)]
+        lines.append("")
+
+    def ident(keys):
+        out = [f"    IdentityFile {k.replace(HOME, '~')}" for k in keys]
+        return out + (["    IdentitiesOnly yes"] if keys else [])
+
+    # Bastions are rebuilt often, so their host key keeps changing. A changed key
+    # makes ssh switch off forwarding, and every ProxyJump through that bastion then
+    # dies with "kex_exchange_identification: Connection closed". So: don't keep or
+    # check bastion host keys (bastions only; the hosts behind them are checked as usual).
+    nocheck = ["    UserKnownHostsFile /dev/null", "    StrictHostKeyChecking no", "    LogLevel ERROR"]
+
+    lines.append("#==================== Bastions ====================")
+    for vk, b in sorted(bastions.items(), key=lambda kv: kv[1]["alias"]):
+        x = b["inst"]
+        note = f'  # bconn: {", ".join(b["csv"])}' if b["csv"] else ""
+        lines += [f'# {x["profile"]} {x["region"]} {x["vpc"]} {x["id"]}{note}',
+                  f'Host {b["alias"]}', f'    HostName {b["host"]}', f'    User {b["user"]}', *ident(b["keys"]), *nocheck]
+        if not b["keys"]:
+            lines.append(f'    # no local key for KeyName "{x["keyname"]}" — add it to {KEYMAP}')
+        lines.append("")
+
+    ssm_pats = ssm_patterns()
+    lines.append("#==================== Instances ====================")
+    for x in sorted(insts, key=lambda x: (x["env"], x["name"].lower(), x["id"])):
+        base = f'{x["env"]}.{slug(x["name"])}'
+        seen[base] += 1
+        alias = base if seen[base] == 1 else f'{base}-{x["id"][-4:]}'
+        if is_ssm(x["profile"], ssm_pats):
+            # SSM-only: keep the alias (tab completion); the ssh() wrapper in
+            # ~/.bashrc turns it into `gotoaws ec2 session`, plain ssh explains.
+            stats["SSM (gotoaws)"] += 1
+            lines += [f'# {x["profile"]} {x["region"]} {x["state"]} route=SSM (gotoaws)',
+                      f'Host {alias} {x["id"]}' + (f' {x["priv"]}' if x["priv"] and ip_count[x["priv"]] == 1 else ""),
+                      f'    HostName {x["id"]}',
+                      f'    ProxyCommand ~/bin/ec2-ssm-only {x["id"]} {x["profile"]} {x["region"]}', ""]
+            continue
+        vk = (x["profile"], x["region"], x["vpc"])
+        r = reach.get(x["id"])
+        # running: measured; stopped: assume like its VPC (direct if anything there is)
+        direct = r["ok"] if r and r.get("ip") == x["priv"] else (x["state"] != "running" and vpc_direct["|".join(vk)] > 0 and not bastions.get(vk))
+        b = bastions.get(vk)
+        is_bastion = b and b["inst"]["id"] == x["id"]
+        # Bastion first (the bconn path, reliable); direct only where no bastion exists
+        if is_bastion:
+            host, jump = b["host"], ""
+        elif x["priv"] and b:
+            host, jump = x["priv"], b["alias"]
+        elif x["priv"] and direct:
+            host, jump = x["priv"], ""
+        elif x["pub"]:
+            host, jump = x["pub"], ""
+        else:
+            host, jump = x["priv"], ""
+        route = "bastion" if is_bastion else "direct" if not jump and host == x["priv"] and direct else \
+                f'via {jump}' if jump else "public" if host == x["pub"] else "UNKNOWN ROUTE"
+        stats[route if not route.startswith("via") else "via bastion"] += 1
+        stats["key:" + x["keyhow"].split()[0]] += 1
+        lines += [f'# {x["profile"]} {x["region"]} {x["state"]} key={x["keyname"] or "-"} ({x["keyhow"]}) route={route}',
+                  f'Host {alias} {x["id"]}' + (f' {x["priv"]}' if x["priv"] and ip_count[x["priv"]] == 1 else ""), f'    HostName {host}', f'    User {x["user"]}', *ident([x["key"]] if x["key"] else [])]
+        lines.append(f"    ProxyJump {jump}" if jump else "    ProxyJump none")
+        if is_bastion:
+            lines += nocheck
+        lines.append("")
+
+    # ---- CIDR patterns for unique, non-direct VPC ranges behind a bastion
+    owners = collections.defaultdict(set)
+    for vk, cidrs in vpc_cidrs.items():
+        for c in cidrs:
+            owners[c].add(vk)
+    lines.append("#============ Raw-IP rules (CIDRs unique to one VPC) ============")
+    for vk, b in sorted(bastions.items(), key=lambda kv: kv[1]["alias"]):
+        globs = []
+        for c in sorted(vpc_cidrs.get(vk, ())):
+            if len(owners[c]) == 1 and not c.startswith(("172.31.", "10.0.")):
+                globs += cidr_globs(c)
+        if not globs:
+            continue
+        lines += [f'# {", ".join(sorted(c for c in vpc_cidrs[vk] if len(owners[c]) == 1))} -> {b["alias"]}',
+                  f'Host {" ".join(globs)}', f'    User {b["user"]}', f'    ProxyJump {b["alias"]}', *ident(b["keys"]), ""]
+
+    text = "\n".join(lines) + "\n"
+    if a.dry_run:
+        sys.stdout.write(text)
+    else:
+        os.makedirs(os.path.dirname(a.out), mode=0o700, exist_ok=True)
+        tmp = a.out + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, a.out)
+        log(f"Wrote {a.out}")
+    log(f"  {len(insts)} instances, {len(bastions)} bastions, {len(failed)} unreadable profiles")
+    log("  " + ", ".join(f"{k}={v}" for k, v in sorted(stats.items())))
+
+
+if __name__ == "__main__":
+    main()

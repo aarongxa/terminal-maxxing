@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# tm-options — Alt+m → Options: theme, status bar and tool settings, kept across reloads.
+#
+#   tm-options menu CLIENT           the Options menu (each pick applies at once and reopens it)
+#   tm-options cycle KEY             step a setting to its next value and apply it
+#   tm-options set KEY VALUE [--no-reload]
+#   tm-options get KEY
+#   tm-options reset                 forget every saved setting (file kept as options.conf.bak)
+#
+# tmux settings are saved in ~/.config/terminal-maxxing/options.conf, which ~/.tmux.conf sources
+# just before the status bar is built, so they win over the defaults in ~/.tmux.conf.
+# The others live with their tools: alerts-status / jenkins-fzf settings, myhelp's no-login file.
+set -u
+
+self=$(readlink -f "$0")
+TM_DIR=${TM_DIR:-$HOME/.config/terminal-maxxing}
+FILE=$TM_DIR/options.conf
+ALERTS_SETTINGS=$HOME/.config/alerts-status/settings
+JENKINS_SETTINGS=$HOME/.config/jenkins-fzf/settings
+NO_LOGIN=$HOME/.config/myhelp/no-login
+
+# key | values (first = default) | label | menu key
+SETTINGS=(
+  "status-position|bottom top|Status bar position|b"
+  "@oasis_segments|on off|Powerline segments|s"
+  "@oasis_separator|powerline round slant flat|Separators|e"
+  "@oasis_mode_format|full short icon|Mode label|m"
+  "@oasis_clock_24h|on off|24-hour clock|c"
+  "@oasis_dim_inactive|on off|Dim inactive panes|d"
+  "@oasis_pane_borders|header arrows|Pane borders|o"
+  "@tm_paint|on off|Theme colours in panes|p"
+  "@oasis_window_agents|on off|AI agent icons on tabs|w"
+  "@tm_ai|claude gemini|Default AI CLI (dev/ask)|I"
+  "mouse|on off|Mouse|M"
+  "status-interval|2 1 5 15|Status refresh (s)|i"
+  "@tm_alerts|on off|Alerts in status bar|a"
+  "@tm_claude_usage|on off|Claude usage in status bar|u"
+  "@tm_agents|auto keep off|Claude agents sidebar (prefix A)|A"
+  "@tm_k8s|on off|Kubernetes health in status bar|k"
+  "@tm_watch|on off|Watches in status bar (Alt+W)|v"
+  "@tm_clip|on off|Clipboard history (Alt+y)|y"
+  "notify|on off|Alert pop-up messages|n"
+  "jenkins_watch|on off|Jenkins auto-watch|j"
+  "@tm_menu_size|large medium small|Launcher menu size (Alt+m)|L"
+  "login_help|on off|Cheat sheet at SSH login|g"
+)
+
+field() {   # key fieldno
+  local s; for s in "${SETTINGS[@]}"; do [[ ${s%%|*} == "$1" ]] && { cut -d'|' -f"$2" <<<"$s"; return; }; done
+}
+
+kv_get() { [[ -r $1 ]] && sed -n "s/^$2=//p" "$1" | tail -1; }
+kv_set() {   # file key value
+  mkdir -p "${1%/*}"
+  { grep -v "^$2=" "$1" 2>/dev/null; echo "$2=$3"; } > "$1.tmp" && mv "$1.tmp" "$1"
+}
+
+get() {
+  local v
+  case $1 in
+    notify)        v=$(kv_get "$ALERTS_SETTINGS" NOTIFY_MIN_SEV); [[ $v == 6 ]] && echo off || echo on ;;
+    jenkins_watch) v=$(kv_get "$JENKINS_SETTINGS" AUTO_WATCH); echo "${v:-on}" ;;
+    login_help)    [[ -e $NO_LOGIN ]] && echo off || echo on ;;
+    *)             v=$(tmux show -gqv "$1" 2>/dev/null)
+                   [[ -z $v ]] && v=$(field "$1" 2 | cut -d' ' -f1)
+                   echo "$v" ;;
+  esac
+}
+
+save_tmux() {   # key value
+  mkdir -p "$TM_DIR"
+  { grep -v "^set -g $1 " "$FILE" 2>/dev/null; printf 'set -g %s "%s"\n' "$1" "$2"; } > "$FILE.tmp" && mv "$FILE.tmp" "$FILE"
+}
+
+reload() {
+  tmux has-session 2>/dev/null || return 0
+  tmux source-file "$HOME/.tmux.conf"
+}
+
+set_opt() {   # key value [--no-reload]
+  local k=$1 v=$2 noreload=${3:-}
+  case $k in
+    notify)        if [[ $v == off ]]; then kv_set "$ALERTS_SETTINGS" NOTIFY_MIN_SEV 6; kv_set "$ALERTS_SETTINGS" NOTIFY_INCIDENTS off
+                   else kv_set "$ALERTS_SETTINGS" NOTIFY_MIN_SEV 4; kv_set "$ALERTS_SETTINGS" NOTIFY_INCIDENTS on; fi
+                   return ;;
+    jenkins_watch) kv_set "$JENKINS_SETTINGS" AUTO_WATCH "$v"; return ;;
+    login_help)    if [[ $v == off ]]; then mkdir -p "${NO_LOGIN%/*}"; : > "$NO_LOGIN"
+                   else [[ -e $NO_LOGIN ]] && mv "$NO_LOGIN" "$NO_LOGIN.was"; fi
+                   return ;;
+    @oasis_separator)
+      # window tabs follow the bar ("round" tabs pair with "powerline" bars in the upstream defaults)
+      save_tmux @oasis_window_separator "$v" ;;
+    @tm_paint)
+      echo "$v" > "$TM_DIR/paint" ;;   # read by palette.sh (fzf background)
+  esac
+  save_tmux "$k" "$v"
+  [[ -z $noreload ]] && reload
+  return 0
+}
+
+cycle() {
+  local k=$1 vals cur next="" first="" v found=""
+  vals=$(field "$k" 2); [[ -n $vals ]] || { echo "tm-options: unknown setting $k" >&2; return 1; }
+  cur=$(get "$k")
+  for v in $vals; do
+    [[ -z $first ]] && first=$v
+    if [[ -n $found ]]; then next=$v; break; fi
+    [[ $v == "$cur" ]] && found=1
+  done
+  set_opt "$k" "${next:-$first}"
+}
+
+reset() {   # back to the defaults in ~/.tmux.conf; the theme stays (tm-theme owns it)
+  [[ -f $FILE ]] && mv "$FILE" "$FILE.bak"
+  [[ -f $FILE.bak ]] && grep '^set -g @oasis_flavor ' "$FILE.bak" > "$FILE"
+  echo on > "$TM_DIR/paint"
+  # a reload only re-sets what ~/.tmux.conf sets: unset the saved ones so their defaults return
+  local k
+  if [[ -f $FILE.bak ]] && tmux has-session 2>/dev/null; then
+    while read -r _ _ k _; do
+      [[ $k == @oasis_flavor ]] || tmux set -gu "$k" 2>/dev/null
+    done < <(grep '^set -g ' "$FILE.bak")
+  fi
+  reload
+  tmux display-message "options reset (old file: $FILE.bak)"
+}
+
+menu() {   # client
+  local c=$1 items=() s k label hk theme
+  theme=$("$HOME/bin/tm-theme" current 2>/dev/null || echo dracula)
+  items+=("-#[align=centre]Look" "" "")
+  items+=("$(printf '%-26s %s' 'Theme…' "$theme")" t "display-popup -E -w 90% -h 80% -T ' theme ' '$HOME/bin/tm-theme' ; run-shell '$self menu $c'")
+  for s in "${SETTINGS[@]}"; do
+    k=${s%%|*}; label=$(cut -d'|' -f3 <<<"$s"); hk=$(cut -d'|' -f4 <<<"$s")
+    [[ $k == mouse ]] && items+=("" "" "" "-#[align=centre]Behaviour" "" "")
+    items+=("$(printf '%-26s %s' "$label" "$(get "$k")")" "$hk" "run-shell '$self cycle $k' ; run-shell '$self menu $c'")
+  done
+  items+=("" "" "")
+  items+=("Reload tmux config" R "source-file '$HOME/.tmux.conf' ; display 'Reloaded tmux Config'")
+  items+=("Reset all options…" X "confirm-before -p 'Reset all options to the defaults? (y/n)' \"run-shell '$self reset'\"")
+  tmux display-menu -c "$c" -x C -y C -T "#[align=centre] Options " -- "${items[@]}"
+}
+
+case "${1:-}" in
+  menu)  menu "${2:?client}" ;;
+  cycle) cycle "${2:?key}" ;;
+  set)   set_opt "${2:?key}" "${3:?value}" "${4:-}" ;;
+  get)   get "${2:?key}" ;;
+  reset) reset ;;
+  *)     sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

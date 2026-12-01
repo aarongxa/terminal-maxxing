@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# aws-sns — SNS topics and subscriptions.
+#
+# Usage:
+#   aws-sns [filter]   topic picker: confirmed/pending subscriptions, FIFO,
+#                      encryption (preview: subscriptions, delivery policy)
+#   aws-sns subs       every subscription; PendingConfirmation in orange
+#                      (key/token values in endpoint URLs are masked in the list)
+#
+# Picker: enter details · ctrl-y copy topic ARN
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# boto3 for the per-topic fan-out (one process instead of one aws-cli per topic)
+PYPRE='
+import boto3, json, os, sys
+from concurrent.futures import ThreadPoolExecutor
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def par(fn, items, n=16):
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(fn, items))
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+src_topics() {
+    pyaws '
+sns = C("sns"); arns = []
+for pg in sns.get_paginator("list_topics").paginate(): arns += [t["TopicArn"] for t in pg["Topics"]]
+out(par(lambda a: dict(safe(sns.get_topic_attributes, TopicArn=a).get("Attributes", {}), TopicArn=a), arns))
+' >"$AWSFZ_TMP/topics.json" || return 1
+    jqf -r '.[] | [.TopicArn, (.TopicArn | split(":")[-1]), (.DisplayName | cell),
+        (.SubscriptionsConfirmed // "0"), (.SubscriptionsPending // "0" | if . != "0" then orange else . end),
+        (.SubscriptionsDeleted // "0"), (if .FifoTopic == "true" then "fifo" else "-" end),
+        (if .KmsMasterKeyId then "kms" else "none" | dim end)] | @tsv' "$AWSFZ_TMP/topics.json" | sort -t$'\t' -k2,2f
+}
+H_T=$'TOPIC\tDISPLAY_NAME\tCONFIRMED\tPENDING\tDELETED\tFIFO\tENCRYPTION'
+
+prev_topic() {
+    [ -s "$AWSFZ_TMP/topics.json" ] && jqf -r --arg a "$1" '.[] | select(.TopicArn == $a)
+        | {Topic: (.TopicArn | split(":")[-1]), ARN: .TopicArn, DisplayName, Owner, FIFO: (.FifoTopic // "false"),
+           Encryption: (.KmsMasterKeyId // "none"), Confirmed: .SubscriptionsConfirmed, Pending: .SubscriptionsPending,
+           Deleted: .SubscriptionsDeleted, Tracing: .TracingConfig} | kv' "$AWSFZ_TMP/topics.json"
+    section "Subscriptions"
+    cached "subs-$1" awsj sns list-subscriptions-by-topic --topic-arn "$1" \
+        | jqf -r '.Subscriptions | if length == 0 then "  none" else (.[] | "  \(.Protocol | cyan)  \(.Endpoint)  \(if .SubscriptionArn == "PendingConfirmation" then "PENDING" | orange else "" end)") end'
+    [ -s "$AWSFZ_TMP/topics.json" ] && jq -e --arg a "$1" '.[] | select(.TopicArn == $a) | .EffectiveDeliveryPolicy' "$AWSFZ_TMP/topics.json" >/dev/null 2>&1 && {
+        section "Delivery policy (HTTP retries)"
+        jqf -r --arg a "$1" '.[] | select(.TopicArn == $a) | .EffectiveDeliveryPolicy | fromjson | .http.defaultHealthyRetryPolicy // {} | kv' "$AWSFZ_TMP/topics.json"
+    }
+    [ -s "$AWSFZ_TMP/topics.json" ] && {
+        section "Access policy"
+        jq -r --arg a "$1" '.[] | select(.TopicArn == $a) | .Policy // "{}" | fromjson | .Statement[]?
+            | "  \(.Effect) \(.Principal | if type == "object" then (to_entries | map("\(.key)=\(.value | if type == "array" then join(",") else . end)") | join(" ")) else tostring end) \(.Action | if type == "array" then join(",") else . end)\(if .Condition then "  (conditional)" else "" end)"' "$AWSFZ_TMP/topics.json"
+    }
+}
+
+topics() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_T" src_topics; return; fi
+    while awsfz_pick --source src_topics --header "$H_T" --title SNS --preview prev_topic --keys "enter: details · ctrl-y: copy ARN"; do
+        prev_topic "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- All subscriptions ------------------------------------------------------------------------
+src_subs() {
+    awsj sns list-subscriptions >"$AWSFZ_TMP/subs.json" || return 1
+    jqf -r '.Subscriptions[] | [(.SubscriptionArn + "|" + .TopicArn), (.TopicArn | split(":")[-1]), .Protocol, (.Endpoint | cell | gsub("(?<k>(api)?key|token|secret|password)=[^&]+"; "\(.k)=***"; "i") | .[0:90]),
+        (if .SubscriptionArn == "PendingConfirmation" then "PENDING" | orange else "confirmed" | green end)] | @tsv' "$AWSFZ_TMP/subs.json" | sort -t$'\t' -k2,2f
+}
+H_S=$'TOPIC\tPROTOCOL\tENDPOINT\tSTATUS'
+prev_sub() {
+    local s="${1%%|*}"
+    if [ "$s" = PendingConfirmation ]; then echo "Pending confirmation: the endpoint has not confirmed yet (no attributes until it does)."; return; fi
+    cached "sa-$s" awsj sns get-subscription-attributes --subscription-arn "$s" | jq '.Attributes | (.FilterPolicy, .RedrivePolicy, .DeliveryPolicy) |= (if . then fromjson else . end)
+            | .Endpoint |= gsub("(?<k>(api)?key|token|secret|password)=[^&]+"; "\(.k)=***"; "i") | del(.EffectiveDeliveryPolicy)' | kv
+}
+subs() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_S" src_subs; return; fi
+    while awsfz_pick --source src_subs --header "$H_S" --title "SNS subscriptions" --preview prev_sub --copy sub_arn --keys "enter: attributes · ctrl-y: copy subscription ARN"; do
+        prev_sub "$PICK_ID" | awsfz_page
+    done
+}
+sub_arn() { printf '%s' "${1%%|*}"; }
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        sub|subs|subscriptions) subs ;;
+        *) topics "$@" ;;
+    esac
+}
+awsfz_run "$@"

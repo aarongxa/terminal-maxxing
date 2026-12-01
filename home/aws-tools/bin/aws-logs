@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# aws-logs — CloudWatch Logs: browse groups, tail, follow and search.
+#
+# Usage:
+#   aws-logs [filter]                     log group picker
+#   aws-logs search PATTERN [-s 1h]       search the selected groups (Tab marks
+#                                         several) for a filter pattern, e.g.
+#                                         ERROR   "connection refused"   { $.level = "error" }
+#   aws-logs tail GROUP [-s 10m] [-f]     tail one group directly (-f follows)
+#
+# Picker: enter last hour in a pager · ctrl-f follow live (new tmux window)
+#         ctrl-s search the marked groups · ctrl-t streams by last event
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+src_groups() {
+    awsj logs describe-log-groups >"$AWSFZ_TMP/groups.json" || return 1
+    jqf -r '.logGroups[] | [.logGroupName, .logGroupName,
+        (.retentionInDays // null | if . == null then "never" | orange else "\(.)d" end),
+        (.storedBytes | hb), (.creationTime | . / 1000 | todate | day), (.logGroupClass // "STANDARD" | if . == "STANDARD" then "-" else . end)] | @tsv' \
+        "$AWSFZ_TMP/groups.json" | sort -f
+}
+H_LG=$'LOG_GROUP\tRETENTION\tSTORED\tCREATED\tCLASS'
+
+prev_group() {
+    jq --arg g "$1" '.logGroups[] | select(.logGroupName == $g) | {logGroupName, retentionInDays, storedBytes, kmsKeyId, logGroupClass, metricFilterCount}' "$AWSFZ_TMP/groups.json" | kv
+    section "Latest streams"
+    cached "st-$1" awsj logs describe-log-streams --log-group-name "$1" --order-by LastEventTime --descending --max-items 8 \
+        | jqf -r '.logStreams[] | [(.lastEventTimestamp // .creationTime | . / 1000 | todate | d), .logStreamName] | @tsv' | table $'LAST_EVENT\tSTREAM'
+    section "Last lines"
+    cached "tail-$1" aws logs tail "$1" --since 1h --format short 2>/dev/null | tail -15 | cut -c1-200
+}
+
+view() {  # group [since] [pattern]
+    { printf '%s%s%s  since %s%s\n\n' "$C_PINK$C_B" "$1" "$C_RST" "${2:-1h}" "${3:+  pattern: $3}"
+      aws logs tail "$1" --since "${2:-1h}" --format short ${3:+--filter-pattern "$3"} 2>&1; } | awsfz_page
+}
+
+search() {  # pattern since groups...
+    local pat="$1" since="$2" g; shift 2
+    {
+        printf '%sSearch%s %s  since %s  in %s group(s)\n' "$C_PINK$C_B" "$C_RST" "$pat" "$since" "$#"
+        for g in "$@"; do
+            printf '\n%s▌ %s%s\n' "$C_CYAN" "$g" "$C_RST"
+            aws logs tail "$g" --since "$since" --format short --filter-pattern "$pat" 2>&1 | tail -500
+        done
+    } | awsfz_page
+}
+
+streams() {
+    awsj logs describe-log-streams --log-group-name "$1" --order-by LastEventTime --descending --max-items 200 \
+      | jqf -r '.logStreams[] | "\(.logStreamName)\t\(.lastEventTimestamp // .creationTime | . / 1000 | todate | d)  \(.storedBytes // 0 | hb | lpad(7))  \(.logStreamName)"' \
+      | fzf --ansi --reverse --border=rounded --border-label=" streams · $1 " --delimiter=$'\t' --with-nth=2 \
+            --header="enter: view stream (last 1000 events)" \
+      | cut -f1 | while read -r s; do
+            aws logs get-log-events --log-group-name "$1" --log-stream-name "$s" --limit 1000 --output json \
+              | jq -r '.events[] | "\(.timestamp / 1000 | todate) \(.message)"' | awsfz_page
+        done
+}
+
+groups() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_LG" src_groups; return; fi
+    while awsfz_pick --source src_groups --header "$H_LG" --title "Log groups" --preview prev_group --multi \
+            --expect ctrl-f,ctrl-s,ctrl-t \
+            --keys "enter: last hour · ctrl-f: follow · ctrl-s: search marked · ctrl-t: streams"; do
+        case "$PICK_KEY" in
+            ctrl-f) for g in "${PICK_IDS[@]}"; do
+                        awsfz_window "logs:${g##*/}" aws logs tail "$g" --follow --since 10m --format short
+                    done ;;
+            ctrl-s) local pat since
+                    pat="$(awsfz_ask "Filter pattern (CloudWatch syntax):")" && [ -n "$pat" ] || continue
+                    since="$(awsfz_ask "Since (e.g. 30m, 6h, 2d):" 1h)" || continue
+                    search "$pat" "$since" "${PICK_IDS[@]}" ;;
+            ctrl-t) streams "$PICK_ID" ;;
+            *) view "$PICK_ID" 1h ;;
+        esac
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        search|grep)
+            shift; [ -n "${1:-}" ] || die "usage: aws-logs search PATTERN [-s SINCE]"
+            local pat="$1" since=1h; shift
+            [ "${1:-}" = -s ] && since="${2:-1h}"
+            awsfz_pick --source src_groups --header "$H_LG" --title "Search '$pat' in (tab marks)" --multi \
+                --keys "enter: search the marked groups" || exit 0
+            search "$pat" "$since" "${PICK_IDS[@]}" ;;
+        tail)
+            shift; [ -n "${1:-}" ] || die "usage: aws-logs tail GROUP [-s SINCE] [-f]"
+            local g="$1" since=10m f=""; shift
+            while [ $# -gt 0 ]; do case "$1" in -s) since="$2"; shift ;; -f) f=--follow ;; esac; shift; done
+            exec aws logs tail "$g" --since "$since" --format short $f ;;
+        *) groups "$@" ;;
+    esac
+}
+awsfz_run "$@"

@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# aws-iam — IAM users, access keys and roles; reset passwords.
+#
+# Usage:
+#   aws-iam [users]          users from the credential report: console/MFA,
+#                            password + key age, last activity
+#   aws-iam reset [USER]     reset a console password (random, must change at
+#                            next sign-in); picks the user with fzf if omitted
+#   aws-iam stale [-d DAYS]  users with no activity for DAYS (default 90)
+#   aws-iam roles            roles: last used, trust policy, attached policies
+#   aws-iam whoami           who am I in this account
+#
+# Users picker:
+#   enter details · ctrl-p reset password · ctrl-k manage access keys
+#   ctrl-x disable user (deactivate all keys + remove console password)
+# Users are never deleted by this tool.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- Credential report ------------------------------------------------------------------------
+cred_report() {  # → $AWSFZ_TMP/creds.json (array of objects)
+    local i st
+    for i in $(seq 1 20); do
+        st="$(aws iam generate-credential-report --query State --output text 2>&1)" || { echo "$st" >&2; return 1; }
+        [ "$st" = COMPLETE ] && break; sleep 1
+    done
+    aws iam get-credential-report --query Content --output text | base64 -d >"$AWSFZ_TMP/creds.csv" || return 1
+    python3 -c 'import csv, json, sys; print(json.dumps(list(csv.DictReader(open(sys.argv[1])))))' \
+        "$AWSFZ_TMP/creds.csv" >"$AWSFZ_TMP/creds.json"
+}
+
+JQ_LAST='def lastact: [.password_last_used, .access_key_1_last_used_date, .access_key_2_last_used_date]
+           | map(select(. != null and . != "N/A" and . != "no_information" and . != "not_supported")) | max;'
+src_users() {
+    cred_report || return 1
+    jqf -r "$JQ_LAST"'.[] | select(.user != "<root_account>" or $ENV.IAM_ROOT == "1")
+      | (lastact) as $l
+      | [.user, .user,
+         (if .password_enabled == "true" then "yes" else "-" end),
+         (if .mfa_active == "true" then "yes" | green elif .password_enabled == "true" then "NO" | red else "-" end),
+         (.password_last_changed | ago),
+         (if .access_key_1_active == "true" then (.access_key_1_last_rotated | ago) else "-" end),
+         (if .access_key_2_active == "true" then (.access_key_2_last_rotated | ago) else "-" end),
+         ($l | ago | if ($l | days // 9999) > 90 then orange else . end),
+         (.user_creation_time | day)] | @tsv' "$AWSFZ_TMP/creds.json" | sort -f
+}
+H_USR=$'USER\tCONSOLE\tMFA\tPW_AGE\tKEY1_AGE\tKEY2_AGE\tLAST_ACTIVE\tCREATED'
+
+cred() { jq --arg u "$1" '.[] | select(.user == $u)' "$AWSFZ_TMP/creds.json"; }
+prev_user() {
+    local u="$1"
+    cred "$u" | jqf -r '{User: .user, Arn: .arn, Created: .user_creation_time,
+        Console: .password_enabled, "Password last used": .password_last_used, "Password changed": .password_last_changed,
+        "Password next rotation": .password_next_rotation, MFA: .mfa_active,
+        "Key 1": (if .access_key_1_active == "true" then "active, rotated \(.access_key_1_last_rotated | day), used \(.access_key_1_last_used_date | day) \(.access_key_1_last_used_service)" else "-" end),
+        "Key 2": (if .access_key_2_active == "true" then "active, rotated \(.access_key_2_last_rotated | day), used \(.access_key_2_last_used_date | day) \(.access_key_2_last_used_service)" else "-" end)} | kv'
+    [ "$u" = "<root_account>" ] && return
+    section "Groups"
+    cached "grp-$u" awsj iam list-groups-for-user --user-name "$u" | jq -r '.Groups[].GroupName | "  " + .'
+    section "Policies"
+    cached "pol-$u" awsj iam list-attached-user-policies --user-name "$u" | jq -r '.AttachedPolicies[] | "  " + .PolicyName + " (managed)"'
+    cached "ipol-$u" awsj iam list-user-policies --user-name "$u" | jq -r '.PolicyNames[] | "  " + . + " (inline)"'
+    section "Access keys"
+    cached "keys-$u" awsj iam list-access-keys --user-name "$u" | jqf -r '.AccessKeyMetadata[] | "  \(.AccessKeyId)  \(.Status | st)  created \(.CreateDate | day)"'
+}
+
+# --- Actions ---------------------------------------------------------------------------------
+gen_password() {  # 20 chars, guaranteed upper/lower/digit/symbol
+    python3 - <<'EOF'
+import secrets, string
+sym = "!@#$%^&*()-_=+[]{}"
+pools = [string.ascii_uppercase, string.ascii_lowercase, string.digits, sym]
+pw = [secrets.choice(p) for p in pools] + [secrets.choice("".join(pools)) for _ in range(16)]
+secrets.SystemRandom().shuffle(pw)
+print("".join(pw))
+EOF
+}
+
+reset_password() {  # user
+    local u="$1" pw has
+    [ "$u" = "<root_account>" ] && { warn "the root password can't be reset via the API"; return 1; }
+    aws iam get-login-profile --user-name "$u" >/dev/null 2>&1 && has=1
+    if [ -n "$has" ]; then
+        awsfz_confirm "Reset the console password for $u in $(awsfz_where)? (they must change it at next sign-in)" || return 1
+    else
+        awsfz_confirm "$u has no console password. Create one in $(awsfz_where)?" || return 1
+    fi
+    pw="$(awsfz_ask "New password (enter = random):" "")" || return 1
+    [ -n "$pw" ] || pw="$(gen_password)"
+    # password goes in on stdin, not argv (keeps it out of `ps`)
+    local req; req="$(jq -n --arg u "$u" --arg p "$pw" '{UserName: $u, Password: $p, PasswordResetRequired: true}')"
+    awsj iam "$([ -n "$has" ] && echo update || echo create)-login-profile" --cli-input-json file:///dev/stdin <<<"$req" >/dev/null || return 1
+    unset req
+    local acct alias
+    acct="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"
+    alias="$(aws iam list-account-aliases --query 'AccountAliases[0]' --output text 2>/dev/null)"
+    [ "$alias" = None ] && alias=""
+    ok "password reset for $u — they will be asked to change it at next sign-in"
+    printf '\n  Sign-in URL:  https://%s.signin.aws.amazon.com/console\n  User:         %s\n  Password:     %s%s%s\n\n' \
+        "${alias:-$acct}" "$u" "$C_YEL$C_B" "$pw" "$C_RST" >&2
+    if [ -n "${TMUX:-}" ] && awsfz_confirm "Copy the password to the clipboard?"; then awsfz_copy "$pw" "password for $u"; fi
+}
+
+manage_keys() {  # user
+    local u="$1" keys k act
+    while :; do
+        keys="$(awsj iam list-access-keys --user-name "$u" | jqf -r '.AccessKeyMetadata[] | "\(.AccessKeyId)\t\(.AccessKeyId)  \(.Status | st)  created \(.CreateDate | day) (\(.CreateDate | ago))"')"
+        [ -n "$keys" ] || { warn "$u has no access keys"; awsfz_pause; return; }
+        act="$(fzf --ansi --reverse --height=40% --border=rounded --border-label=" access keys · $u " \
+                --delimiter=$'\t' --with-nth=2 --header=$'enter: last used · ctrl-d: deactivate · ctrl-a: activate · ctrl-x: delete' \
+                --expect=ctrl-d,ctrl-a,ctrl-x <<<"$keys")" || return
+        k="$(sed -n 2p <<<"$act" | cut -f1)"
+        case "$(head -1 <<<"$act")" in
+            ctrl-d) awsfz_confirm "Deactivate $k ($u)?" && awsj iam update-access-key --user-name "$u" --access-key-id "$k" --status Inactive >/dev/null && ok "deactivated $k" ;;
+            ctrl-a) awsfz_confirm "Re-activate $k ($u)?" && awsj iam update-access-key --user-name "$u" --access-key-id "$k" --status Active >/dev/null && ok "activated $k" ;;
+            ctrl-x) awsfz_confirm_typed "Permanently delete access key $k of $u (anything using it breaks)." "$k" \
+                      && awsj iam delete-access-key --user-name "$u" --access-key-id "$k" >/dev/null && ok "deleted $k" ;;
+            *) awsj iam get-access-key-last-used --access-key-id "$k" | jq -C .AccessKeyLastUsed ;;
+        esac
+        awsfz_pause
+    done
+}
+
+disable_user() {  # user: deactivate keys + delete login profile
+    local u="$1" k
+    [ "$u" = "<root_account>" ] && return 1
+    awsfz_confirm_typed "Disable $u in $(awsfz_where): deactivate all access keys and remove the console password." "$u" || return 1
+    for k in $(aws iam list-access-keys --user-name "$u" --query 'AccessKeyMetadata[?Status==`Active`].AccessKeyId' --output text); do
+        awsj iam update-access-key --user-name "$u" --access-key-id "$k" --status Inactive >/dev/null && ok "deactivated $k"
+    done
+    if aws iam get-login-profile --user-name "$u" >/dev/null 2>&1; then
+        awsj iam delete-login-profile --user-name "$u" >/dev/null && ok "removed console password"
+    fi
+}
+
+users() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_USR" src_users; return; fi
+    while awsfz_pick --source src_users --header "$H_USR" --title "IAM users" --preview prev_user \
+            --expect ctrl-p,ctrl-k,ctrl-x \
+            --keys "enter: details · ctrl-p: reset password · ctrl-k: keys · ctrl-x: disable"; do
+        case "$PICK_KEY" in
+            ctrl-p) reset_password "$PICK_ID"; awsfz_pause ;;
+            ctrl-k) manage_keys "$PICK_ID" ;;
+            ctrl-x) disable_user "$PICK_ID"; awsfz_rows src_users >/dev/null; awsfz_pause ;;
+            *) prev_user "$PICK_ID" | awsfz_page ;;
+        esac
+        rm -f "$AWSFZ_TMP"/c.*"$PICK_ID"*
+    done
+}
+
+reset_cmd() {
+    if [ -n "${1:-}" ]; then reset_password "$1"; return; fi
+    awsfz_pick --source src_users --header "$H_USR" --title "Reset password for" --preview prev_user \
+        --keys "enter: reset this user's password" || return
+    reset_password "$PICK_ID"
+}
+
+stale() {
+    local days=90
+    [ "${1:-}" = -d ] && days="${2:-90}"
+    cred_report || exit 1
+    {
+        printf '%sIAM users inactive for more than %s days · %s%s\n\n' "$C_PINK$C_B" "$days" "$(awsfz_where)" "$C_RST"
+        jqf -r --argjson n "$days" "$JQ_LAST"'.[] | select(.user != "<root_account>") | (lastact) as $l
+          | select(($l | days // 99999) > $n and (.user_creation_time | days) > $n)
+          | [.user, ($l // "never" | day), ($l | days // "never" | tostring), .password_enabled,
+             ([.access_key_1_active, .access_key_2_active] | map(select(. == "true")) | length | tostring), (.user_creation_time | day)] | @tsv' \
+          "$AWSFZ_TMP/creds.json" | sort -t$'\t' -k3,3nr | table $'USER\tLAST_ACTIVE\tDAYS\tCONSOLE\tACTIVE_KEYS\tCREATED'
+        printf '\n%sDisable one with: aws-iam → ctrl-x (keys off + console password removed)%s\n' "$C_DIM" "$C_RST"
+    } | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+# --- Roles ---------------------------------------------------------------------------------------
+src_roles() {
+    awsj iam list-roles >"$AWSFZ_TMP/roles.json" || return 1
+    jqf -r '.Roles[] | [.RoleName, .RoleName, (.CreateDate | day),
+        (.AssumeRolePolicyDocument.Statement | map(.Principal | (.Service // .AWS // .Federated // "-") | if type == "array" then .[0] else . end) | .[0] | tostring | sub("arn:aws:iam::"; "") | .[0:45]),
+        (.Path), (.Description | cell | .[0:50])] | @tsv' "$AWSFZ_TMP/roles.json" | sort -f
+}
+H_ROLE=$'ROLE\tCREATED\tTRUSTED_BY\tPATH\tDESCRIPTION'
+prev_role() {
+    local r="$1"
+    cached "role-$r" awsj iam get-role --role-name "$r" | jqf -r '.Role | {Role: .RoleName, Arn, Created: .CreateDate,
+        "Last used": (.RoleLastUsed | if .LastUsedDate then "\(.LastUsedDate | d) (\(.LastUsedDate | ago)) in \(.Region)" else "never / >400 days" end),
+        MaxSession: "\(.MaxSessionDuration / 3600)h", Description} | kv'
+    section "Trust policy"
+    jq -C --arg r "$r" '.Roles[] | select(.RoleName == $r) | .AssumeRolePolicyDocument.Statement' "$AWSFZ_TMP/roles.json"
+    section "Policies"
+    cached "rpol-$r" awsj iam list-attached-role-policies --role-name "$r" | jq -r '.AttachedPolicies[] | "  " + .PolicyName + " (managed)"'
+    cached "ripol-$r" awsj iam list-role-policies --role-name "$r" | jq -r '.PolicyNames[] | "  " + . + " (inline)"'
+}
+roles() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_ROLE" src_roles; return; fi
+    while awsfz_pick --source src_roles --header "$H_ROLE" --title "IAM roles" --preview prev_role --keys "enter: details"; do
+        prev_role "$PICK_ID" | awsfz_page
+    done
+}
+
+whoami_() {
+    { awsj sts get-caller-identity; aws iam list-account-aliases --output json 2>/dev/null || echo '{}'; } \
+      | jq -s --arg p "${AWS_PROFILE:-}" '.[0] + {Alias: (.[1].AccountAliases[0] // null), Profile: $p}' | kv | awsfz_page
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local cmd="${1:-users}"; [ $# -gt 0 ] && shift
+    awsfz_init global
+    case "$cmd" in
+        u|user|users) users ;;
+        reset|reset-password|passwd) reset_cmd "$@" ;;
+        stale|inactive) stale "$@" ;;
+        role|roles) roles ;;
+        whoami|me) whoami_ ;;
+        *) die "unknown command '$cmd' (users, reset, stale, roles, whoami)" ;;
+    esac
+}
+awsfz_run "$@"

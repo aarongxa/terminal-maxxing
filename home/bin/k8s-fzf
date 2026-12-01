@@ -1,0 +1,347 @@
+#!/usr/bin/env bash
+# k8s-fzf — Kubernetes pods in fzf: the production fleet (read-only) and your kubectl contexts.
+#
+#   k8s-fzf [-c CLUSTER] [-p]     production fleet (all clusters), failing pods on top   (Alt+K)
+#                                 -p only pods with problems (restarts, not running)
+#   k8s-fzf -k [CONTEXT]          a kubectl context from ~/.kube (pick one if not given)
+#   k8s-fzf -b [BASTION]          kubectl on a bastion (the bconn list; pick one if not given)
+#
+# Fleet (k8s-metrics MCP service, read-only; same data as the 󱃾 bar pill):
+#   Enter logs in Loki (loki-fzf, that pod) · A-e the cluster's events (24h) · A-h CPU / memory 6 h
+#   A-c hand to Claude · A-v watch its Deployment / StatefulSet in the status bar (tm-watch)
+#   A-b that pod through its cluster's bastion (kubectl: logs, shell, describe…)
+#   A-p problems only on/off · C-y copy pod name · C-u refresh · A-k kubectl contexts · Esc quit
+#   Preview: phase, restarts, last exit, CPU / memory against the limit, the last hour as a sparkline, events.
+#   Order: ✖ not running · ⟳ restarted in the last 15 min · ↻ restarted at some time · ● fine
+#
+# kubectl (one context):
+#   Enter logs (all containers, last 2000 lines, less) · C-f follow logs in a new tmux window
+#   C-s shell in a new tmux window · C-d describe (less) · A-c hand to Claude · C-y copy name
+#   C-x delete the pod (its controller makes a new one): you type the pod name to confirm;
+#       contexts that look like production are marked PROD in red · C-u refresh · Esc contexts
+#
+# Bastion (-b): the same keys, with kubectl run on the bastion over SSH (user and key from
+#   $BCONN_CSV, default /opt/shared/bconn/bastions.csv), plus A-k k9s in a new tmux window.
+#   One SSH connection per bastion is kept open for 10 min, so lists and previews are quick.
+#   Bastion host keys aren't checked (they're rebuilt often; K8S_FZF_HOSTKEYS=strict checks and asks
+#   on a change). Fleet cluster → bastion: same name, else a bastion
+#   whose name starts the cluster name, else a line "cluster<TAB>bastion" in ~/.config/k8s-fzf/bastions.
+set -u
+self=$(readlink -f "$0")
+BIN=${self%/*}
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+: "${C_RED:=$'\e[31m'}" "${C_YEL:=$'\e[33m'}" "${C_ORG:=$'\e[33m'}" "${C_GRN:=$'\e[32m'}" "${C_DIM:=$'\e[2m'}" "${C_CYN:=$'\e[36m'}" "${C_BOLD:=$'\e[1m'}" "${C_OFF:=$'\e[0m'}"
+export C_RED C_YEL C_ORG C_GRN C_DIM C_CYN C_OFF
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/k8s-fzf
+else CACHE=$HOME/.cache/k8s-fzf; fi
+mkdir -p -m 700 "$CACHE"
+
+die()   { echo "k8s-fzf: $*" >&2; exit 1; }
+pause() { read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+mcp()   { "$BIN/mcp-call" k8s-metrics "$1" "$2"; }
+is_prod_ctx() { [[ ! ${1,,} =~ (dev|test|qe|uat|sandbox|verify|staging|stage) ]]; }
+CSV_FILE=${BCONN_CSV:-/opt/shared/bconn/bastions.csv}
+BMAP=${XDG_CONFIG_HOME:-$HOME/.config}/k8s-fzf/bastions
+
+#--------------------------------------------------------------------------
+# fleet
+#--------------------------------------------------------------------------
+# rows: cluster<TAB>ns<TAB>pod<TAB>display
+fleet_rows() {   # [max-age-seconds]
+  local only=${PROBLEMS:-0} filt=${CLUSTER:-}
+  "$BIN/k8s-health" pods "${1:-60}" |
+    awk -F'\t' -v only="$only" -v c="$filt" '(c == "" || $2 == c) && (!only || $1 > 0)' |
+    sort -t$'\t' -k1,1nr -k5,5nr -k2,2 -k4,4 |
+    awk -F'\t' -v OFS='\t' -v red="$C_RED" -v org="$C_ORG" -v yel="$C_YEL" -v grn="$C_GRN" -v dim="$C_DIM" -v cyn="$C_CYN" -v off="$C_OFF" '
+      { icon = $1 == 3 ? red "✖" : $1 == 2 ? org "⟳" : $1 == 1 ? yel "↻" : grn "●"
+        mem = $10 > 0 ? sprintf("%d/%dMi", $9, $10) : sprintf("%dMi", $9)
+        mc = ($10 > 0 && $9 >= 0.9 * $10) ? red : ""
+        ph = $6 == "Running" ? dim sprintf("%-9s", $6) off : red sprintf("%-9s", $6) off
+        ex = $7 == "-" ? sprintf("%-15s", "") : ($7 ~ /OOM/ ? red : yel) sprintf("%-15s", $7) off
+        w = 54 - length($3) - 1; if (w < 10) w = 10
+        np = cyn $3 "/" off sprintf("%-" w "." w "s", $4)
+        printf "%s\t%s\t%s\t%s %s%-16.16s%s %s %s %4s↻ %s %s%-12s%s %s%s%s\n",
+          $2, $3, $4, icon, dim, $2, off, np, ph, $5, ex, mc, mem, off, dim, $11, off }'
+}
+
+events_of() {   # cluster → cached markdown (24 h, refreshed every 2 min)
+  local f=$CACHE/events.$(printf '%s' "$1" | md5sum | cut -c1-10)
+  if [[ ! -s $f || $(( $(date +%s) - $(stat -c %Y "$f") )) -gt 120 ]]; then
+    mcp get_events "$(jq -cn --arg c "$1" '{cluster:$c,hours:24}')" >"$f.new" 2>/dev/null && mv "$f.new" "$f"
+  fi
+  cat "$f" 2>/dev/null
+}
+
+spark() {   # numbers on stdin → ▁▂▃▅▇ line (max 60 points)
+  awk '{v[NR] = $1} END { if (!NR) exit; step = NR > 60 ? NR / 60 : 1; lo = v[1]; hi = v[1]
+    for (i = 1; i <= NR; i++) { if (v[i] < lo) lo = v[i]; if (v[i] > hi) hi = v[i] }
+    split("▁ ▂ ▃ ▄ ▅ ▆ ▇ █", b, " ")
+    for (x = 1; x <= NR; x += step) { i = int(x); k = (hi > lo) ? int((v[i] - lo) / (hi - lo) * 7) + 1 : 1; printf "%s", b[k] }
+    printf "  (%s … %s)\n", lo, hi }'
+}
+
+fleet_preview() {   # cluster ns pod
+  local row hist
+  row=$(awk -F'\t' -v c="$1" -v n="$2" -v p="$3" '$2 == c && $3 == n && $4 == p' "$XDG_RUNTIME_DIR/k8s-health/pods.tsv" 2>/dev/null | head -1)
+  [[ -n $row ]] || { echo "$1 $2/$3"; return; }
+  IFS=$'\t' read -r score c ns pod rs ph ex cpu mem lim age node owner since <<<"$row"
+  printf '%s%s%s  %s/%s\n' "$C_BOLD" "$pod" "$C_OFF" "$c" "$ns"
+  printf 'owner %s · node %s · age %s\n' "$owner" "$node" "$age"
+  printf 'phase %s · restarts %s · last exit %s%s\n' "$ph" "$rs" "$ex" "$([[ $since != - ]] && echo " · failing for $(( ($(date +%s) - since) / 60 ))m")"
+  printf 'CPU %sm · memory %sMi%s\n' "$cpu" "$mem" "$( (( lim > 0 )) && echo " of ${lim}Mi limit ($(( mem * 100 / lim ))%)")"
+  hist=$(mcp get_pod_history "$(jq -cn --arg c "$c" --arg n "$ns" --arg p "$pod" '{cluster:$c,namespace:$n,pod:$p,hours:1}')" 2>/dev/null)
+  if [[ -n $hist ]]; then
+    printf '\n%smemory Mi, last hour%s  ' "$C_DIM" "$C_OFF"; awk -F' *[|] *' 'NF > 7 && $2 ~ /^[0-9]/ {print $6}' <<<"$hist" | spark
+    printf '%sCPU m, last hour%s      ' "$C_DIM" "$C_OFF";  awk -F' *[|] *' 'NF > 7 && $2 ~ /^[0-9]/ {print $3}' <<<"$hist" | spark
+  fi
+  printf '\n%sevents (24 h, UTC)%s\n' "$C_DIM" "$C_OFF"
+  events_of "$c" | awk -F' *[|] *' -v p="$pod" -v o="${owner#*/}" '$6 == p || index($6, o) == 1 {printf "%s %-8s %-18s %s ×%s\n", $2, $3, $7, $8, $9}' | head -40 |
+    sed "s/ Warning / ${C_YEL}Warning${C_OFF} /" | grep . || echo "  none"
+}
+
+fleet_history() {   # cluster ns pod → 6 h table + sparklines in less (the service can take ~30 s)
+  local hist
+  echo "loading 6 h of CPU / memory for $3 (can take half a minute)…"
+  hist=$(MCP_TIMEOUT=90 mcp get_pod_history "$(jq -cn --arg c "$1" --arg n "$2" --arg p "$3" '{cluster:$c,namespace:$n,pod:$p,hours:6}')" 2>&1)
+  { printf 'memory Mi  '; awk -F' *[|] *' 'NF > 7 && $2 ~ /^[0-9]/ {print $6}' <<<"$hist" | spark
+    printf 'CPU m      '; awk -F' *[|] *' 'NF > 7 && $2 ~ /^[0-9]/ {print $3}' <<<"$hist" | spark
+    echo; echo "$hist"; } | less -S
+}
+
+fleet_claude() {   # cluster ns pod
+  local f=$CACHE/claude-$$.txt
+  { fleet_preview "$@" | sed 's/\x1b\[[0-9;]*m//g'
+    echo; echo "Cluster warning events (24 h):"
+    events_of "$1" | awk -F' *[|] *' '$3 == "Warning" {printf "%s %s/%s %s %s ×%s\n", $2, $4, $6, $7, $8, $9}' | head -60
+  } >"$f"
+  "$BIN/claude-ask" -k k8s -n "k8s ${3:0:24}" -f "$f" \
+    "Production pod $2/$3 in the $1 cluster (read-only context below). Find out why it is unhealthy or restarting: use the k8s-metrics MCP tools (get_pod_history, get_events, get_pods for \"$1\") and Loki (query {pod=\"$3\"} on loki-mcp or loki-eu-mcp). Give the cause, the evidence and the fix you recommend. Do not change anything."
+}
+
+fleet_menu() {
+  local out key c ns pod
+  [[ -n ${CLUSTER:-} ]] || true
+  while :; do
+    out=$(fleet_rows 60 | fz -d $'\t' --with-nth 4 --prompt " k8s fleet${CLUSTER:+ · $CLUSTER}$( [[ ${PROBLEMS:-0} == 1 ]] && echo ' · problems') ❯ " \
+      --header 'Enter Loki logs · A-b via bastion · A-e events · A-h 6 h CPU/mem · A-c ✻ Claude · A-v watch its workload · A-p problems only · C-y copy · C-u refresh · A-k kubectl · Esc quit' \
+      --bind "ctrl-u:reload(CLUSTER='${CLUSTER:-}' PROBLEMS=${PROBLEMS:-0} '$self' _fleet 0)" \
+      --bind 'ctrl-y:execute-silent(tmux set-buffer -w -- {3})' \
+      --preview "'$self' _fpreview {1} {2} {3}" --preview-window 'right,40%,wrap' \
+      --expect=enter,alt-b,alt-e,alt-h,alt-c,alt-p,alt-k,alt-v) || return 0
+    key=$(head -1 <<<"$out"); IFS=$'\t' read -r c ns pod _ < <(sed -n 2p <<<"$out")
+    case $key in
+      alt-p) PROBLEMS=$(( 1 - ${PROBLEMS:-0} )) ;;
+      alt-k) ctx_menu; return ;;
+      alt-b) [[ -n $c ]] || continue
+             BASTION=$(bastion_for "$c")
+             if [[ -z $BASTION ]]; then echo "no bastion found for cluster '$c' (add \"$c<TAB>bastion name\" to $BMAP)"; pause
+             elif bastion_open; then PODQ=$pod pods_menu; fi
+             BASTION="" CTX="" ;;
+      alt-e) [[ -n $c ]] && events_of "$c" | less -S ;;
+      alt-v) [[ -n $pod ]] || continue
+             local t; t=$("$BIN/k8s-health" _target "$c" "$ns" "$pod")
+             [[ -n $t ]] && "$HOME/bin/tm-watch" add k8s "$t" "${t##*|} ($c)" ;;
+      alt-h) [[ -n $pod ]] && fleet_history "$c" "$ns" "$pod" ;;
+      alt-c) [[ -n $pod ]] && { fleet_claude "$c" "$ns" "$pod"; return 0; } ;;
+      *)     [[ -n $pod ]] && "$BIN/loki-fzf" -p "$pod" -s 1h ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# kubectl contexts
+#--------------------------------------------------------------------------
+K() {
+  if [[ -n ${BASTION:-} ]]; then bastion_master; timeout "${KTIMEOUT:-25}" ssh "${SSHO[@]}" "$BUSER@$BHOST" "kubectl $(printf '%q ' "$@")"
+  else timeout "${KTIMEOUT:-25}" kubectl --context "$CTX" "$@"; fi
+}
+
+# a command line for a new tmux window: kubectl ARGS… (via the bastion, with a terminal, in bastion mode)
+kwin() {
+  if [[ -n ${BASTION:-} ]]; then printf '%q ' ssh "${SSHO[@]}" -t "$BUSER@$BHOST" "kubectl $(printf '%q ' "$@")"
+  else printf '%q ' kubectl --context "$CTX" "$@"; fi
+}
+
+#--------------------------------------------------------------------------
+# bastions (bconn's list)
+#--------------------------------------------------------------------------
+bastions() {   # name<TAB>host<TAB>user<TAB>key
+  tail -n +2 "$CSV_FILE" 2>/dev/null | awk -F, -v home="$HOME" 'NF >= 3 && $1 != "" {
+      key = $4; sub(/^~/, home, key); gsub(/\r/, "", key); printf "%s\t%s\t%s\t%s\n", $1, $2, $3, key }'
+}
+
+bastion_load() {   # $BASTION → BHOST BUSER BKEY SSHO CTX
+  local line
+  line=$(bastions | awk -F'\t' -v n="$BASTION" '$1 == n {print; exit}')
+  [[ -n $line ]] || { echo "k8s-fzf: no bastion named '$BASTION' in $CSV_FILE" >&2; return 1; }
+  IFS=$'\t' read -r _ BHOST BUSER BKEY <<<"$line"
+  SSHO=(-i "$BKEY" -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30
+        -o ControlMaster=auto -o "ControlPath=$CACHE/ssh-%C" -o ControlPersist=10m)
+  # bastions are rebuilt often (new host key each time): don't check or record their keys,
+  # unless K8S_FZF_HOSTKEYS=strict (then a changed key stops and asks)
+  [[ ${K8S_FZF_HOSTKEYS:-} == strict ]] ||
+    SSHO+=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+  CTX=$BASTION
+}
+
+# the shared connection, started on its own (-fN) so no caller's pipe is held open for 10 min
+bastion_master() {   # [stderr file]
+  ssh "${SSHO[@]}" -O check "$BUSER@$BHOST" 2>/dev/null ||
+    timeout 30 ssh "${SSHO[@]}" -o ControlMaster=yes -fN "$BUSER@$BHOST" 2>"${1:-/dev/null}"
+}
+
+bastion_for() {   # fleet cluster → bastion name
+  local c=$1 b
+  b=$(awk -F'\t' -v c="$c" '$1 == c {print $2; exit}' "$BMAP" 2>/dev/null)
+  [[ -n $b ]] || b=$(bastions | awk -F'\t' -v c="$c" '$1 == c {print $1; exit}')
+  [[ -n $b ]] || b=$(bastions | awk -F'\t' -v c="$c" 'index(c, $1 " ") == 1 && length($1) > length(best) {best = $1} END {print best}')
+  printf '%s' "$b"
+}
+
+bastion_open() {   # connect (or reuse the connection); stop on a changed host key
+  local err a
+  bastion_load || { pause; return 1; }
+  [[ -r $BKEY ]] || { echo "${C_RED}can't read the key $BKEY${C_OFF}"; pause; return 1; }
+  ssh "${SSHO[@]}" -O check "$BUSER@$BHOST" 2>/dev/null && return 0
+  printf 'connecting to %s (%s@%s)…\n' "$BASTION" "$BUSER" "$BHOST"
+  bastion_master "$CACHE/ssherr"; local rc=$?
+  err=$(cat "$CACHE/ssherr" 2>/dev/null); : >"$CACHE/ssherr"
+  if grep -q 'REMOTE HOST IDENTIFICATION HAS CHANGED' <<<"$err"; then
+    printf '\n%s%s  The host key of %s has CHANGED since you last connected.  %s\n' "$C_RED" "$C_BOLD" "$BHOST" "$C_OFF"
+    grep -E 'fingerprint|SHA256:|Offending|ssh-keygen' <<<"$err" | sed 's/^/  /'
+    echo "  Usually the bastion was rebuilt; it can also mean someone is in the middle. Check with the team"
+    echo "  before you trust it, then remove the old key with the ssh-keygen line above."
+    read -rp "Continue anyway this time? Type yes: " a </dev/tty
+    if [[ $a != yes ]]; then ssh "${SSHO[@]}" -O exit "$BUSER@$BHOST" 2>/dev/null; return 1; fi
+  elif (( rc != 0 )); then
+    printf '%scan'"'"'t connect: %s%s\n' "$C_RED" "$(grep -v '^\s*$' <<<"$err" | tail -1)" "$C_OFF"
+    grep -q 'Host key verification failed' <<<"$err" && echo "(new host: connect once with bconn to accept its key)"
+    pause; return 1
+  fi
+  return 0
+}
+
+bastion_menu() {
+  local row
+  if [[ -n ${BASTION:-} ]]; then bastion_open && pods_menu; return; fi
+  [[ -r $CSV_FILE ]] || die "cannot read $CSV_FILE"
+  while :; do
+    row=$(bastions | while IFS=$'\t' read -r n h u _; do
+            if is_prod_ctx "$n"; then printf '%s\t%sPROD%s %-24s %s%s@%s%s\n' "$n" "$C_RED" "$C_OFF" "$n" "$C_DIM" "$u" "$h" "$C_OFF"
+            else printf '%s\t     %-24s %s%s@%s%s\n' "$n" "$n" "$C_DIM" "$u" "$h" "$C_OFF"; fi
+          done | fz -d $'\t' --with-nth 2 --prompt ' bastion ❯ ' --header 'Enter pods (kubectl on the bastion) · Esc quit') || return 0
+    BASTION=${row%%$'\t'*}
+    bastion_open && pods_menu
+    BASTION="" CTX=""
+  done
+}
+
+ctx_rows() {
+  kubectl config get-contexts -o name 2>/dev/null | while read -r c; do
+    if is_prod_ctx "$c"; then printf '%s\t%sPROD%s %s\n' "$c" "$C_RED" "$C_OFF" "$c"; else printf '%s\t     %s\n' "$c" "$c"; fi
+  done
+}
+
+pod_rows() {   # ns<TAB>pod<TAB>display
+  local out err
+  out=$(K get pods -A --no-headers -o wide 2>"$CACHE/kerr.$$")
+  err=$(grep -v '^E[0-9]\{4\} ' "$CACHE/kerr.$$" | tail -1 | cut -c1-200); : >"$CACHE/kerr.$$"
+  if [[ -z $out ]]; then
+    printf -- '-\t-\t%s%s%s\n' "$C_RED" "${err:-no pods, or no answer within ${KTIMEOUT:-25}s}" "$C_OFF"; return
+  fi
+  awk -v OFS='\t' -v red="$C_RED" -v yel="$C_YEL" -v dim="$C_DIM" -v cyn="$C_CYN" -v off="$C_OFF" <<<"$out" '
+    NF < 6 { next }
+    { st = $4; c = (st == "Running" || st == "Completed") ? dim : red
+      split($3, rd, "/"); if (rd[1] != rd[2] && st == "Running") c = yel
+      print $1, $2, sprintf("%s%-24s%s %-60s %s%-18s%s %5s %s %6s%s %s", cyn, $1, off, $2, c, st, off, $3, ($5 > 0 ? yel : dim) $5 "↻" off, dim, $6, off) }'
+}
+
+ctx_preview() {   # ns pod
+  [[ $1 == - ]] && return
+  K describe pod -n "$1" "$2" 2>&1 | sed -n '/^Status:/p;/^Node:/p;/^Start Time:/p;/^Controlled By:/p;/^Containers:/,/^Conditions:/{/^ *\(State\|Reason\|Exit Code\|Started\|Finished\|Last State\|Ready\|Restart Count\|Image\):/p;/^  [a-z0-9-]*:$/p};/^Events:/,$p'
+}
+
+ctx_delete() {   # ns pod
+  local a
+  echo
+  if is_prod_ctx "$CTX"; then printf '%s%s  %s looks like PRODUCTION  %s\n' "$C_RED" "$C_BOLD" "$CTX" "$C_OFF"; fi
+  printf 'Delete pod %s%s/%s%s in %s? Its controller (Deployment, StatefulSet…) starts a new one;\n' "$C_BOLD" "$1" "$2" "$C_OFF" "$CTX"
+  printf 'a bare pod is gone for good. Owner: %s\n' "$(K get pod -n "$1" "$2" -o jsonpath='{.metadata.ownerReferences[0].kind}/{.metadata.ownerReferences[0].name}' 2>/dev/null || echo '?')"
+  read -rp "Type the pod name to confirm: " a </dev/tty
+  if [[ $a == "$2" ]]; then K delete pod -n "$1" "$2" --wait=false && echo "${C_GRN}deleted${C_OFF}"; else echo "not deleted"; fi
+  pause
+}
+
+ctx_claude() {   # ns pod
+  local f=$CACHE/claude-$$.txt
+  { echo "kubectl context: $CTX${BASTION:+ (kubectl on bastion $BUSER@$BHOST)}"; K describe pod -n "$1" "$2" 2>&1; echo; echo "--- logs (last 200 lines, all containers) ---"
+    K logs -n "$1" "$2" --all-containers --prefix --tail 200 2>&1; } >"$f"
+  local how="always with --context $CTX"
+  [[ -n ${BASTION:-} ]] && how="run kubectl on the bastion: ssh -i $BKEY -o BatchMode=yes $BUSER@$BHOST 'kubectl …'"
+  "$BIN/claude-ask" -k k8s -n "k8s ${2:0:24}" -f "$f" \
+    "Pod $1/$2 in $CTX: describe output and recent logs below. Find what is wrong and recommend a fix. Read-only: run only kubectl get / describe / logs ($how); do not delete, restart, scale or edit anything without asking me first."
+}
+
+pods_menu() {
+  local out key ns pod env q=${PODQ:-}
+  PODQ=""
+  while :; do
+    env=$(printf 'CTX=%q BASTION=%q' "$CTX" "${BASTION:-}")
+    out=$(CTX=$CTX BASTION=${BASTION:-} "$self" _pods | fz -d $'\t' --with-nth 3 --query "$q" \
+      --prompt " ${BASTION:+bastion · }$CTX ❯ " \
+      --header "$(is_prod_ctx "$CTX" && printf '%sPROD%s ' "$C_RED" "$C_OFF")Enter logs · C-f follow · C-s shell · C-d describe · A-c ✻ Claude · C-x delete · C-y copy${BASTION:+ · A-k k9s} · C-u refresh · ? preview · Esc back" \
+      --bind "ctrl-u:reload($env '$self' _pods)" \
+      --bind 'ctrl-y:execute-silent(tmux set-buffer -w -- {2})' \
+      --preview "$env '$self' _cpreview {1} {2}" --preview-window 'right,40%,wrap,hidden' --bind '?:toggle-preview' \
+      --print-query --expect=enter,ctrl-f,ctrl-s,ctrl-d,ctrl-x,alt-c,alt-k) || return 0
+    q=$(sed -n 1p <<<"$out"); key=$(sed -n 2p <<<"$out"); IFS=$'\t' read -r ns pod _ < <(sed -n 3p <<<"$out")
+    if [[ $key == alt-k && -n ${BASTION:-} ]]; then
+      tmux new-window -n "k9s:${BASTION:0:16}" "$(printf '%q ' ssh "${SSHO[@]}" -t "$BUSER@$BHOST" k9s); read -rp 'k9s ended — Enter closes'"; continue
+    fi
+    [[ -n $pod && $pod != - ]] || continue
+    case $key in
+      ctrl-f) tmux new-window -n "log:${pod:0:20}" "$(kwin logs -n "$ns" "$pod" --all-containers --prefix -f --tail 200); read -rp 'stream ended — Enter closes'" ;;
+      ctrl-s) tmux new-window -n "sh:${pod:0:20}" "$(kwin exec -it -n "$ns" "$pod" -- sh -c 'command -v bash >/dev/null && exec bash || exec sh'); read -rp 'shell ended — Enter closes'" ;;
+      alt-k)  ;;
+      ctrl-d) K describe pod -n "$ns" "$pod" 2>&1 | less -S ;;
+      ctrl-x) ctx_delete "$ns" "$pod" ;;
+      alt-c)  ctx_claude "$ns" "$pod"; return 0 ;;
+      *)      K logs -n "$ns" "$pod" --all-containers --prefix --tail 2000 2>&1 | less -S +G ;;
+    esac
+  done
+}
+
+ctx_menu() {
+  local row
+  if [[ -n ${CTX:-} ]]; then pods_menu; return; fi
+  while :; do
+    row=$(ctx_rows | fz -d $'\t' --with-nth 2 --prompt ' kubectl context ❯ ' --header 'Enter pods · Esc quit') || return 0
+    CTX=${row%%$'\t'*}; pods_menu; CTX=""
+  done
+}
+
+#--------------------------------------------------------------------------
+case "${1:-}" in
+  _fleet)    fleet_rows "${2:-60}"; exit ;;
+  _fpreview) fleet_preview "$2" "$3" "$4"; exit ;;
+  _pods)     [[ -n ${BASTION:-} ]] && { bastion_load || exit; }; pod_rows; exit ;;
+  _cpreview) [[ -n ${BASTION:-} ]] && { bastion_load || exit; }; ctx_preview "$2" "$3"; exit ;;
+  _bastion)  bastion_for "$2"; echo; exit ;;
+  -h|--help) sed -n '2,28p' "$self" | sed 's/^# \{0,1\}//'; exit ;;
+esac
+trap 'rm -f "$CACHE/claude-$$.txt"' EXIT
+CLUSTER="" PROBLEMS=0 CTX="" KMODE=0 BASTION="" PODQ="" SSHO=()
+while getopts 'c:pkbh' o; do
+  case $o in c) CLUSTER=$OPTARG ;; p) PROBLEMS=1 ;; k) KMODE=1 ;; b) KMODE=2 ;; *) sed -n '2,28p' "$self" | sed 's/^# \{0,1\}//'; exit 0 ;; esac
+done
+shift $((OPTIND - 1))
+command -v fzf >/dev/null || die "needs fzf"
+case $KMODE in
+  1) CTX=${1:-}; ctx_menu ;;
+  2) BASTION=${1:-}; bastion_menu ;;
+  *) fleet_menu ;;
+esac

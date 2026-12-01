@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+# aws-ecs — ECS clusters → services → tasks, logs and shell access.
+#
+# Usage:
+#   aws-ecs [CLUSTER]       pick a cluster (skipped when there is only one),
+#                           then its services
+#
+# Services:  enter tasks · ctrl-l tail logs (new tmux window, follows)
+#            ctrl-e recent service events · ctrl-d task definition
+#            ctrl-f force new deployment (restart tasks)
+# Tasks:     enter shell into a container (ECS Exec, new tmux window)
+#            ctrl-l logs for that task · ctrl-d describe-tasks JSON
+# esc goes back a level. ECS Exec needs enableExecuteCommand on the service
+# and the session-manager-plugin installed locally.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- Clusters ----------------------------------------------------------------------------------
+src_clusters() {
+    local arns
+    arns="$(awsj ecs list-clusters | jq -r '.clusterArns[]')" || return 1
+    [ -n "$arns" ] || return 0
+    # shellcheck disable=SC2086
+    printf '%s\n' $arns | xargs -n 100 | while read -r b; do awsj ecs describe-clusters --clusters $b; done \
+        | jq -s '{clusters: (map(.clusters) | add)}' >"$AWSFZ_TMP/clusters.json"
+    jqf -r '.clusters[] | [.clusterName, .clusterName, (.status | st), (.activeServicesCount | tostring),
+        (.runningTasksCount | tostring), (.pendingTasksCount | if . > 0 then tostring | orange else tostring end),
+        (.registeredContainerInstancesCount | tostring),
+        ([.capacityProviders[]?] | join(",") | cell)] | @tsv' "$AWSFZ_TMP/clusters.json" | sort -f
+}
+H_CL=$'CLUSTER\tSTATUS\tSERVICES\tRUNNING\tPENDING\tEC2_HOSTS\tCAPACITY_PROVIDERS'
+
+# --- Services -----------------------------------------------------------------------------------
+src_services() {
+    local arns
+    arns="$(awsj ecs list-services --cluster "$CLUSTER" | jq -r '.serviceArns[]')" || return 1
+    if [ -z "$arns" ]; then echo '{"services":[]}' >"$AWSFZ_TMP/services.json"; return 0; fi
+    # shellcheck disable=SC2086
+    printf '%s\n' $arns | xargs -n 10 | while read -r b; do awsj ecs describe-services --cluster "$CLUSTER" --services $b; done \
+        | jq -s '{services: (map(.services) | add)}' >"$AWSFZ_TMP/services.json"
+    jqf -r '.services[] | (.deployments | map(select(.status == "PRIMARY")) | .[0]) as $p
+      | [.serviceName, .serviceName, (.status | st),
+         ("\(.runningCount)/\(.desiredCount)" + (if .pendingCount > 0 then " +\(.pendingCount)p" else "" end)) as $rc
+           | (if .desiredCount == 0 then ($rc | dim) elif .runningCount != .desiredCount then ($rc | orange) else ($rc | green) end),
+         (.launchType // (.capacityProviderStrategy[0].capacityProvider // "-")),
+         (.taskDefinition | split("/")[-1]),
+         ($p.rolloutState // "-" | st),
+         (if (.deployments | length) > 1 then "deploying" | orange else "-" end),
+         (if .enableExecuteCommand then "exec" else "-" end),
+         ($p.updatedAt // .createdAt | ago)] | @tsv' "$AWSFZ_TMP/services.json" | sort -f
+}
+H_SVC=$'SERVICE\tSTATUS\tRUNNING\tLAUNCH\tTASK_DEF\tROLLOUT\tDEPLOYS\tEXEC\tUPDATED'
+
+svc() { jq --arg s "$1" '.services[] | select(.serviceName == $s)' "$AWSFZ_TMP/services.json"; }
+prev_service() {
+    svc "$1" | jqf -r '{Service: .serviceName, Status: (.status | st), Desired: .desiredCount, Running: .runningCount, Pending: .pendingCount,
+        TaskDef: (.taskDefinition | split("/")[-1]), Launch: (.launchType // .capacityProviderStrategy),
+        Exec: .enableExecuteCommand, Scheduling: .schedulingStrategy,
+        LoadBalancers: [.loadBalancers[]? | "\(.targetGroupArn // .loadBalancerName | split("/")[-2] // .) → \(.containerName):\(.containerPort)"],
+        Subnets: .networkConfiguration.awsvpcConfiguration.subnets, SecurityGroups: .networkConfiguration.awsvpcConfiguration.securityGroups,
+        PublicIP: .networkConfiguration.awsvpcConfiguration.assignPublicIp} | kv'
+    section "Deployments"
+    svc "$1" | jqf -r '.deployments[] | [(.status | st), (.taskDefinition | split("/")[-1]), "\(.runningCount)/\(.desiredCount)", (.rolloutState // "-" | st), (.updatedAt | ago)] | @tsv' \
+        | table $'STATUS\tTASK_DEF\tRUNNING\tROLLOUT\tUPDATED'
+    section "Recent events"
+    svc "$1" | jqf -r '.events[:8][] | "\(.createdAt | d | dim) \(.message)"'
+}
+
+taskdef() { cached "td-$1" awsj ecs describe-task-definition --task-definition "$1"; }
+# Log targets of a task definition: "group<TAB>stream-prefix<TAB>container<TAB>region"
+log_targets() {
+    taskdef "$1" | jq -r '.taskDefinition.containerDefinitions[] | select(.logConfiguration.logDriver == "awslogs")
+        | [.logConfiguration.options["awslogs-group"], (.logConfiguration.options["awslogs-stream-prefix"] // ""), .name,
+           (.logConfiguration.options["awslogs-region"] // "")] | @tsv'
+}
+tail_logs() {  # taskdef [task-id]
+    local td="$1" task="${2:-}" t g p c r prefix
+    t="$(log_targets "$td")"
+    [ -n "$t" ] || { warn "no awslogs log configuration in $td"; awsfz_pause; return; }
+    if [ "$(wc -l <<<"$t")" -gt 1 ]; then
+        t="$(fzf --reverse --height=40% --border=rounded --border-label=" which container? " --delimiter=$'\t' --with-nth=3,1 <<<"$t")" || return
+    fi
+    IFS=$'\t' read -r g p c r <<<"$t"
+    prefix=""; [ -n "$p" ] && prefix="$p/$c/${task}"
+    awsfz_window "logs:${c}" aws logs tail "$g" ${prefix:+--log-stream-name-prefix "$prefix"} \
+        --follow --since 30m --format short ${r:+--region "$r"}
+    info "following $g${prefix:+ ($prefix*)} in a new window"
+}
+
+force_deploy() {
+    awsfz_confirm "Force a new deployment of $1 in $CLUSTER (tasks are replaced)?" || return
+    awsj ecs update-service --cluster "$CLUSTER" --service "$1" --force-new-deployment >/dev/null \
+        && ok "deployment started for $1 — watch it with ctrl-e"
+    awsfz_pause
+}
+
+services() {
+    export CLUSTER
+    rm -f "$AWSFZ_TMP/rows.src_services"; PICK_QUERY=""
+    while awsfz_pick --source src_services --header "$H_SVC" --title "ECS $CLUSTER" --preview prev_service \
+            --expect ctrl-l,ctrl-e,ctrl-d,ctrl-f \
+            --keys "enter: tasks · ctrl-l: logs · ctrl-e: events · ctrl-d: task def · ctrl-f: force deploy"; do
+        local s="$PICK_ID" td; td="$(svc "$s" | jq -r .taskDefinition)"
+        case "$PICK_KEY" in
+            ctrl-l) tail_logs "$td" ;;
+            ctrl-e) svc "$s" | jqf -r '.events[] | "\(.createdAt | d | dim) \(.message)"' | awsfz_page ;;
+            ctrl-d) taskdef "$td" | awsfz_json .taskDefinition ;;
+            ctrl-f) force_deploy "$s" ;;
+            *) SERVICE="$s" tasks ;;
+        esac
+    done
+}
+
+# --- Tasks ----------------------------------------------------------------------------------------
+src_tasks() {
+    local arns
+    arns="$( { awsj ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE"
+               awsj ecs list-tasks --cluster "$CLUSTER" --service-name "$SERVICE" --desired-status STOPPED; } | jq -r '.taskArns[]')"
+    if [ -z "$arns" ]; then echo '{"tasks":[]}' >"$AWSFZ_TMP/tasks.json"; return 0; fi
+    # shellcheck disable=SC2086
+    printf '%s\n' $arns | xargs -n 100 | while read -r b; do awsj ecs describe-tasks --cluster "$CLUSTER" --tasks $b; done \
+        | jq -s '{tasks: (map(.tasks) | add | sort_by(.desiredStatus != "RUNNING", .createdAt) )}' >"$AWSFZ_TMP/tasks.json"
+    jqf -r '.tasks[] | [.taskArn, (.taskArn | split("/")[-1]), (.lastStatus | st), (.healthStatus // "-" | st),
+        (.taskDefinition | split("/")[-1]), (.launchType // "-"), (.availabilityZone // "-"),
+        ([.attachments[]?.details[]? | select(.name == "privateIPv4Address") | .value] | .[0] // .containers[0].networkInterfaces[0].privateIpv4Address // "-"),
+        (.startedAt | ago), (.stoppedReason // "-" | .[0:50])] | @tsv' "$AWSFZ_TMP/tasks.json"
+}
+H_TASK=$'TASK\tSTATUS\tHEALTH\tTASK_DEF\tLAUNCH\tAZ\tPRIVATE_IP\tSTARTED\tSTOPPED_REASON'
+task() { jq --arg a "$1" '.tasks[] | select(.taskArn == $a)' "$AWSFZ_TMP/tasks.json"; }
+prev_task() {
+    task "$1" | jqf -r '{Task: (.taskArn | split("/")[-1]), Status: (.lastStatus | st), Desired: .desiredStatus, Health: .healthStatus,
+        CPU: .cpu, Memory: .memory, Started: (.startedAt | d), Stopped: (.stoppedAt | d), StoppedReason: .stoppedReason,
+        Exec: .enableExecuteCommand, Platform: .platformVersion, Group: .group} | kv'
+    section "Containers"
+    task "$1" | jqf -r '.containers[] | [.name, (.lastStatus | st), (.healthStatus // "-" | st), (.exitCode // "-" | tostring), (.reason // "-" | .[0:40]), (.image | split("/")[-1] | .[0:50])] | @tsv' \
+        | table $'CONTAINER\tSTATUS\tHEALTH\tEXIT\tREASON\tIMAGE'
+}
+exec_shell() {  # task-arn
+    local j c
+    j="$(task "$1")"
+    [ "$(jq -r .lastStatus <<<"$j")" = RUNNING ] || { warn "task is not running"; awsfz_pause; return; }
+    [ "$(jq -r .enableExecuteCommand <<<"$j")" = true ] || { warn "ECS Exec is not enabled on this task (enableExecuteCommand)"; awsfz_pause; return; }
+    c="$(jq -r '.containers[] | select(.lastStatus == "RUNNING") | .name' <<<"$j")"
+    [ "$(wc -l <<<"$c")" -gt 1 ] && { c="$(fzf --reverse --height=40% --border=rounded --border-label=" container " <<<"$c")" || return; }
+    local id="${1##*/}"
+    awsfz_window "exec:$c" aws ecs execute-command --cluster "$CLUSTER" --task "$1" --container "$c" \
+        --interactive --command "/bin/sh -c 'command -v bash >/dev/null && exec bash || exec sh'"
+    info "opened a shell in $c (${id:0:12}) in a new window"
+}
+tasks() {
+    export SERVICE
+    rm -f "$AWSFZ_TMP/rows.src_tasks"
+    local q="$PICK_QUERY"; PICK_QUERY=""
+    while awsfz_pick --source src_tasks --header "$H_TASK" --title "Tasks $SERVICE" --preview prev_task \
+            --expect ctrl-l,ctrl-d --keys "enter: shell (ECS Exec) · ctrl-l: logs · ctrl-d: JSON"; do
+        case "$PICK_KEY" in
+            ctrl-l) tail_logs "$(task "$PICK_ID" | jq -r .taskDefinition)" "${PICK_ID##*/}" ;;
+            ctrl-d) task "$PICK_ID" | awsfz_json ;;
+            *) exec_shell "$PICK_ID" ;;
+        esac
+    done
+    PICK_QUERY="$q"
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    if [ -n "$AWSFZ_PLAIN" ]; then
+        if [ -n "${1:-}" ]; then CLUSTER="$1"; export CLUSTER; awsfz_plain "$H_SVC" src_services
+        else awsfz_plain "$H_CL" src_clusters; fi
+        exit
+    fi
+    if [ -n "${1:-}" ]; then CLUSTER="$1"; services; exit; fi
+    awsfz_rows src_clusters >/dev/null || exit 1
+    if [ "$(wc -l <"$AWSFZ_TMP/rows.src_clusters")" -eq 1 ]; then
+        CLUSTER="$(cut -f1 "$AWSFZ_TMP/rows.src_clusters")"; services; exit
+    fi
+    while awsfz_pick --source src_clusters --header "$H_CL" --title "ECS clusters" --keys "enter: services"; do
+        CLUSTER="$PICK_ID"; local q="$PICK_QUERY"; services; PICK_QUERY="$q"
+    done
+}
+awsfz_run "$@"

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# ProxyCommand stub that ssh-config-gen writes for SSM-only hosts (see
+# ~/.config/ec2-fzf/ssm-profiles). The ssh() wrapper in ~/.bashrc spots this
+# and runs gotoaws instead; this only runs when plain /usr/bin/ssh is used.
+#   ec2-ssm-only <instance-id> <profile> <region>
+# ssh hides a ProxyCommand's stderr unless -v, so write to the terminal.
+msg="This host is SSM-only (no SSH). Connect with:
+    gotoaws ec2 session -t $1 --profile $2 --region $3"
+{ echo "$msg" >/dev/tty; } 2>/dev/null || echo "$msg" >&2
+exit 1

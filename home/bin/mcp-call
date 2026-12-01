@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+# mcp-call — call one tool on an HTTP MCP server and print its text result (usually JSON).
+#
+#   mcp-call SERVER TOOL ['{"arg":"value"}']
+#   mcp-call SERVER                       list the server's tools
+#
+# SERVER is a name from ~/.claude.json mcpServers (loki-mcp, loki-eu-mcp, k8s-metrics,
+# cloudtrail-mcp…) or an https URL. Used by loki-fzf, k8s-fzf, k8s-health, what-changed
+# and morning-brief, so the scripts reach the same read-only services Claude does.
+# A session is cached per server in $XDG_RUNTIME_DIR/mcp-call (re-made when it expires).
+# Exit status: 0 ok, 1 transport / server error, 2 the tool reported an error (text on stderr).
+set -u
+srv=${1:?usage: mcp-call SERVER [TOOL [JSON]]} tool=${2:-} args=${3:-"{}"}
+
+if [[ $srv == https://* ]]; then url=$srv
+else
+  url=$(jq -r --arg s "$srv" '.mcpServers[$s].url // empty' "$HOME/.claude.json" 2>/dev/null)
+  [[ -n $url ]] || { echo "mcp-call: no MCP server '$srv' in ~/.claude.json" >&2; exit 1; }
+fi
+
+cache=${XDG_RUNTIME_DIR:-$HOME/.cache}/mcp-call
+mkdir -p -m 700 "$cache"
+sfile=$cache/$(printf '%s' "$url" | md5sum | cut -c1-12)
+H=(-H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream')
+
+session() {
+  local sid
+  sid=$(curl -sS -m 15 -D - -o /dev/null "${H[@]}" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"mcp-call","version":"1"}}}' \
+    "$url" | awk -F': ' 'tolower($1)=="mcp-session-id"{print $2}' | tr -d '\r')
+  curl -sS -m 15 -o /dev/null "${H[@]}" ${sid:+-H "Mcp-Session-Id: $sid"} \
+    -d '{"jsonrpc":"2.0","method":"notifications/initialized"}' "$url"
+  printf '%s' "$sid" >"$sfile"
+}
+
+rpc() {   # method params → JSON-RPC response (SSE "data:" lines unwrapped)
+  local sid; sid=$(cat "$sfile" 2>/dev/null)
+  curl -sS -m "${MCP_TIMEOUT:-60}" "${H[@]}" ${sid:+-H "Mcp-Session-Id: $sid"} \
+    -d "$(jq -cn --arg m "$1" --argjson p "$2" '{jsonrpc:"2.0",id:2,method:$m,params:$p}')" "$url" |
+    sed -n 's/^data: //p; /^{/p'
+}
+
+[[ -s $sfile ]] || session
+if [[ -z $tool ]]; then method=tools/list params='{}'
+else method=tools/call params=$(jq -cn --arg n "$tool" --argjson a "$args" '{name:$n,arguments:$a}') || exit 1; fi
+
+out=$(rpc "$method" "$params")
+if [[ -z $out ]] || jq -e '.error and ((.error.message // "") | test("session"; "i"))' <<<"$out" >/dev/null 2>&1; then
+  session; out=$(rpc "$method" "$params")
+fi
+[[ -n $out ]] || { echo "mcp-call: no answer from $url" >&2; exit 1; }
+if jq -e '.error' <<<"$out" >/dev/null 2>&1; then   # JSON-RPC error object, or a plain HTTP error ("invalid_token")
+  jq -r '"mcp-call: " + (.error | if type == "object" then .message // "error" else tostring end)' <<<"$out" >&2; exit 1
+fi
+
+if [[ -z $tool ]]; then jq -r '.result.tools[] | "\(.name)\t\(.description | split("\n")[0])"' <<<"$out"; exit; fi
+jq -r '[.result.content[]? | select(.type=="text") | .text] | join("\n")' <<<"$out"
+jq -e '.result.isError == true' <<<"$out" >/dev/null 2>&1 && exit 2
+exit 0

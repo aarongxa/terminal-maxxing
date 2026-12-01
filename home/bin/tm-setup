@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# tm-setup — first-time setup: logins, clipboard history, preferences, then a health check.
+#
+#   tm-setup             walk through every step (Alt+m F); safe to run again: anything already
+#                        working is shown and kept unless you choose to change it
+#   tm-setup STEP        one step: logins · clipboard · prefs · ssh · check
+#
+# Logins are written to ~/.config/<tool>/credentials (mode 600). Tokens are typed hidden and
+# never passed on a command line; each login is tested right after you enter it.
+# The first time tmux starts without a finished setup, a message points here (once a day).
+set -u
+umask 077
+BIN=$(dirname "$(readlink -f "$0")")
+TM_DIR=$HOME/.config/terminal-maxxing
+DONE=$TM_DIR/setup-done
+
+. "$TM_DIR/palette.sh" 2>/dev/null
+B=$'\e[1m' D=$'\e[2m' G=$'\e[32m' R=$'\e[31m' Y=$'\e[33m' O=$'\e[0m'
+say()  { printf '\n%s━━ %s%s\n' "$B" "$*" "$O"; }
+ok()   { printf '  %s✔%s %s\n' "$G" "$O" "$*"; }
+bad()  { printf '  %s✖%s %s\n' "$R" "$O" "$*"; }
+note() { printf '  %s%s%s\n' "$D" "$*" "$O"; }
+# no terminal (a script, a pipe): every question answers "no" and nothing is written
+TTY=0; { exec 3</dev/tty; } 2>/dev/null && TTY=1
+yes()  { local a=""; (( TTY )) && read -rp "  $1 [Y/n] " a <&3 || return 1; [[ $a != [nN]* ]]; }
+no()   { local a=""; (( TTY )) && read -rp "  $1 [y/N] " a <&3 || return 1; [[ $a == [yY]* ]]; }
+ask()  { local a=""; (( TTY )) && read -rep "  $1${2:+ [$2]}: " a <&3; printf '%s' "${a:-${2:-}}"; }
+secret() { local a=""; (( TTY )) && { read -rsp "  $1 (hidden): " a <&3; echo >&2; }; printf '%s' "$a"; }
+
+write_cred() {   # file KEY=value… — replaces those keys, keeps any other lines; mode 600
+  local f=$1 kv keys=() tmp; shift
+  mkdir -p -m 700 "${f%/*}"
+  for kv in "$@"; do keys+=("${kv%%=*}"); done
+  tmp=$(mktemp "${f%/*}/.credentials.XXXXXX") || return 1
+  { [[ -r $f ]] && grep -v -E "^($(IFS='|'; echo "${keys[*]}"))=" "$f"
+    printf '%s\n' "$@"; } >"$tmp"
+  chmod 600 "$tmp" && mv "$tmp" "$f"
+}
+
+check() {   # tool → its _check line; the file wins over any env var while testing
+  local t=$1 out rc
+  out=$(env -u JIRA_URL -u JIRA_EMAIL -u JIRA_TOKEN -u JENKINS_URL -u JENKINS_USER -u JENKINS_TOKEN \
+            -u ZABBIX_URL -u ZABBIX_TOKEN -u INCIDENT_API_KEY \
+        timeout 25 "$BIN/$t-fzf" _check 2>&1); rc=$?
+  out=$(grep -v '^\s*$' <<<"$out" | tail -1); out=${out#*-fzf: }
+  (( rc == 124 )) && out="no answer in 25 s (VPN?)"
+  printf '%s' "$out"; return $rc
+}
+
+file_mode_ok() { [[ ! -e $1 ]] || [[ $(stat -c %a "$1") =~ ^[0-7]00$ ]]; }
+
+login_step() {   # tool title file "fields…" — fields: KEY:prompt:default:secret
+  local t=$1 title=$2 f=$3 res spec k p d s v vals=() tries
+  shift 3
+  printf '\n  %s%s%s\n' "$B" "$title" "$O"
+  if [[ -e $f ]] && ! file_mode_ok "$f"; then
+    bad "$f can be read by other users ($(stat -c %a "$f"))"
+    yes "Make it private (chmod 600)?" && chmod 600 "$f" && ok "now 600"
+  fi
+  if [[ -r $f ]] && res=$(check "$t"); then
+    ok "$res"
+    no "Enter a different login?" || return 0
+  elif [[ -r $f ]]; then
+    bad "${res:-failed}"
+    yes "Enter the login again?" || return 0
+  else
+    note "not set up"
+    yes "Set it up now?" || return 0
+  fi
+  for tries in 1 2 3; do
+    vals=()
+    for spec in "$@"; do
+      IFS=: read -r k p d s <<<"$spec"
+      d=${d//§/:}    # URLs in defaults: § stands for :
+      if [[ $s == secret ]]; then v=$(secret "$p"); else v=$(ask "$p" "$d"); fi
+      [[ -n $v ]] || { bad "$k is empty — skipped"; return 0; }
+      vals+=("$k=$v")
+    done
+    write_cred "$f" "${vals[@]}" || { bad "could not write $f"; return 1; }
+    unset vals
+    if res=$(check "$t"); then ok "$res  (saved in ${f/#$HOME/\~}, mode 600)"; return 0; fi
+    bad "${res:-login failed}"
+    (( tries < 3 )) && yes "Try again?" || { note "kept in ${f/#$HOME/\~}; fix it later with: tm-setup logins"; return 0; }
+  done
+}
+
+logins() {
+  local res
+  say "Logins  (each is tested; Enter keeps the [default])"
+  local email; email=$(git config --global user.email 2>/dev/null)
+  login_step jira "Jira + Confluence  (token: id.atlassian.com → Security → API tokens → Create)" \
+    "$HOME/.config/jira-fzf/credentials" \
+    "JIRA_URL:Site:https§//your-site.atlassian.net:" "JIRA_EMAIL:E-mail:$email:" "JIRA_TOKEN:API token::secret"
+  [[ -r $HOME/.config/jira-fzf/credentials ]] && { res=$(check confluence) && ok "Confluence: $res" || bad "Confluence: $res"; }
+  login_step jenkins "Jenkins  (token: Jenkins → your name → Security → API Token → Add new token)" \
+    "$HOME/.config/jenkins-fzf/credentials" \
+    "JENKINS_URL:Jenkins URL::" "JENKINS_USER:User (your e-mail):$email:" "JENKINS_TOKEN:API token::secret"
+  login_step zabbix "Zabbix  (token: Zabbix → User settings → API tokens → Create API token)" \
+    "$HOME/.config/zabbix-fzf/credentials" \
+    "ZABBIX_URL:Zabbix URL:https§//zabbix.example.com:" "ZABBIX_TOKEN:API token::secret"
+  login_step incident "incident.io  (key: Settings → API keys → Add; tick \"View data…\" and \"View all incident data\")" \
+    "$HOME/.config/incident-fzf/credentials" \
+    "INCIDENT_API_KEY:API key::secret"
+  printf '\n  %sClaude Code%s\n' "$B" "$O"
+  if [[ -r $HOME/.claude/.credentials.json ]]; then ok "logged in"; else note "not logged in: run  claude  once and log in"; fi
+}
+
+clipboard() {
+  say "Clipboard history  (Alt+y)"
+  if "$BIN/clip-history" _check >/dev/null 2>&1; then ok "on — $("$BIN/clip-history" _check)"; return 0; fi
+  note "Keeps what you copy in tmux, encrypted with a passphrase of its own. Leaves out AWS sign-in"
+  note "links, private keys and tokens. Alt+y lists it; Enter copies again, A-p pastes."
+  yes "Turn it on?" || { note "later: clip-history setup"; return 0; }
+  "$BIN/clip-history" setup
+}
+
+prefs() {
+  say "Preferences  (all of these: Alt+m O, any time)"
+  local a v k
+  if no "Pick a colour theme now?"; then "$BIN/tm-theme"; fi
+  echo "  Launcher menu (Alt+m):  1 large — everything in one list   2 medium — most used + more…   3 small — 8 sections"
+  a=$(ask "Size" "$("$BIN/tm-options" get @tm_menu_size)")
+  case $a in 1|large) v=large ;; 2|medium) v=medium ;; 3|small) v=small ;; *) v=$a ;; esac
+  [[ $v =~ ^(large|medium|small)$ ]] && "$BIN/tm-options" set @tm_menu_size "$v" --no-reload
+  echo "  Status bar pills:"
+  for k in "@tm_alerts:Zabbix + incident.io alerts" "@tm_k8s:failing production pods" "@tm_watch:󰈈 watches" "@tm_claude_usage:Claude plan usage"; do
+    v=$("$BIN/tm-options" get "${k%%:*}")
+    if [[ $v == off ]]; then no "Show ${k#*:}?" && "$BIN/tm-options" set "${k%%:*}" on --no-reload
+    else yes "Show ${k#*:}?" || "$BIN/tm-options" set "${k%%:*}" off --no-reload; fi
+  done
+  tmux has-session 2>/dev/null && tmux source-file "$HOME/.tmux.conf" && ok "applied"
+}
+
+ssh_step() {
+  say "SSH config for AWS hosts"
+  [[ -x $BIN/ssh-config-gen ]] || { note "ssh-config-gen not installed"; return 0; }
+  if [[ -e $HOME/.ssh/config.d/aws.conf ]]; then ok "~/.ssh/config.d/aws.conf exists"; no "Build it again?" || return 0
+  else no "Build ~/.ssh/config.d/aws.conf now (ssh-config-gen)?" || return 0; fi
+  "$BIN/ssh-config-gen"
+}
+
+check_step() {
+  say "Health check  (tm-doctor)"
+  "$BIN/tm-doctor"
+}
+
+hint() {   # tmux start: one message a day until setup has run
+  [[ -e $DONE ]] && return 0
+  local s=$TM_DIR/.setup-hint
+  [[ -e $s ]] && (( EPOCHSECONDS - $(stat -c %Y "$s") < 86400 )) && return 0
+  mkdir -p "$TM_DIR" && : >"$s"
+  sleep 2
+  tmux display-message -d 12000 "👋 New here? Alt+m F (or tm-setup) sets up logins, clipboard history and the status bar"
+}
+
+all() {
+  printf '%sterminal-maxxing setup%s — logins, clipboard history, preferences, then a health check.\n' "$B" "$O"
+  printf '%sEvery step can be skipped and run again later (tm-setup STEP). Ctrl+c stops.%s\n' "$D" "$O"
+  logins; clipboard; prefs; ssh_step; check_step
+  mkdir -p "$TM_DIR" && date '+%F %T' >"$DONE"
+  say "Done"
+  note "Alt+m launcher · myhelp cheat sheet · tm-doctor health check · tm-setup runs this again"
+}
+
+case "${1:-}" in
+  "")        all ;;
+  logins)    logins ;;
+  clipboard) clipboard ;;
+  prefs)     prefs ;;
+  ssh)       ssh_step ;;
+  check)     check_step ;;
+  _hint)     hint ;;
+  *)         sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac

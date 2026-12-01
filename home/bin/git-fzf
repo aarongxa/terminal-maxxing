@@ -1,0 +1,361 @@
+#!/usr/bin/env bash
+# git-fzf — combined git actions from an fzf menu, run in the current repo.
+#
+#   git-fzf            menu (prefix G · Alt+m G · shell: gf)
+#   git-fzf -l         list the actions and exit
+#
+# Every git command is printed before it runs ($ git ...), so you see exactly
+# what happened. Actions that rewrite pushed history or throw away work ask first.
+#
+#   a  add all + commit             A  add all + commit + push
+#   s  pick files + commit          c  commit what is staged
+#   i  add all + commit, Claude drafts the message (you edit it first)
+#   m  amend: add all to the last commit      M  reword the last commit
+#   u  undo last commit (changes kept staged)
+#   y  sync: pull --rebase + push   b  new branch + push -u
+#   w  switch branch (stashes and restores your changes)
+#   z  stash all with a message     Z  stash list: pop / apply / drop
+#   f  fixup: fold staged changes into an older commit (autosquash)
+#   d  discard changes in picked files        x  delete merged branches
+#   l  log browser (Enter copies the hash)
+set -u
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_PNK=$'\e[38;2;255;121;198m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme) override the Dracula defaults above
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+info()  { echo "${C_ORG}$*${C_OFF}"; }
+ok()    { echo "${C_GRN}✔ $*${C_OFF}"; }
+g() {    # show the command (args with spaces quoted), then run it
+  local a shown=""
+  for a; do [[ "$a" == *[[:space:]]* || -z "$a" ]] && shown+=" '$a'" || shown+=" $a"; done
+  printf '%s$ git%s%s\n' "$C_DIM" "$shown" "$C_OFF"; git "$@"
+}
+yes_no() { local a; read -rp "$1 [y/N] " a </dev/tty; [[ "${a,,}" == y || "${a,,}" == yes ]]; }
+
+#--------------------------------------------------------------------------
+# repo state
+#--------------------------------------------------------------------------
+branch()      { git symbolic-ref --quiet --short HEAD 2>/dev/null || echo "(detached $(git rev-parse --short HEAD 2>/dev/null))"; }
+upstream()    { git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null; }
+has_commits() { git rev-parse --verify -q HEAD >/dev/null; }
+dirty()       { [[ -n "$(git status --porcelain)" ]]; }
+staged()      { ! git diff --cached --quiet 2>/dev/null; }
+# HEAD (or $1) already on the upstream branch? Then rewriting it needs a force push.
+pushed()      { local u; u=$(upstream) && git merge-base --is-ancestor "${1:-HEAD}" "$u" 2>/dev/null; }
+
+default_branch() {
+  local b
+  b=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) && { echo "${b#origin/}"; return; }
+  for b in main master; do git show-ref --verify -q "refs/heads/$b" && { echo "$b"; return; }; done
+  echo main
+}
+
+status_line() {   # branch ↑ahead ↓behind · staged / changed / untracked
+  local b u ab="" s c n
+  b=$(branch); u=$(upstream)
+  if [[ -n "$u" ]]; then
+    read -r behind ahead < <(git rev-list --left-right --count "$u...HEAD" 2>/dev/null)
+    ab=" ${C_DIM}→ $u${C_OFF}"; (( ahead )) && ab+=" ${C_GRN}↑$ahead${C_OFF}"; (( behind )) && ab+=" ${C_RED}↓$behind${C_OFF}"
+  else
+    ab=" ${C_DIM}(no upstream)${C_OFF}"
+  fi
+  s=$(git diff --cached --name-only | wc -l); c=$(git diff --name-only | wc -l)
+  n=$(git ls-files --others --exclude-standard | wc -l)
+  printf '%s %s%s  ·  %s staged · %s changed · %s untracked\n' \
+    "${C_PUR}${C_BOLD}$(basename "$(git rev-parse --show-toplevel)")${C_OFF}" "${C_CYN}$b${C_OFF}" "$ab" \
+    "${C_GRN}$s${C_OFF}" "${C_YEL}$c${C_OFF}" "${C_RED}$n${C_OFF}"
+}
+
+#--------------------------------------------------------------------------
+# building blocks
+#--------------------------------------------------------------------------
+ask_msg() {   # ask_msg [default] → prints the message; fails on empty
+  local m
+  IFS= read -e -r -p "${C_BOLD}Commit message:${C_OFF} " -i "${1:-}" m </dev/tty || return 1
+  [[ -n "${m// /}" ]] || { info "empty message: cancelled"; return 1; }
+  printf '%s' "$m"
+}
+
+push_cur() {
+  if ! git remote | grep -q .; then info "no remote configured: not pushed"; return 1; fi
+  if [[ -n "$(upstream)" ]]; then g push
+  else g push -u "$(git remote | grep -m1 -x origin || git remote | head -1)" HEAD; fi
+}
+
+# file picker over `git status`: Tab marks several, preview shows the diff
+pick_files() {   # pick_files PROMPT → newline-separated paths
+  git -c core.quotePath=false status --porcelain=v1 -uall |
+    awk '{ st = substr($0, 1, 2); p = substr($0, 4); sub(/.* -> /, "", p); printf "%s\t%s\n", st, p }' |
+    fz -m -d $'\t' --prompt "$1 ❯ " \
+       --header 'Tab mark · Ctrl-a all · Enter done · Esc cancel   (XY: X staged, Y worktree, ?? new)' \
+       --bind 'ctrl-a:select-all' \
+       --preview 'f={2}; if [ {1} = "??" ]; then bat --color=always --style=numbers "$f" 2>/dev/null || cat "$f"; else git diff --color=always HEAD -- "$f" 2>/dev/null || git diff --color=always -- "$f"; fi' \
+       --preview-window 'right,60%' | cut -f2
+}
+
+# Claude / Gemini drafts a one-line subject from the staged diff.
+# TMUX vars are cleared so the tmux tab-state hooks don't fire for this run.
+claude_msg() {
+  command -v claude >/dev/null || { info "claude not found"; return 1; }
+  local diff
+  diff=$(git diff --cached --stat; echo; git diff --cached | head -c 60000)
+  echo "${C_DIM}asking Claude for a message…${C_OFF}" >&2
+  printf '%s' "$diff" | env -u TMUX -u TMUX_PANE timeout 90 claude -p --model haiku \
+    "Write a git commit subject line for the staged diff on stdin: imperative mood, at most 72 characters, no trailing period, no quotes, no prefix like 'feat:' unless the repo history uses them. Recent subjects for style: $(git log -5 --format='%s' 2>/dev/null | paste -sd'|'). Reply with the subject line only." \
+    2>/dev/null | head -1 | sed 's/^["`'"'"']//; s/["`'"'"']$//'
+}
+
+gemini_msg() {
+  command -v gemini >/dev/null || { info "gemini not found"; return 1; }
+  local diff model="${GEMINI_MODEL:-gemini-4-neon}"
+  case "$model" in neon|Neon|NEON) model="gemini-4-neon" ;; esac
+  diff=$(git diff --cached --stat; echo; git diff --cached | head -c 60000)
+  echo "${C_DIM}asking Gemini ($model) for a message…${C_OFF}" >&2
+  printf '%s' "$diff" | env -u TMUX -u TMUX_PANE timeout 90 gemini --skip-trust -m "$model" -p \
+    "Write a git commit subject line for the staged diff on stdin: imperative mood, at most 72 characters, no trailing period, no quotes, no prefix like 'feat:' unless the repo history uses them. Recent subjects for style: $(git log -5 --format='%s' 2>/dev/null | paste -sd'|'). Reply with the subject line only." \
+    2>/dev/null | grep -v '^Warning:' | head -1 | sed 's/^["`'"'"']//; s/["`'"'"']$//'
+}
+
+#--------------------------------------------------------------------------
+# actions
+#--------------------------------------------------------------------------
+act_add_commit() {   # $1 = push after? $2 = claude|gemini?
+  dirty || { info "nothing to commit"; return; }
+  local msg draft="" ai="${2:-}"
+  g add -A
+  if [[ "$ai" == gemini ]]; then
+    draft=$(gemini_msg) || true
+    [[ -z "$draft" ]] && info "no draft from Gemini; type one"
+  elif [[ -n "$ai" ]]; then
+    if [[ "${TM_AI:-$(tmux show -gqv @tm_ai 2>/dev/null || true)}" == gemini ]] || { ! command -v claude >/dev/null 2>&1 && command -v gemini >/dev/null 2>&1; }; then
+      draft=$(gemini_msg) || true
+      [[ -z "$draft" ]] && info "no draft from Gemini; type one"
+    else
+      draft=$(claude_msg) || true
+      [[ -z "$draft" ]] && info "no draft from Claude; type one"
+    fi
+  fi
+  msg=$(ask_msg "$draft") || { g reset -q; info "unstaged again"; return; }
+  g commit -m "$msg" && ok "committed" || return
+  [[ -n "${1:-}" ]] && push_cur
+}
+
+act_pick_commit() {
+  dirty || { info "nothing to commit"; return; }
+  local files msg
+  mapfile -t files < <(pick_files "add")
+  (( ${#files[@]} )) || { info "no files picked"; return; }
+  g add -A -- "${files[@]}"
+  git diff --cached --stat
+  msg=$(ask_msg) || { g restore --staged -- "${files[@]}" 2>/dev/null || g reset -q -- "${files[@]}"; return; }
+  g commit -m "$msg" && ok "committed ${#files[@]} file(s)"
+  yes_no "Push now?" && push_cur
+}
+
+act_commit_staged() {
+  staged || { info "nothing staged (use a / s)"; return; }
+  git diff --cached --stat
+  local msg; msg=$(ask_msg) || return
+  g commit -m "$msg" && ok "committed"
+}
+
+warn_pushed() {   # warn_pushed REV WHAT
+  if pushed "$1"; then
+    echo "${C_RED}${C_BOLD}$2 is already pushed to $(upstream).${C_OFF} Changing it means a force push afterwards."
+    yes_no "Continue anyway?" || return 1
+  fi
+}
+
+act_amend() {
+  has_commits || { info "no commits yet"; return; }
+  warn_pushed HEAD "The last commit" || return
+  g add -A && g commit --amend --no-edit && ok "amended: $(git log -1 --format='%h %s')"
+}
+
+act_reword() {
+  has_commits || { info "no commits yet"; return; }
+  warn_pushed HEAD "The last commit" || return
+  local msg; msg=$(ask_msg "$(git log -1 --format=%s)") || return
+  g commit --amend --only -m "$msg" && ok "reworded"
+}
+
+act_undo() {
+  has_commits || { info "no commits yet"; return; }
+  git rev-parse -q --verify HEAD~1 >/dev/null || { info "this is the first commit; nothing to undo onto"; return; }
+  echo "Undo: ${C_BOLD}$(git log -1 --format='%h %s')${C_OFF}  (its changes stay staged)"
+  warn_pushed HEAD "That commit" || return
+  yes_no "Undo it?" && g reset --soft HEAD~1 && ok "undone; changes are staged"
+}
+
+act_sync() {
+  [[ -n "$(upstream)" ]] || { info "no upstream yet: pushing with -u"; push_cur; return; }
+  g pull --rebase --autostash && push_cur && ok "in sync with $(upstream)"
+}
+
+act_new_branch() {
+  local name
+  IFS= read -e -r -p "${C_BOLD}New branch name:${C_OFF} " name </dev/tty
+  [[ -n "$name" ]] || return
+  g switch -c "$name" || return
+  yes_no "Push it and set upstream?" && push_cur
+}
+
+act_switch() {
+  local pick b stashed=""
+  pick=$(git for-each-ref --sort=-committerdate refs/heads refs/remotes \
+           --format=$'%(refname:short)\t%(committerdate:relative)\t%(subject)' |
+         grep -v -e '^origin/HEAD' -e $'^origin\t' |
+         awk -F'\t' -v cur="$(branch)" -v a="$C_CYN" -v d="$C_DIM" -v o="$C_OFF" '$1 != cur { printf "%s\t%s%-32s%s %s%-16s%s %s\n", $1, a, $1, o, d, $2, o, $3 }' |
+         fz -d $'\t' --with-nth 2 --prompt 'switch to ❯ ' --header 'remote branches (origin/…) become a local tracking branch' \
+            --preview 'git log --oneline --graph --color=always -20 {1}' --preview-window 'down,50%') || return
+  b=${pick%%$'\t'*}
+  if dirty; then g stash push -u -m "git-fzf: before switching to $b" && stashed=1; fi
+  if [[ "$b" == */* ]] && git show-ref --verify -q "refs/remotes/$b"; then g switch --track "$b" 2>/dev/null || g switch "${b#*/}"
+  else g switch "$b"; fi || { [[ -n "$stashed" ]] && g stash pop; return; }
+  [[ -n "$stashed" ]] && { g stash pop || info "stash kept (conflict): fix, then 'git stash drop'"; }
+  ok "on $(branch)"
+}
+
+act_stash() {
+  dirty || { info "nothing to stash"; return; }
+  local m; IFS= read -e -r -p "${C_BOLD}Stash message:${C_OFF} " m </dev/tty
+  g stash push -u -m "${m:-git-fzf $(date +%F_%T)}" && ok "stashed"
+}
+
+act_stash_list() {
+  local out key s
+  out=$(git stash list --format=$'%gd\t%cr\t%gs' |
+        fz -d $'\t' --with-nth 1,2,3 --expect=ctrl-a,ctrl-x --prompt 'stash ❯ ' \
+           --header 'Enter pop · Ctrl-a apply (keep it) · Ctrl-x drop' \
+           --preview 'git stash show -p --include-untracked --color=always {1}' --preview-window 'down,60%') || return
+  key=$(head -1 <<<"$out"); s=$(sed -n 2p <<<"$out" | cut -f1)
+  [[ -n "$s" ]] || { info "no stashes"; return; }
+  case "$key" in
+    ctrl-a) g stash apply "$s" ;;
+    ctrl-x) yes_no "Drop $s for good?" && g stash drop "$s" ;;
+    *)      g stash pop "$s" ;;
+  esac
+}
+
+act_fixup() {
+  has_commits || { info "no commits yet"; return; }
+  if ! staged; then
+    dirty || { info "nothing to fold in"; return; }
+    yes_no "Nothing staged. Stage everything?" && g add -A || return
+  fi
+  local sha
+  sha=$(git log --color=always --format='%C(yellow)%h%C(reset) %s %C(blue)(%cr)%C(reset)' -40 |
+        fz --prompt 'fold staged changes into ❯ ' --header 'the commit is rewritten; later commits are replayed on top' \
+           --preview 'git show --color=always --stat {1}' --preview-window 'down,50%' | awk '{print $1}') || return
+  [[ -n "$sha" ]] || return
+  warn_pushed "$sha" "Commit $sha" || return
+  local subj; subj=$(git log -1 --format=%s "$sha")
+  g commit --fixup="$sha" || return
+  if git rev-parse -q --verify "$sha~1" >/dev/null; then
+    printf '%s$ git rebase -i --autosquash --autostash %s~1%s\n' "$C_DIM" "$sha" "$C_OFF"
+    GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --autostash "$sha~1"
+  else
+    printf '%s$ git rebase -i --autosquash --autostash --root%s\n' "$C_DIM" "$C_OFF"
+    GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --autostash --root
+  fi && ok "folded into \"$subj\"" || info "rebase stopped: fix conflicts, then git rebase --continue (or --abort)"
+}
+
+act_discard() {
+  dirty || { info "nothing to discard"; return; }
+  local files f
+  mapfile -t files < <(pick_files "discard")
+  (( ${#files[@]} )) || return
+  echo "${C_RED}${C_BOLD}Throw away all changes in:${C_OFF}"; printf '  %s\n' "${files[@]}"
+  echo "${C_DIM}(new untracked files are deleted; this can't be undone)${C_OFF}"
+  yes_no "Discard?" || return
+  for f in "${files[@]}"; do
+    if git ls-files --error-unmatch -- "$f" >/dev/null 2>&1; then g restore --staged --worktree --source=HEAD -- "$f" 2>/dev/null || g checkout HEAD -- "$f"
+    else printf '%s$ rm -- %s%s\n' "$C_DIM" "$f" "$C_OFF"; rm -- "$f"; fi
+  done
+  ok "discarded ${#files[@]} file(s)"
+}
+
+act_clean_branches() {
+  local base cur del
+  base=$(default_branch); cur=$(branch)
+  git remote | grep -q . && g fetch --prune --quiet
+  mapfile -t del < <(git branch --format='%(refname:short)' --merged "$base" | grep -vx -e "$base" -e "$cur" |
+    fz -m --prompt "delete (merged into $base) ❯ " --header 'all marked · Tab unmark · Enter delete · Esc cancel' \
+       --bind 'load:select-all' --preview 'git log --oneline --color=always -10 {}')
+  (( ${#del[@]} )) || { info "nothing to delete"; return; }
+  g branch -d -- "${del[@]}" && ok "deleted ${#del[@]} branch(es)"
+}
+
+act_log() {
+  local sha
+  sha=$(git log --graph --color=always --format='%C(yellow)%h%C(reset) %s %C(blue)%cr%C(reset) %C(dim)%an%C(reset)%C(auto)%d' -300 |
+        fz --prompt 'log ❯ ' --header 'Enter copies the hash · Esc back' \
+           --preview 'h=$(grep -o "[0-9a-f]\{7,\}" <<< {} | head -1); [ -n "$h" ] && git show --color=always --stat -p "$h" | head -300' \
+           --preview-window 'down,60%' | grep -o '[0-9a-f]\{7,\}' | head -1) || return
+  [[ -n "$sha" ]] || return
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -- "$sha"; tmux display-message "copied $sha"; else echo "$sha"; pause; fi
+}
+
+#--------------------------------------------------------------------------
+# menu
+#--------------------------------------------------------------------------
+ACTIONS=$'a\tAdd all + commit\tgit add -A · commit -m
+A\tAdd all + commit + push\tgit add -A · commit -m · push (-u first time)
+s\tPick files + commit\tfzf multi-select (diff preview) · add · commit -m · push?
+c\tCommit staged\tcommit -m with only what is staged
+i\tAdd all + commit, Claude drafts the message\tclaude -p (Haiku) writes a subject; you edit it before committing
+I\tAdd all + commit, Gemini drafts the message\tgemini -m gemini-4-neon writes a subject; you edit it before committing
+m\tAmend: add all to last commit\tgit add -A · commit --amend --no-edit
+M\tReword last commit\tcommit --amend --only -m
+u\tUndo last commit\treset --soft HEAD~1 (changes stay staged)
+y\tSync\tpull --rebase --autostash · push
+b\tNew branch + push\tswitch -c · push -u
+w\tSwitch branch\tstash → switch (local or remote) → stash pop
+z\tStash all\tstash push -u -m
+Z\tStash list\tpop / apply / drop with diff preview
+f\tFixup into older commit\tcommit --fixup · rebase --autosquash
+d\tDiscard changes in files\trestore / delete picked files (asks first)
+x\tDelete merged branches\tfetch --prune · branch -d (merged into the default branch)
+l\tLog browser\tgraph + diff preview, Enter copies the hash'
+
+run_action() {
+  case "$1" in
+    a) act_add_commit ;;            A) act_add_commit push ;;
+    s) act_pick_commit ;;           c) act_commit_staged ;;
+    i) act_add_commit "" claude ;;  I) act_add_commit "" gemini ;;
+    m) act_amend ;;
+    M) act_reword ;;                u) act_undo ;;
+    y) act_sync ;;                  b) act_new_branch ;;
+    w) act_switch ;;                z) act_stash ;;
+    Z) act_stash_list ;;            f) act_fixup ;;
+    d) act_discard ;;               x) act_clean_branches ;;
+    l) act_log; return 1 ;;         # no pause after the log browser
+  esac
+  return 0                          # show the result screen whatever the action returned
+}
+
+case "${1:-}" in
+  -l) cut -f1,2 <<<"$ACTIONS" | tr '\t' ' '; exit 0 ;;
+  -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+esac
+
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
+  echo "git-fzf: $(pwd) is not inside a git repo"; [[ -t 0 ]] && pause; exit 1; }
+cd "$(git rev-parse --show-toplevel)" || exit 1
+
+while :; do
+  pick=$(awk -F'\t' -v a="$C_PNK" -v d="$C_DIM" -v o="$C_OFF" '{ printf "%s\t%s%s%s  %-44s %s%s%s\n", $1, a, $1, o, $2, d, $3, o }' <<<"$ACTIONS" |
+    fz -d $'\t' --with-nth 2 --prompt ' git ❯ ' --header "$(status_line)" \
+       --bind 'a:become(echo a),A:become(echo A),s:become(echo s),c:become(echo c),i:become(echo i),m:become(echo m),M:become(echo M),u:become(echo u),y:become(echo y),b:become(echo b),w:become(echo w),z:become(echo z),Z:become(echo Z),f:become(echo f),d:become(echo d),x:become(echo x),l:become(echo l),/:show-input+change-prompt( search ❯ )' \
+       --no-input --preview 'git -c color.status=always status -sb | head -30; echo; git log --oneline --color=always -8' \
+       --preview-window 'right,40%' | cut -f1) || exit 0
+  [[ -n "$pick" ]] || exit 0
+  clear; status_line; echo
+  run_action "$pick" && { echo; pause; }
+done

@@ -1,0 +1,5 @@
+# ec2-fzf key overrides — one per line, first match wins.
+#   <instance-id>=<path>    or    <AWS KeyName>=<path>
+# Entries are appended automatically when you pick a key in the fallback prompt.
+# Example:
+# my-keypair=~/.ssh/my-keypair.pem

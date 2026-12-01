@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# aws-audit — security posture checklist for the current account.
+#
+# Usage:
+#   aws-audit [-A] [-o]
+#     -A   run the regional checks in every enabled region
+#          (default: the current region; GuardDuty is always checked everywhere)
+#     -o   also save the report to ~/aws-reports/audit-<profile>-<time>.txt
+#
+# Each check prints PASS / WARN / FAIL with the offenders and a short fix hint:
+#   account   root MFA + root access keys, password policy, console users
+#             without MFA, access keys > 90 days, credentials unused > 90 days
+#   detection CloudTrail multi-region trail logging, GuardDuty in every region,
+#             Security Hub, AWS Config, IAM Access Analyzer
+#   storage   S3 account public access block, public buckets (policy or ACL),
+#             EBS encryption by default, unencrypted EBS volumes / RDS,
+#             publicly accessible RDS
+#   network   security groups open to 0.0.0.0/0 or ::/0 on 22, 3389, 3306,
+#             5432, 6379, 9200, 27017 or all ports; IMDSv1 allowed on running
+#             instances; default VPC in use
+# Read-only: nothing is changed. Piped = plain text.
+# Drill down with aws-iam, aws-security, aws-guardduty, aws-vpc sg, aws-s3.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+RISKY_PORTS="22 3389 3306 5432 6379 9200 27017"
+
+# res STATUS "check" "detail" ["fix"] [offender lines on stdin when "-" given as $5]
+res() {
+    local s="$1" c="$2" d="$3" fix="${4:-}" col
+    case "$s" in PASS) col="$C_GREEN" ;; WARN) col="$C_ORA" ;; FAIL) col="$C_RED$C_B" ;; *) col="$C_DIM" ;; esac
+    printf '  %s%-4s%s  %-46s %s\n' "$col" "$s" "$C_RST" "$c" "$d"
+    if [ "${5:-}" = - ]; then
+        awk -v D="$C_DIM" -v Z="$C_RST" 'NR <= 15 { print "          " $0 } END { if (NR > 15) printf "          %s... and %d more%s\n", D, NR - 15, Z }'
+    fi
+    [ -n "$fix" ] && [ "$s" != PASS ] && printf '          %s-> %s%s\n' "$C_DIM" "$fix" "$C_RST"
+    return 0
+}
+
+# --- Account / IAM -------------------------------------------------------------------------------
+check_account() {
+    local t="$AWSFZ_TMP/acct" n
+    aws iam get-account-summary --output json >"$t.sum" 2>/dev/null &
+    aws iam get-account-password-policy --output json >"$t.pw" 2>/dev/null &
+    cred_report >"$t.cred" 2>"$t.cred.err" &
+    wait
+
+    section "Account and IAM"
+    if [ -s "$t.sum" ]; then
+        [ "$(jq '.SummaryMap.AccountMFAEnabled' "$t.sum")" = 1 ] \
+            && res PASS "Root account MFA" "enabled" \
+            || res FAIL "Root account MFA" "NOT enabled" "sign in as root and add a hardware/virtual MFA device"
+        [ "$(jq '.SummaryMap.AccountAccessKeysPresent' "$t.sum")" = 0 ] \
+            && res PASS "Root access keys" "none" \
+            || res FAIL "Root access keys" "root has access keys" "delete the root access keys (IAM > Security credentials as root)"
+    else
+        res INFO "Root account" "cannot read iam get-account-summary"
+    fi
+
+    if [ -s "$t.pw" ]; then
+        local weak
+        weak="$(jq -r '.PasswordPolicy | [
+            (if (.MinimumPasswordLength // 0) < 14 then "min length \(.MinimumPasswordLength) (<14)" else empty end),
+            (if .RequireSymbols != true then "no symbols required" else empty end),
+            (if .RequireNumbers != true then "no numbers required" else empty end),
+            (if .RequireUppercaseCharacters != true or .RequireLowercaseCharacters != true then "mixed case not required" else empty end),
+            (if (.PasswordReusePrevention // 0) < 5 then "reuse prevention \(.PasswordReusePrevention // 0) (<5)" else empty end)] | join(", ")' "$t.pw")"
+        [ -z "$weak" ] && res PASS "Password policy" "$(jq -r '.PasswordPolicy | "min \(.MinimumPasswordLength), reuse \(.PasswordReusePrevention // 0), max age \(.MaxPasswordAge // "none")"' "$t.pw")" \
+                       || res WARN "Password policy" "$weak" "IAM > Account settings > edit password policy (CIS: 14+, all classes, reuse 24)"
+    else
+        res FAIL "Password policy" "none set (AWS defaults)" "IAM > Account settings > set a password policy"
+    fi
+
+    if [ ! -s "$t.cred" ]; then
+        res INFO "Credential report" "not available: $(head -c 150 "$t.cred.err")"
+        return
+    fi
+    jq -r '.[] | select(.user != "<root_account>" and .password_enabled == "true" and .mfa_active != "true") | "\(.user)  (console, password last used \(.password_last_used | .[0:10]))"' "$t.cred" >"$t.nomfa"
+    n="$(wc -l <"$t.nomfa")"
+    [ "$n" = 0 ] && res PASS "Console users without MFA" "none" \
+                 || res FAIL "Console users without MFA" "$n user(s)" "enforce MFA, or remove the console password (aws-iam -> ctrl-x)" - <"$t.nomfa"
+
+    jqf -r '.[] | .user as $u | (1, 2) as $k
+        | select(.["access_key_\($k)_active"] == "true")
+        | (.["access_key_\($k)_last_rotated"] | days) as $age | select($age != null and $age > 90)
+        | "\($u)  key \($k)  \($age) days old"' "$t.cred" >"$t.oldkeys"
+    n="$(wc -l <"$t.oldkeys")"
+    [ "$n" = 0 ] && res PASS "Access keys older than 90 days" "none" \
+                 || res WARN "Access keys older than 90 days" "$n key(s)" "rotate them (aws-iam -> ctrl-k)" - <"$t.oldkeys"
+
+    jqf -r '.[] | select(.user != "<root_account>") | .user as $u
+        | ([ (if .password_enabled == "true" then {k: "password", l: (.password_last_used | days), c: (.user_creation_time | days)} else empty end),
+             (if .access_key_1_active == "true" then {k: "key 1", l: (.access_key_1_last_used_date | days), c: (.access_key_1_last_rotated | days)} else empty end),
+             (if .access_key_2_active == "true" then {k: "key 2", l: (.access_key_2_last_used_date | days), c: (.access_key_2_last_rotated | days)} else empty end)]
+           | map(select((.l // .c // 0) > 90)) | map("\(.k) \(if .l == null then "never used" else "unused \(.l)d" end)")) as $s
+        | select($s | length > 0) | "\($u)  \($s | join(", "))"' "$t.cred" >"$t.unused"
+    n="$(wc -l <"$t.unused")"
+    [ "$n" = 0 ] && res PASS "Credentials unused for 90+ days" "none" \
+                 || res WARN "Credentials unused for 90+ days" "$n user(s)" "disable them (aws-iam stale, aws-iam -> ctrl-x)" - <"$t.unused"
+}
+
+cred_report() {  # → JSON array on stdout (same approach as aws-iam)
+    local st
+    for _ in $(seq 1 20); do
+        st="$(aws iam generate-credential-report --query State --output text 2>&1)" || { echo "$st" >&2; return 1; }
+        [ "$st" = COMPLETE ] && break; sleep 1
+    done
+    aws iam get-credential-report --query Content --output text | base64 -d >"$AWSFZ_TMP/creds.csv" || return 1
+    python3 -c 'import csv, json, sys; print(json.dumps(list(csv.DictReader(open(sys.argv[1])))))' "$AWSFZ_TMP/creds.csv"
+}
+
+# --- Detection ------------------------------------------------------------------------------------
+# GuardDuty status per region (boto3 threads) → "region STATUS" lines
+gd_regions() {
+    python3 -c '
+import sys, boto3, concurrent.futures as cf
+sess = boto3.Session()
+regions = sys.stdin.read().split()
+clients = {r: sess.client("guardduty", region_name=r) for r in regions}
+def check(r):
+    try:
+        g = clients[r]
+        ids = g.list_detectors().get("DetectorIds", [])
+        if not ids:
+            return r + " OFF"
+        return r + " " + g.get_detector(DetectorId=ids[0]).get("Status", "UNKNOWN")
+    except Exception as e:
+        return r + " ERROR(" + type(e).__name__ + ")"
+with cf.ThreadPoolExecutor(20) as ex:
+    for out in ex.map(check, regions):
+        print(out)
+'
+}
+
+check_detection() {
+    local t="$AWSFZ_TMP/det"
+    aws cloudtrail describe-trails --include-shadow-trails --output json >"$t.trails" 2>/dev/null &
+    { awsfz_regions | gd_regions >"$t.gd"; } &
+    wait
+    section "Logging and detection"
+
+    local mr
+    mr="$(jq -r '.trailList[] | select(.IsMultiRegionTrail) | .TrailARN' "$t.trails" 2>/dev/null)"
+    if [ -z "$mr" ]; then
+        res FAIL "CloudTrail multi-region trail" "none" "create a multi-region trail to S3 (management events, log file validation)"
+    else
+        local a ok_trail="" lines=""
+        while read -r a; do
+            local logging home
+            home="$(jq -r --arg a "$a" '.trailList[] | select(.TrailARN == $a) | .HomeRegion' "$t.trails")"
+            logging="$(aws cloudtrail get-trail-status --name "$a" --region "$home" --query IsLogging --output text 2>/dev/null)"
+            lines+="${a##*/} (home $home) logging=$logging"$'\n'
+            [ "$logging" = True ] && ok_trail="${a##*/}"
+        done <<<"$mr"
+        [ -n "$ok_trail" ] && res PASS "CloudTrail multi-region trail" "$ok_trail is logging" \
+                           || res FAIL "CloudTrail multi-region trail" "exists but NOT logging" "aws cloudtrail start-logging --name <trail>" - <<<"${lines%$'\n'}"
+    fi
+
+    local off total
+    total="$(wc -l <"$t.gd")"
+    off="$(awk '$2 != "ENABLED" { print $1 "  " $2 }' "$t.gd" | sort)"
+    if [ "$total" = 0 ]; then res INFO "GuardDuty" "could not list regions"
+    elif [ -z "$off" ]; then res PASS "GuardDuty, every region" "enabled in all $total regions"
+    else res FAIL "GuardDuty, every region" "off in $(wc -l <<<"$off") of $total regions" "enable GuardDuty everywhere (ideally via Organizations delegated admin)" - <<<"$off"
+    fi
+}
+
+check_services_region() {  # region → Security Hub / Config / Access Analyzer lines
+    local r="$1" t="$AWSFZ_TMP/svc.$1"
+    [ -f "$AWSFZ_TMP/reg.$r.done" ] || {
+    aws securityhub describe-hub --region "$r" --query HubArn --output text >"$t.hub" 2>/dev/null &
+    aws configservice describe-configuration-recorder-status --region "$r" --query 'ConfigurationRecordersStatus[?recording==`true`] | length(@)' --output text >"$t.cfg" 2>/dev/null &
+    aws accessanalyzer list-analyzers --region "$r" --query 'analyzers[?status==`ACTIVE`] | length(@)' --output text >"$t.aa" 2>/dev/null &
+    wait; }
+    [ -s "$t.hub" ] && res PASS "Security Hub ($r)" "enabled" || res WARN "Security Hub ($r)" "not enabled" "enable Security Hub with the AWS Foundational Security Best Practices standard"
+    [ "$(cat "$t.cfg" 2>/dev/null)" -ge 1 ] 2>/dev/null && res PASS "AWS Config ($r)" "recording" || res WARN "AWS Config ($r)" "not recording" "set up a Config recorder (all resources) and delivery channel"
+    [ "$(cat "$t.aa" 2>/dev/null)" -ge 1 ] 2>/dev/null && res PASS "IAM Access Analyzer ($r)" "active analyzer" || res WARN "IAM Access Analyzer ($r)" "none" "create an account (or organization) analyzer; it is free"
+}
+
+# --- S3 -------------------------------------------------------------------------------------------
+# Public bucket scan in one python process (boto3, 32 threads): much faster than
+# two aws CLI processes per bucket. Input: "bucket region" lines; output: offenders.
+public_buckets() {
+    python3 -c '
+import sys, boto3, concurrent.futures as cf
+from botocore.config import Config
+sess = boto3.Session()
+cfg = Config(retries={"max_attempts": 5, "mode": "standard"}, max_pool_connections=32)
+clients = {}
+def client(r):
+    if r not in clients:
+        clients[r] = sess.client("s3", region_name=r, config=cfg)
+    return clients[r]
+def check(line):
+    b, r = line.split()
+    c, why = client(r), []
+    try:
+        if c.get_bucket_policy_status(Bucket=b)["PolicyStatus"]["IsPublic"]:
+            why.append("policy is public")
+    except Exception:
+        pass
+    try:
+        g = [x for x in c.get_bucket_acl(Bucket=b)["Grants"]
+             if any(k in x["Grantee"].get("URI", "") for k in ("AllUsers", "AuthenticatedUsers"))]
+        if g:
+            why.append("ACL grants " + ",".join(x["Grantee"]["URI"].split("/")[-1] + ":" + x["Permission"] for x in g))
+    except Exception:
+        pass
+    return "%s  (%s, %s)" % (b, r, "; ".join(why)) if why else None
+lines = [l for l in sys.stdin.read().splitlines() if l.strip()]
+for r in {l.split()[1] for l in lines}:
+    client(r)
+with cf.ThreadPoolExecutor(32) as ex:
+    for out in ex.map(check, lines):
+        if out:
+            print(out)
+'
+}
+
+check_s3() {
+    local t="$AWSFZ_TMP/s3" acct
+    acct="$(aws sts get-caller-identity --query Account --output text 2>/dev/null)"
+    aws s3control get-public-access-block --account-id "$acct" --region us-east-1 --output json >"$t.pab" 2>/dev/null &
+    aws s3api list-buckets --max-buckets 1000 --output json >"$t.buckets" 2>/dev/null &
+    wait
+    section "S3"
+    if [ -s "$t.pab" ] && [ "$(jq '[.PublicAccessBlockConfiguration[]] | all' "$t.pab")" = true ]; then
+        res PASS "S3 account public access block" "all four settings on"
+    elif [ -s "$t.pab" ]; then
+        res WARN "S3 account public access block" "partial: $(jq -r '.PublicAccessBlockConfiguration | to_entries | map(select(.value != true) | .key) | join(", ") + " off"' "$t.pab")" "turn on all four unless a bucket must be public (S3 > Block Public Access settings for this account)"
+    else
+        res WARN "S3 account public access block" "not set" "S3 > Block Public Access settings for this account > block all"
+    fi
+    local n
+    n="$(jq '.Buckets | length' "$t.buckets" 2>/dev/null || echo 0)"
+    jq -r '.Buckets[] | "\(.Name) \(.BucketRegion // "us-east-1")"' "$t.buckets" 2>/dev/null \
+        | public_buckets | sort >"$t.public"
+    if [ ! -s "$t.public" ]; then res PASS "Public buckets (policy or ACL)" "none of $n buckets"
+    else res FAIL "Public buckets (policy or ACL)" "$(wc -l <"$t.public") of $n buckets" "review each; block public access unless it serves public content (prefer CloudFront + OAC)" - <"$t.public"
+    fi
+}
+
+# --- Regional storage / network / compute -----------------------------------------------------------
+# Fetch every regional input for check_region / check_services_region in ONE
+# python process (boto3 threads) instead of ~10 aws CLI processes per region.
+# Writes the same files those functions would otherwise fetch themselves.
+prefetch_regions() {  # regions on stdin
+    python3 -c '
+import sys, json, os, boto3, concurrent.futures as cf
+from botocore.config import Config
+tmp = os.environ["AWSFZ_TMP"]
+sess = boto3.Session()
+cfg = Config(retries={"max_attempts": 5, "mode": "standard"})
+regions = sys.stdin.read().split()
+cl = {(svc, r): sess.client(svc, region_name=r, config=cfg) for r in regions
+      for svc in ("ec2", "rds", "securityhub", "config", "accessanalyzer")}
+def pages(c, op, key, **kw):
+    out = []
+    for p in c.get_paginator(op).paginate(**kw):
+        out += p.get(key, [])
+    return out
+def w(path, data):
+    with open(path, "w") as f:
+        f.write(data if isinstance(data, str) else json.dumps(data, default=str))
+def region(r):
+    t = "%s/reg.%s" % (tmp, r); s = "%s/svc.%s" % (tmp, r)
+    ec2, rds = cl[("ec2", r)], cl[("rds", r)]
+    jobs = {
+      t + ".ebsdef": lambda: str(ec2.get_ebs_encryption_by_default()["EbsEncryptionByDefault"]),
+      t + ".vols": lambda: [{"id": v["VolumeId"], "size": v["Size"], "state": v["State"],
+                             "att": (v.get("Attachments") or [{}])[0].get("InstanceId")}
+                            for v in pages(ec2, "describe_volumes", "Volumes", Filters=[{"Name": "encrypted", "Values": ["false"]}])],
+      t + ".rds": lambda: [{"id": d["DBInstanceIdentifier"], "enc": d.get("StorageEncrypted"), "pub": d.get("PubliclyAccessible"),
+                            "engine": d["Engine"]} for d in pages(rds, "describe_db_instances", "DBInstances")],
+      t + ".sg": lambda: {"SecurityGroups": pages(ec2, "describe_security_groups", "SecurityGroups")},
+      t + ".eni": lambda: [{"vpc": n.get("VpcId"), "groups": [g["GroupId"] for g in n.get("Groups", [])]}
+                           for n in pages(ec2, "describe_network_interfaces", "NetworkInterfaces")],
+      t + ".ec2": lambda: [{"id": i["InstanceId"], "tokens": i.get("MetadataOptions", {}).get("HttpTokens"),
+                            "ep": i.get("MetadataOptions", {}).get("HttpEndpoint"),
+                            "name": next((x["Value"] for x in i.get("Tags", []) if x["Key"] == "Name"), None)}
+                           for rv in pages(ec2, "describe_instances", "Reservations",
+                                           Filters=[{"Name": "instance-state-name", "Values": ["running"]}]) for i in rv["Instances"]],
+      t + ".defvpc": lambda: "\t".join(v["VpcId"] for v in ec2.describe_vpcs(Filters=[{"Name": "is-default", "Values": ["true"]}])["Vpcs"]),
+      s + ".hub": lambda: cl[("securityhub", r)].describe_hub()["HubArn"],
+      s + ".cfg": lambda: str(sum(1 for x in cl[("config", r)].describe_configuration_recorder_status()["ConfigurationRecordersStatus"] if x.get("recording"))),
+      s + ".aa": lambda: str(sum(1 for x in cl[("accessanalyzer", r)].list_analyzers()["analyzers"] if x["status"] == "ACTIVE")),
+    }
+    return [(path, fn) for path, fn in jobs.items()]
+def run(job):
+    path, fn = job
+    try:
+        w(path, fn())
+    except Exception:
+        w(path, "")
+with cf.ThreadPoolExecutor(24) as ex:
+    list(ex.map(run, [j for r in regions for j in region(r)]))
+for r in regions:
+    open("%s/reg.%s.done" % (tmp, r), "w").close()
+'
+}
+
+check_region() {
+    local r="$1" t="$AWSFZ_TMP/reg.$1"
+    [ -f "$t.done" ] || {
+    aws ec2 get-ebs-encryption-by-default --region "$r" --query EbsEncryptionByDefault --output text >"$t.ebsdef" 2>/dev/null &
+    aws ec2 describe-volumes --region "$r" --filters Name=encrypted,Values=false --output json \
+        --query 'Volumes[].{id:VolumeId,size:Size,state:State,att:Attachments[0].InstanceId}' >"$t.vols" 2>/dev/null &
+    aws rds describe-db-instances --region "$r" --output json \
+        --query 'DBInstances[].{id:DBInstanceIdentifier,enc:StorageEncrypted,pub:PubliclyAccessible,engine:Engine}' >"$t.rds" 2>/dev/null &
+    aws ec2 describe-security-groups --region "$r" --output json >"$t.sg" 2>/dev/null &
+    aws ec2 describe-network-interfaces --region "$r" --output json \
+        --query 'NetworkInterfaces[].{vpc:VpcId,groups:Groups[].GroupId}' >"$t.eni" 2>/dev/null &
+    aws ec2 describe-instances --region "$r" --filters Name=instance-state-name,Values=running --output json \
+        --query 'Reservations[].Instances[].{id:InstanceId,tokens:MetadataOptions.HttpTokens,ep:MetadataOptions.HttpEndpoint,name:Tags[?Key==`Name`]|[0].Value}' >"$t.ec2" 2>/dev/null &
+    aws ec2 describe-vpcs --region "$r" --filters Name=is-default,Values=true --query 'Vpcs[].VpcId' --output text >"$t.defvpc" 2>/dev/null &
+    wait; }
+
+    section "Storage, network and compute · $r"
+    case "$(cat "$t.ebsdef" 2>/dev/null)" in
+        True) res PASS "EBS encryption by default" "on" ;;
+        False) res WARN "EBS encryption by default" "off" "aws ec2 enable-ebs-encryption-by-default --region $r" ;;
+        *) res INFO "EBS encryption by default" "unknown (no access?)" ;;
+    esac
+
+    local n
+    jq -r '.[] | "\(.id)  \(.size)G  \(.state)  \(.att // "unattached")"' "$t.vols" 2>/dev/null >"$t.vols.l"
+    n="$(wc -l <"$t.vols.l")"
+    [ "$n" = 0 ] && res PASS "Unencrypted EBS volumes" "none" \
+                 || res WARN "Unencrypted EBS volumes" "$n volume(s)" "snapshot -> copy with encryption -> new volume; or replace on next rebuild" - <"$t.vols.l"
+
+    jq -r '.[] | select(.enc != true) | "\(.id)  \(.engine)"' "$t.rds" 2>/dev/null >"$t.rdsenc"
+    n="$(wc -l <"$t.rdsenc")"
+    [ "$n" = 0 ] && res PASS "Unencrypted RDS instances" "none" \
+                 || res WARN "Unencrypted RDS instances" "$n instance(s)" "restore an encrypted copy of a snapshot and switch over" - <"$t.rdsenc"
+    jq -r '.[] | select(.pub == true) | "\(.id)  \(.engine)"' "$t.rds" 2>/dev/null >"$t.rdspub"
+    n="$(wc -l <"$t.rdspub")"
+    [ "$n" = 0 ] && res PASS "Publicly accessible RDS" "none" \
+                 || res FAIL "Publicly accessible RDS" "$n instance(s)" "modify-db-instance --no-publicly-accessible (and check its security group)" - <"$t.rdspub"
+
+    jqf -r --arg ports "$RISKY_PORTS" --slurpfile eni "$t.eni" '
+        ($eni[0] // [] | [.[].groups[]] | unique) as $used
+        | ($ports | split(" ") | map(tonumber)) as $risky
+        | .SecurityGroups[] | .GroupId as $g | .GroupName as $gn
+        | .IpPermissions[]
+        | ([(.IpRanges // [])[] | select(.CidrIp == "0.0.0.0/0") | "0.0.0.0/0"] + [(.Ipv6Ranges // [])[] | select(.CidrIpv6 == "::/0") | "::/0"]) as $open
+        | select($open | length > 0)
+        | (if .IpProtocol == "-1" then "all traffic"
+           elif .FromPort == null then null
+           else ([$risky[] as $p | select(.FromPort <= $p and .ToPort >= $p) | $p]) as $hit
+             | if (.ToPort - .FromPort) >= 1000 then "\(.IpProtocol) \(.FromPort)-\(.ToPort)"
+               elif ($hit | length) > 0 then "\(.IpProtocol) \($hit | map(tostring) | join(","))"
+               else null end end) as $what
+        | select($what != null)
+        | "\($g)  \($gn | .[0:40])  \($what) from \($open | unique | join(" "))\(if ($used | index($g)) then "" else "  (not attached)" end)"' \
+        "$t.sg" 2>/dev/null | sort -u >"$t.sgopen"
+    n="$(wc -l <"$t.sgopen")"
+    [ "$n" = 0 ] && res PASS "Security groups open to the internet" "none on risky ports" \
+                 || res FAIL "Security groups open to the internet" "$n rule(s) on $RISKY_PORTS/all" "restrict to known CIDRs or use SSM Session Manager instead of open SSH/RDP (aws-vpc sg)" - <"$t.sgopen"
+
+    jq -r '.[] | select(.ep != "disabled" and .tokens != "required") | "\(.id)  \(.name // "-")"' "$t.ec2" 2>/dev/null >"$t.imds"
+    n="$(wc -l <"$t.imds")"
+    [ "$n" = 0 ] && res PASS "IMDSv1 on running instances" "IMDSv2 required everywhere" \
+                 || res WARN "IMDSv1 on running instances" "$n instance(s) allow IMDSv1" "aws ec2 modify-instance-metadata-options --http-tokens required --instance-id <id> (test the app first)" - <"$t.imds"
+
+    local dv
+    dv="$(tr -s '\t ' '\n' <"$t.defvpc" 2>/dev/null | grep -v '^None$' | head -1)"
+    if [ -z "$dv" ]; then res PASS "Default VPC" "none"
+    else
+        n="$(jq --arg v "$dv" '[.[] | select(.vpc == $v)] | length' "$t.eni" 2>/dev/null || echo 0)"
+        [ "$n" = 0 ] && res WARN "Default VPC" "$dv exists, unused" "delete it so nothing lands there by accident" \
+                     || res WARN "Default VPC" "$dv in use ($n network interfaces)" "move workloads to a purpose-built VPC; the default VPC has public subnets"
+    fi
+}
+
+report() {
+    local regions="$AWS_REGION"
+    [ -n "${AUDIT_ALL:-}" ] && regions="$(awsfz_regions)"
+    local d="$AWSFZ_TMP/out"; mkdir -p "$d"
+    info "auditing $(awsfz_where)${AUDIT_ALL:+ (all regions)}… (credential report, GuardDuty everywhere, S3 bucket checks)"
+    check_account >"$d/1" &
+    check_detection >"$d/2" &
+    check_s3 >"$d/4" &
+    {   # one boto3 process fetches every region's inputs, then the checks read the files
+        printf '%s\n' $regions | prefetch_regions
+        for r in $regions; do
+            check_services_region "$r" >"$d/3.$r" &
+            check_region "$r" >"$d/5.$r" &
+        done
+        wait
+    } &
+    wait
+    { section "Detection services"; for r in $regions; do cat "$d/3.$r" 2>/dev/null; done; } >"$d/3"
+    {
+        printf '%sSecurity audit%s · %s · %s\n' "$C_PINK$C_B" "$C_RST" "$(awsfz_where)" "$(date '+%F %H:%M')"
+        cat "$d/1" "$d/2" "$d/3" "$d/4"
+        for r in $regions; do cat "$d/5.$r" 2>/dev/null; done
+    } >"$d/all"
+    local p w f
+    p="$(grep -c 'PASS' "$d/all")"; w="$(grep -c 'WARN' "$d/all")"; f="$(grep -c 'FAIL' "$d/all")"
+    printf '\n%s%s FAIL%s  %s%s WARN%s  %s%s PASS%s\n' "$C_RED$C_B" "$f" "$C_RST" "$C_ORA" "$w" "$C_RST" "$C_GREEN" "$p" "$C_RST" >>"$d/all"
+    if [ -n "${AUDIT_SAVE:-}" ]; then
+        local out; out="$(awsfz_report_path audit txt)"
+        strip_ansi <"$d/all" >"$out"
+        printf '\n%ssaved: %s%s\n' "$C_DIM" "$out" "$C_RST" >>"$d/all"
+    fi
+    if [ -n "$AWSFZ_PLAIN" ]; then cat "$d/all"; else awsfz_page <"$d/all"; fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local o OPTIND=1
+    AUDIT_ALL="" AUDIT_SAVE=""
+    while getopts ":Ao" o; do
+        case "$o" in A) AUDIT_ALL=1 ;; o) AUDIT_SAVE=1 ;; *) die "bad option (see -h)" ;; esac
+    done
+    export AUDIT_ALL AUDIT_SAVE
+    awsfz_init
+    report
+}
+awsfz_run "$@"

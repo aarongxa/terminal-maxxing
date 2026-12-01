@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+# alerts-status — Zabbix + incident.io counts for the tmux status bar.
+#
+#   alerts-status            print the segment (tmux #(), every status refresh). Reads a
+#                            cache only; when the cache is older than ALERTS_INTERVAL a
+#                            refresh starts in the background, so the bar never waits.
+#   alerts-status refresh    fetch now (what the background refresh runs)
+#   alerts-status show       plain summary: counts, open problems, live incidents
+#   alerts-status menu CLIENT   tmux menu: Zabbix problems / hosts / incident.io
+#                            (bound to a click on the right of the status bar)
+#
+# Segment:  󰀦 D1 H2 A1 W5 ●3 │ 󰈸 2      D/H/A/W/I = Disaster/High/Average/Warning/Info
+#           ●N = not acknowledged · 󰈸 N = active incident.io incidents (red if live)
+#           󰄬 = Zabbix reachable and nothing open · ? = last fetch failed (dimmed counts)
+# A new problem at or above NOTIFY_MIN_SEV, or a new incident, pops a tmux message.
+#
+# Settings (optional) in ~/.config/alerts-status/settings, KEY=value:
+#   ALERTS_INTERVAL=60     seconds between fetches
+#   ZABBIX_MIN_SEV=2       counted severities: 0 N/C, 1 Info, 2 Warning, 3 Average, 4 High, 5 Disaster
+#   NOTIFY_MIN_SEV=4       new problems at/above this pop a message (6 = never)
+#   NOTIFY_INCIDENTS=on    message for new incidents (off = never)
+# Zabbix / incident.io are shown only when zabbix-fzf / incident-fzf have a login.
+set -u
+
+self=$0; [[ -L $0 ]] && self=$(readlink -f "$0")   # the bar runs this every 2 s: no forks unless needed
+BIN=${self%/*}
+SETTINGS="$HOME/.config/alerts-status/settings"
+ALERTS_INTERVAL=60 ZABBIX_MIN_SEV=2 NOTIFY_MIN_SEV=4 NOTIFY_INCIDENTS=on
+if [[ -r "$SETTINGS" ]]; then
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+    case "$k" in
+      ALERTS_INTERVAL)  [[ $v =~ ^[0-9]+$ ]] && ALERTS_INTERVAL=$v ;;
+      ZABBIX_MIN_SEV)   [[ $v =~ ^[0-5]$ ]] && ZABBIX_MIN_SEV=$v ;;
+      NOTIFY_MIN_SEV)   [[ $v =~ ^[0-6]$ ]] && NOTIFY_MIN_SEV=$v ;;
+      NOTIFY_INCIDENTS) NOTIFY_INCIDENTS=$v ;;
+    esac
+  done < "$SETTINGS"
+fi
+
+# private cache dir (never a shared /tmp path another user could pre-create)
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/alerts-status
+else CACHE=$HOME/.cache/alerts-status; fi
+[[ -d $CACHE ]] || mkdir -p -m 700 "$CACHE" 2>/dev/null || exit 0
+
+zbx_on() { [[ -n "${ZABBIX_TOKEN:-}" || -r "${ZABBIX_CREDENTIALS:-$HOME/.config/zabbix-fzf/credentials}" ]]; }
+inc_on() { [[ -n "${INCIDENT_API_KEY:-}" || -r "${INCIDENT_CREDENTIALS:-$HOME/.config/incident-fzf/credentials}" ]]; }
+
+notify() {   # message → every attached tmux client
+  local c
+  command -v tmux >/dev/null || return 0
+  while read -r c; do
+    tmux display-message -c "$c" -d 8000 "${1//#/##}" 2>/dev/null
+  done < <(tmux list-clients -F '#{client_name}' 2>/dev/null)
+}
+
+SEV_LETTER=(N I W A H D)
+SEV_NAME=(N/C Info Warning Average High Disaster)
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null   # theme colours (tm-theme)
+H_DIM=${TM_COMMENT:-#6272a4} H_FG=${TM_FG:-#f8f8f2} H_RED=${TM_RED:-#ff5555} H_ORG=${TM_ORANGE:-#ffb86c}
+H_GRN=${TM_GREEN:-#50fa7b}
+SEV_FG=("$H_DIM" "${TM_CYAN:-#8be9fd}" "${TM_YELLOW:-#f1fa8c}" "$H_ORG" "$H_RED" "$H_RED")
+
+build_segment() {
+  local out="" z="" i n c unack stale
+  if zbx_on && [[ -f "$CACHE/zbx.tsv" ]]; then
+    stale=""; [[ -f "$CACHE/zbx.err" ]] && stale=1
+    z="󰀦"
+    for i in 5 4 3 2 1 0; do
+      (( i < ZABBIX_MIN_SEV )) && continue
+      n=$(awk -F'\t' -v s="$i" '$2 == s' "$CACHE/zbx.tsv" | wc -l)
+      (( n )) || continue
+      c=${SEV_FG[$i]}; [[ -n $stale ]] && c=$H_DIM
+      z+=" #[fg=$c]${SEV_LETTER[$i]}$n"
+    done
+    if [[ "$z" == "󰀦" ]]; then
+      [[ -n $stale ]] && z="#[fg=$H_DIM]󰀦 ?" || z="#[fg=$H_GRN]󰄬"
+    else
+      unack=$(awk -F'\t' '$3 == "0"' "$CACHE/zbx.tsv" | wc -l)
+      (( unack )) && z+=" #[fg=$H_FG]●$unack"
+      [[ -n $stale ]] && z+=" #[fg=$H_DIM]?"
+    fi
+    out=$z
+  elif zbx_on && [[ -f "$CACHE/zbx.err" ]]; then
+    out="#[fg=$H_DIM]󰀦 ?"
+  fi
+  if inc_on && [[ -f "$CACHE/inc.tsv" ]]; then
+    n=$(grep -c . "$CACHE/inc.tsv")
+    if (( n )); then
+      c=$H_ORG; awk -F'\t' '$4 == "live"' "$CACHE/inc.tsv" | grep -q . && c=$H_RED
+      [[ -f "$CACHE/inc.err" ]] && c=$H_DIM
+      out+="${out:+ #[fg=$H_DIM]│ }#[fg=$c]󰈸 $n"
+    fi
+  fi
+  printf '%s' "$out"
+}
+
+refresh() {
+  exec 9>"$CACHE/lock"
+  flock -n 9 || return 0
+  echo "$EPOCHSECONDS" >"$CACHE/stamp"
+  local new line eid sev name host first="" more=0
+  if zbx_on; then
+    if MIN_SEV=$ZABBIX_MIN_SEV timeout 40 "$BIN/zabbix-fzf" _summary > "$CACHE/zbx.new" 2> "$CACHE/zbx.err.new"; then
+      if [[ -f "$CACHE/zbx.tsv" ]] && (( NOTIFY_MIN_SEV <= 5 )); then
+        while IFS=$'\t' read -r eid sev _ host name; do
+          (( sev >= NOTIFY_MIN_SEV )) || continue
+          grep -q "^$eid"$'\t' "$CACHE/zbx.tsv" && continue
+          if [[ -z "$first" ]]; then first="󰀦 Zabbix ${SEV_NAME[$sev]} · $host · $name"; else more=$((more + 1)); fi
+        done < "$CACHE/zbx.new"
+        [[ -n "$first" ]] && notify "$first$( (( more )) && echo "  (+$more more)")  — prefix Z"
+      fi
+      mv "$CACHE/zbx.new" "$CACHE/zbx.tsv"; rm -f "$CACHE/zbx.err" "$CACHE/zbx.err.new"
+    else
+      mv "$CACHE/zbx.err.new" "$CACHE/zbx.err"; rm -f "$CACHE/zbx.new"
+    fi
+  fi
+  if inc_on; then
+    if timeout 30 "$BIN/incident-fzf" _summary > "$CACHE/inc.new" 2> "$CACHE/inc.err.new"; then
+      if [[ -f "$CACHE/inc.tsv" && "$NOTIFY_INCIDENTS" == on ]]; then
+        local id ref isev cat iname
+        while IFS=$'\t' read -r id ref isev cat iname; do
+          grep -q "^$id"$'\t' "$CACHE/inc.tsv" && continue
+          notify "󰈸 incident.io $ref $isev ($cat) · $iname"; break
+        done < "$CACHE/inc.new"
+      fi
+      mv "$CACHE/inc.new" "$CACHE/inc.tsv"; rm -f "$CACHE/inc.err" "$CACHE/inc.err.new"
+    else
+      mv "$CACHE/inc.err.new" "$CACHE/inc.err"; rm -f "$CACHE/inc.new"
+    fi
+  fi
+  build_segment > "$CACHE/segment.new" && mv "$CACHE/segment.new" "$CACHE/segment"
+}
+
+status() {   # bash builtins only (no date / stat / cat): this runs every status refresh
+  local t=0 seg
+  [[ -r "$CACHE/stamp" ]] && read -r t <"$CACHE/stamp"
+  [[ $t =~ ^[0-9]+$ ]] || t=0
+  if (( EPOCHSECONDS - t >= ALERTS_INTERVAL )); then
+    setsid "$self" refresh </dev/null >/dev/null 2>&1 &
+  fi
+  [[ -r "$CACHE/segment" ]] && { IFS= read -rd '' seg <"$CACHE/segment"; printf '%s' "$seg"; }
+  return 0
+}
+
+show() {
+  local i n
+  if zbx_on; then
+    echo "Zabbix ($(date -r "$CACHE/zbx.tsv" '+%H:%M:%S' 2>/dev/null || echo never))"
+    [[ -f "$CACHE/zbx.err" ]] && echo "  last fetch failed: $(tail -1 "$CACHE/zbx.err")"
+    for i in 5 4 3 2 1 0; do
+      n=$(awk -F'\t' -v s="$i" '$2 == s' "$CACHE/zbx.tsv" 2>/dev/null | wc -l)
+      (( n )) && printf '  %-9s %s\n' "${SEV_NAME[$i]}" "$n"
+    done
+    awk -F'\t' '{ printf "  %-9s %s %-28.28s %s\n", substr("N/C InfoWarnAvg HighDis ", $2*4+1, 4), ($3=="1"?"✔":" "), $4, $5 }' "$CACHE/zbx.tsv" 2>/dev/null | head -20
+  else
+    echo "Zabbix: no login (~/.config/zabbix-fzf/credentials)"
+  fi
+  echo
+  if inc_on; then
+    echo "incident.io ($(date -r "$CACHE/inc.tsv" '+%H:%M:%S' 2>/dev/null || echo never))"
+    [[ -f "$CACHE/inc.err" ]] && echo "  last fetch failed: $(tail -1 "$CACHE/inc.err")"
+    awk -F'\t' '{ printf "  %-9s %-10s %-8s %s\n", $2, $3, $4, $5 }' "$CACHE/inc.tsv" 2>/dev/null
+    [[ -s "$CACHE/inc.tsv" ]] || echo "  no active incidents"
+  else
+    echo "incident.io: no login (~/.config/incident-fzf/credentials)"
+  fi
+}
+
+menu() {   # client
+  local zc="" ic=""
+  [[ -f "$CACHE/zbx.tsv" ]] && zc=" ($(grep -c . "$CACHE/zbx.tsv"))"
+  [[ -f "$CACHE/inc.tsv" ]] && ic=" ($(grep -c . "$CACHE/inc.tsv"))"
+  tmux display-menu -c "$1" -x R -y S -T "#[align=centre] Alerts " -- \
+    "Zabbix problems$zc"  z "display-popup -E -w 94% -h 88% -T ' Zabbix ' '$BIN/zabbix-fzf'" \
+    "Zabbix hosts"        h "display-popup -E -w 94% -h 88% -T ' Zabbix · hosts ' '$BIN/zabbix-fzf -H'" \
+    "Zabbix maintenance"  m "display-popup -E -w 90% -h 70% -T ' Zabbix · maintenance ' '$BIN/zabbix-fzf -m'" \
+    "incident.io$ic"      i "display-popup -E -w 94% -h 88% -T ' incident.io ' '$BIN/incident-fzf'" \
+    "" \
+    "Refresh now"         r "run-shell -b '$self refresh'"
+}
+
+case "${1:-}" in
+  "")       status ;;
+  refresh)  refresh ;;
+  show)     show ;;
+  menu)     menu "${2:?client}" ;;
+  *)        sed -n '2,25p' "$self" | sed 's/^# \{0,1\}//' ;;
+esac

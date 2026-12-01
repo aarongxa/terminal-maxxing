@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# aws-ecr — ECR repositories and images: size, last push/pull, scan findings.
+#
+# Usage:
+#   aws-ecr [filter]         repository picker (images, size, last push, scan on
+#                            push, tag immutability, lifecycle policy)
+#   aws-ecr images REPO      image picker for one repository
+#   aws-ecr scan REPO:TAG    vulnerability findings of an image (basic or Inspector)
+#   aws-ecr login            docker login to this account's registry
+#
+# Repos:  enter images · ctrl-p lifecycle policy · ctrl-y copy repository URI
+# Images: enter scan findings · ctrl-y copy REPO_URI:TAG
+# Storage is ~$0.10/GB-month.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+safe() { printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_'; }
+
+repo_summary() {  # repo → JSON {n, size, last, pulled, lc}  (one worker, run in parallel)
+    local r="$1" s lc=false
+    aws ecr get-lifecycle-policy --repository-name "$r" --query repositoryName --output text >/dev/null 2>&1 &
+    local lcpid=$!
+    s="$(aws ecr describe-images --repository-name "$r" --output json \
+        --query '{n: length(imageDetails), size: sum(imageDetails[].imageSizeInBytes), last: max(imageDetails[].imagePushedAt), pulled: max(imageDetails[?lastRecordedPullTime].lastRecordedPullTime)}' 2>/dev/null)"
+    wait "$lcpid" && lc=true
+    [ -n "$s" ] && [ "$s" != null ] || s='{}'
+    jq -c --argjson lc "$lc" '. + {lc: $lc}' <<<"$s" >"$AWSFZ_TMP/ecr.$(safe "$r")"
+}
+
+src_repos() {
+    awsj ecr describe-repositories >"$AWSFZ_TMP/repos.json" || return 1
+    jq -r '.repositories[].repositoryName' "$AWSFZ_TMP/repos.json" | xargs -r -P 8 -I{} "$SELF" --_call repo_summary {}
+    jq -r '.repositories[].repositoryName' "$AWSFZ_TMP/repos.json" | while read -r r; do
+        cat "$AWSFZ_TMP/ecr.$(safe "$r")" 2>/dev/null || echo '{}'
+    done | jq -s . >"$AWSFZ_TMP/summ.json"
+    jqf -r --slurpfile s "$AWSFZ_TMP/summ.json" '
+      [.repositories, $s[0]] | transpose[] | .[0] as $r | (.[1] // {}) as $x
+      | [$r.repositoryName, $r.repositoryName, ($x.n // 0 | tostring), ($x.size // 0 | hb),
+         ($x.last | day), ($x.pulled | day),
+         (if $r.imageScanningConfiguration.scanOnPush then "on" else "off" | dim end),
+         ($r.imageTagMutability | if . == "IMMUTABLE" then "immutable" else "mutable" | dim end),
+         (if $x.lc then "yes" else "none" | orange end)] | @tsv' "$AWSFZ_TMP/repos.json" | sort -f
+}
+H_R=$'REPOSITORY\tIMAGES\tSIZE\tLAST_PUSH\tLAST_PULL\tSCAN_ON_PUSH\tTAGS\tLIFECYCLE'
+
+repo_uri() { jq -r --arg r "$1" '.repositories[] | select(.repositoryName == $r) | .repositoryUri' "$AWSFZ_TMP/repos.json"; }
+
+images_json() { cached "img-$1" aws ecr describe-images --repository-name "$1" --output json; }
+
+SEV_JQ='def sev: (.imageScanFindingsSummary.findingSeverityCounts // null)
+  | if . == null then "-" | dim
+    else [(if .CRITICAL then "C\(.CRITICAL)" | red else empty end), (if .HIGH then "H\(.HIGH)" | orange else empty end),
+          (if .MEDIUM then "M\(.MEDIUM)" else empty end), (if .LOW then "L\(.LOW)" | dim else empty end)]
+         | if length == 0 then "clean" | green else join(" ") end end;'
+
+prev_repo() {
+    local r="$1"
+    jqf -r --arg r "$r" '.repositories[] | select(.repositoryName == $r)
+      | {Repository: .repositoryName, URI: .repositoryUri, Created: (.createdAt | d), Tags: .imageTagMutability,
+         "Scan on push": .imageScanningConfiguration.scanOnPush, Encryption: .encryptionConfiguration.encryptionType} | kv' "$AWSFZ_TMP/repos.json"
+    jqf -nr --slurpfile x "$AWSFZ_TMP/ecr.$(safe "$r")" '$x[0] | {Images: .n, Size: (.size // 0 | hb), "~Monthly": "$\((.size // 0) / 1073741824 * 0.10 | money)", "Lifecycle policy": .lc} | kv' 2>/dev/null
+    section "Latest 10 images"
+    images_json "$r" | jqf -r "$SEV_JQ"'.imageDetails | sort_by(.imagePushedAt) | reverse | .[0:10][]
+      | [((.imageTags // ["<untagged>"]) | join(",") | .[0:40]), (.imageSizeInBytes | hb), (.imagePushedAt | d), (.lastRecordedPullTime | day), sev] | @tsv' \
+      | table $'TAGS\tSIZE\tPUSHED\tLAST_PULL\tFINDINGS'
+}
+
+lifecycle() {
+    { aws ecr get-lifecycle-policy --repository-name "$1" --query lifecyclePolicyText --output text 2>/dev/null | jq -C . \
+        || echo "no lifecycle policy on $1 (images are kept forever)"; } | awsfz_page
+}
+
+repos() {
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_R" src_repos; return; fi
+    while awsfz_pick --source src_repos --header "$H_R" --title ECR --preview prev_repo --copy repo_uri \
+            --expect ctrl-p --keys "enter: images · ctrl-p: lifecycle policy · ctrl-y: URI"; do
+        case "$PICK_KEY" in
+            ctrl-p) lifecycle "$PICK_ID" ;;
+            *) local q="$PICK_QUERY"; REPO="$PICK_ID" images; PICK_QUERY="$q" ;;
+        esac
+    done
+}
+
+# --- Images ------------------------------------------------------------------------------
+src_images() {
+    images_json "$REPO" >"$AWSFZ_TMP/img.json" || return 1
+    jqf -r "$SEV_JQ"'.imageDetails | sort_by(.imagePushedAt) | reverse | .[]
+      | [.imageDigest, ((.imageTags // ["<untagged>"]) | join(",") | .[0:50]), (.imageDigest[7:19]), (.imageSizeInBytes | hb),
+         (.imagePushedAt | d), (.lastRecordedPullTime | day), (.imageScanStatus.status // "-"), sev] | @tsv' "$AWSFZ_TMP/img.json"
+}
+H_I=$'TAGS\tDIGEST\tSIZE\tPUSHED\tLAST_PULL\tSCAN\tFINDINGS'
+img_ref() {  # digest → uri:tag (or uri@digest)
+    local t; t="$(jq -r --arg d "$1" '.imageDetails[] | select(.imageDigest == $d) | (.imageTags // [])[0] // empty' "$AWSFZ_TMP/img.json")"
+    if [ -n "$t" ]; then printf '%s:%s' "$REPO_URI" "$t"; else printf '%s@%s' "$REPO_URI" "$1"; fi
+}
+prev_image() { jq -C --arg d "$1" '.imageDetails[] | select(.imageDigest == $d)' "$AWSFZ_TMP/img.json"; }
+images() {
+    [ -n "${REPO:-}" ] || die "usage: aws-ecr images REPO"
+    [ -s "$AWSFZ_TMP/repos.json" ] || awsj ecr describe-repositories --repository-names "$REPO" >"$AWSFZ_TMP/repos.json" || exit 1
+    REPO_URI="$(repo_uri "$REPO")"
+    export REPO REPO_URI; rm -f "$AWSFZ_TMP/rows.src_images" "$AWSFZ_TMP/c.img-$(safe "$REPO")"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_I" src_images; return; fi
+    PICK_QUERY=""
+    while awsfz_pick --source src_images --header "$H_I" --title "ECR $REPO" --preview prev_image --copy img_ref \
+            --keys "enter: scan findings · ctrl-y: copy image URI"; do
+        findings "$REPO" "imageDigest=$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Scan findings ----------------------------------------------------------------------------
+findings() {  # repo image-id-spec
+    local j
+    j="$(aws ecr describe-image-scan-findings --repository-name "$1" --image-id "$2" --output json 2>&1)" \
+        || { printf '%s\n' "$j"; return 1; }
+    jqf -r '.imageScanFindings as $f
+      | "\("Scan" | cyan)  \(.imageScanStatus.status) \(.imageScanStatus.description // "")  completed \($f.imageScanCompletedAt | d)",
+        "\("Counts" | cyan)  \($f.findingSeverityCounts // {} | flat)", ""' <<<"$j"
+    jqf -r '.imageScanFindings as $f
+      | (([($f.findings // [])[] | {s: .severity, n: .name, p: ([.attributes[]? | select(.key == "package_name" or .key == "package_version") | .value] | join(" ")), u: .uri}] +
+         [($f.enhancedFindings // [])[] | {s: .severity, n: (.packageVulnerabilityDetails.vulnerabilityId // .title),
+            p: ([.packageVulnerabilityDetails.vulnerablePackages[]? | "\(.name) \(.version)"] | join(",")), u: (.packageVulnerabilityDetails.sourceUrl // "")}])
+         | sort_by({"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}[.s] // 9)[]
+         | [(.s | if . == "CRITICAL" then red elif . == "HIGH" then orange else . end), .n, (.p | cell), (.u | cell)] | @tsv)' <<<"$j" \
+      | awsfz_align 0
+}
+scan() {
+    local ref="${1:-}" repo tag
+    [ -n "$ref" ] || die "usage: aws-ecr scan REPO:TAG  (or REPO@sha256:...)"
+    case "$ref" in
+        *@sha256:*) repo="${ref%@*}"; tag="imageDigest=${ref#*@}" ;;
+        *:*) repo="${ref%:*}"; tag="imageTag=${ref##*:}" ;;
+        *) repo="$ref"; tag="imageTag=latest" ;;
+    esac
+    repo="${repo#*.amazonaws.com/}"
+    findings "$repo" "$tag" | if [ -n "$AWSFZ_PLAIN" ]; then cat; else awsfz_page; fi
+}
+
+login() {
+    local acct reg
+    acct="$(aws sts get-caller-identity --query Account --output text)" || exit 1
+    reg="$acct.dkr.ecr.$AWS_REGION.amazonaws.com"
+    if command -v docker >/dev/null; then
+        info "docker login $reg"
+        aws ecr get-login-password | docker login --username AWS --password-stdin "$reg"
+    else
+        warn "docker is not installed; run this where it is:"
+        echo "aws ecr get-login-password --region $AWS_REGION | docker login --username AWS --password-stdin $reg"
+    fi
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in
+        images|img) REPO="${2:-}" images ;;
+        scan|findings) scan "${2:-}" ;;
+        login) login ;;
+        *) repos "$@" ;;
+    esac
+}
+awsfz_run "$@"

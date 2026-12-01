@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+# aws-kms — KMS keys: aliases, state, rotation, spec/usage, pending deletion.
+#
+# Usage:
+#   aws-kms [filter]   customer-managed keys (preview: aliases, key policy
+#                      principals, grants)
+#   aws-kms all        also AWS-managed keys (aws/s3, aws/rds...)
+#
+# Picker: enter full report · ctrl-y copy key ARN
+# Red = pending deletion (date shown) or disabled; rotation "off" in orange
+# for symmetric customer keys.
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# boto3: describe-key + rotation status for every key in one process
+PYPRE='
+import boto3, json, os, sys
+from concurrent.futures import ThreadPoolExecutor
+S = boto3.session.Session(region_name=os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"))
+def C(svc): return S.client(svc)
+def par(fn, items, n=16):
+    with ThreadPoolExecutor(n) as ex: return list(ex.map(fn, items))
+def safe(fn, *a, **k):
+    try: return fn(*a, **k)
+    except Exception as e: return {"_error": str(e)}
+def out(o): json.dump(o, sys.stdout, default=str)
+'
+pyaws() {
+    local e="${AWSFZ_TMP:-/tmp}/.pyerr.$$.$RANDOM" rc
+    python3 -I -c "$PYPRE$1" "${@:2}" 2>"$e"; rc=$?
+    [ $rc -ne 0 ] && { sed 's/^/  /' "$e" | tail -1 >&2; grep -qiE 'expired|token|credential' "$e" && warn "credentials look expired — try: aws sso login --profile ${AWS_PROFILE:-<profile>}"; }
+    rm -f "$e"; return $rc
+}
+
+fetch() {
+    pyaws '
+kms = C("kms"); ids, aliases = [], []
+for pg in kms.get_paginator("list_keys").paginate(): ids += [k["KeyId"] for k in pg["Keys"]]
+for pg in kms.get_paginator("list_aliases").paginate(): aliases += pg["Aliases"]
+def one(k):
+    m = safe(kms.describe_key, KeyId=k).get("KeyMetadata", {"KeyId": k})
+    m["Aliases"] = [a["AliasName"] for a in aliases if a.get("TargetKeyId") == k]
+    if m.get("KeyManager") == "CUSTOMER" and m.get("KeySpec", "SYMMETRIC_DEFAULT") == "SYMMETRIC_DEFAULT" and m.get("Origin") == "AWS_KMS":
+        m["Rotation"] = safe(kms.get_key_rotation_status, KeyId=k).get("KeyRotationEnabled")
+    return m
+out(par(one, ids))
+' >"$AWSFZ_TMP/keys.json"
+}
+
+src_keys() {
+    fetch || return 1
+    jqf -r --arg all "${KMS_ALL:-}" '.[] | select($all != "" or .KeyManager == "CUSTOMER")
+      | [.KeyId, (.Aliases | if length == 0 then "-" else (map(sub("^alias/"; "")) | join(",") | .[0:60]) end),
+         (.KeyId | .[0:8]), (if .KeyManager == "AWS" then "aws" | dim else "customer" end),
+         (.KeyState | if . == "Enabled" then green elif . == "PendingDeletion" or . == "Disabled" then red else orange end),
+         (if .DeletionDate then (.DeletionDate | day) | red else "-" end),
+         (if .Rotation == true then "on" elif .Rotation == false then "off" | orange else "n/a" | dim end),
+         (.KeySpec // .CustomerMasterKeySpec // "-"), (.KeyUsage // "-" | sub("ENCRYPT_DECRYPT"; "encrypt") | sub("SIGN_VERIFY"; "sign") | sub("GENERATE_VERIFY_MAC"; "mac")),
+         (if .MultiRegion then "multi" else "-" end), (.CreationDate | day), (.Description // "" | cell | .[0:50])] | @tsv' "$AWSFZ_TMP/keys.json" \
+      | sort -t$'\t' -k2,2f
+}
+H_K=$'ALIASES\tKEY\tMANAGER\tSTATE\tDELETES\tROTATION\tSPEC\tUSAGE\tREGIONS\tCREATED\tDESCRIPTION'
+
+key() { [ -s "$AWSFZ_TMP/keys.json" ] || fetch; jq --arg k "$1" '.[] | select(.KeyId == $k)' "$AWSFZ_TMP/keys.json"; }
+key_arn() { key "$1" | jq -r .Arn; }
+
+prev_key() {
+    key "$1" | jqf -r '{Key: .KeyId, ARN: .Arn, Aliases, Description, State: (.KeyState | st),
+        DeletionDate: (.DeletionDate // null | if . then (d | red) else null end), Manager: .KeyManager, Origin,
+        Spec: (.KeySpec // .CustomerMasterKeySpec), Usage: .KeyUsage, Rotation, MultiRegion, Created: (.CreationDate | d)} | kv'
+    local x
+    x="$(cached "kp-$1" pyaws '
+kms, k = C("kms"), sys.argv[1]
+p = safe(kms.get_key_policy, KeyId=k, PolicyName="default").get("Policy")
+g = []
+try:
+    for pg in kms.get_paginator("list_grants").paginate(KeyId=k): g += pg["Grants"]
+except Exception as e: g = [{"_error": str(e)}]
+out({"policy": json.loads(p) if p else None, "grants": g})
+' "$1")"
+    section "Key policy"
+    jqf -r '.policy.Statement // [] | if length == 0 then "  (not readable)" else (.[] | "  \(.Sid // "-" | dim)  \(.Effect)  \(.Principal | if type == "object" then (to_entries | map("\(.key)=\(.value | if type == "array" then join(",") else . end)") | join(" ")) else tostring end)  \(.Action | if type == "array" then join(",") else . end)\(if .Condition then "  (conditional)" else "" end)") end' <<<"$x" 2>/dev/null
+    section "Grants"
+    jqf -r '.grants | if length == 0 then "  none" elif .[0]._error then "  (not readable)" else ("  \(length) grant(s)", (.[0:15][] | "  \(.GranteePrincipal | split("/")[-1] | .[0:60])  \(.Operations | join(","))")) end' <<<"$x" 2>/dev/null
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    awsfz_init
+    case "${1:-}" in all|-a) export KMS_ALL=1; shift ;; esac
+    # shellcheck disable=SC2034  # read by awsfz_pick
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_K" src_keys; exit; fi
+    while awsfz_pick --source src_keys --header "$H_K" --title "KMS${KMS_ALL:+ (all)}" --preview prev_key --copy key_arn \
+            --keys "enter: report · ctrl-y: copy ARN"; do
+        prev_key "$PICK_ID" | awsfz_page
+    done
+}
+awsfz_run "$@"

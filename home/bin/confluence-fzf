@@ -1,0 +1,405 @@
+#!/usr/bin/env bash
+# confluence-fzf — Confluence pages in fzf: find, read, edit in Markdown, comment, create.
+#
+#   confluence-fzf               search (Alt+k): type words, a page link or id; empty = pages you edited
+#   confluence-fzf ID|LINK       straight to that page in the picker
+#   confluence-fzf -e ID|LINK    edit that page        confluence-fzf -n   new page
+#   confluence-fzf -l [WORDS]    print the list and exit
+#
+# Login: the Jira one (~/.config/jira-fzf/credentials: same Atlassian site, e-mail and API
+# token), or ~/.config/confluence-fzf/credentials with CONFLUENCE_URL / _EMAIL / _TOKEN.
+#
+# Keys:  Enter read (less) · C-e edit in $EDITOR (Markdown) · C-o comment · C-n new page
+#        (child of the selected one) · C-y copy link · A-c hand to Claude
+#        A-m pages I edited (default) · A-f starred · A-w watching · A-p limit to a space
+#        C-u refresh · Esc quit
+#
+# Editing: the page opens as Markdown, its first line "# Title" (change it to rename).
+# Only the blocks you change are rebuilt; everything else is saved back exactly as it was,
+# so macros you don't touch are safe. Things Markdown can't show are tokens: ⟦3 status: HIGH⟧,
+# ⟦7 link: Some page⟧, ⟦9 macro: children⟧ (keep, move or delete them). Before saving you
+# see a diff and confirm (y/N) with an optional change note. If someone saved the page in
+# the meantime nothing is overwritten. Unsaved drafts stay in ~/.cache/confluence-fzf/drafts.
+# Markdown details: confluence-md --help.
+set -u
+
+self=$(readlink -f "$0")
+BIN=${self%/*}
+MD=$BIN/confluence-md
+for f in "${CONFLUENCE_CREDENTIALS:-$HOME/.config/confluence-fzf/credentials}" "$HOME/.config/jira-fzf/credentials"; do
+  [[ -r $f ]] || continue
+  while IFS='=' read -r k v; do
+    v=${v%$'\r'}; v=${v#\"}; v=${v%\"}
+    case "$k" in
+      CONFLUENCE_URL|JIRA_URL)     : "${C_URL:=$v}" ;;
+      CONFLUENCE_EMAIL|JIRA_EMAIL) : "${C_EMAIL:=$v}" ;;
+      CONFLUENCE_TOKEN|JIRA_TOKEN) : "${C_TOKEN:=$v}" ;;
+    esac
+  done < "$f"
+done
+C_URL=${CONFLUENCE_URL:-${C_URL:-https://your-site.atlassian.net}}; C_URL=${C_URL%/}; C_URL=${C_URL%/wiki}
+C_EMAIL=${CONFLUENCE_EMAIL:-${C_EMAIL:-}} C_TOKEN=${CONFLUENCE_TOKEN:-${C_TOKEN:-}}
+WIKI=$C_URL/wiki
+
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+rgb() { local h=${1#\#}; printf '\e[38;2;%d;%d;%dm' "0x${h:0:2}" "0x${h:2:2}" "0x${h:4:2}"; }
+C_RED=$(rgb "${TM_RED:-#ff5555}") C_GRN=$(rgb "${TM_GREEN:-#50fa7b}") C_CYN=$(rgb "${TM_CYAN:-#8be9fd}")
+C_PUR=$(rgb "${TM_PURPLE:-#bd93f9}") C_DIM=$(rgb "${TM_COMMENT:-#6272a4}") C_BLD=$'\e[1m' C_OFF=$'\e[0m'
+
+die()   { echo "confluence-fzf: $*" >&2; exit 1; }
+pause() { read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+confirm() { local a; read -rp "$1 [y/N] " a </dev/tty; [[ $a == [yY]* ]]; }
+
+if [[ -z $C_EMAIL || -z $C_TOKEN ]]; then
+  [[ ${1:-} == -h || ${1:-} == --help ]] || {
+    echo "confluence-fzf: no login. It uses the Jira login (~/.config/jira-fzf/credentials):"
+    echo "  JIRA_URL=$C_URL   JIRA_EMAIL=<your Atlassian e-mail>   JIRA_TOKEN=<API token>"
+    [[ -t 0 ]] && pause; exit 1; }
+fi
+
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "$XDG_RUNTIME_DIR" ]]; then CACHE=$XDG_RUNTIME_DIR/confluence-fzf
+else CACHE=$HOME/.cache/confluence-fzf/run; fi
+DRAFTS=${XDG_CACHE_HOME:-$HOME/.cache}/confluence-fzf/drafts
+mkdir -p -m 700 "$CACHE" "$DRAFTS" "${DRAFTS%/drafts}"
+
+CERR=""
+capi() {   # METHOD PATH [JSON | @file] → body; the login goes to curl through a config "file", never argv
+  local out code
+  out=$(curl -gs --max-time 30 -w $'\n%{http_code}' -X "$1" \
+        -K <(printf 'user = "%s:%s"\n' "$C_EMAIL" "$C_TOKEN") \
+        -H 'Accept: application/json' -H 'Content-Type: application/json' \
+        ${3:+--data-binary "$3"} "$WIKI$2") ||
+    { CERR="cannot reach $WIKI (network?)"; echo "confluence-fzf: $CERR" >&2; return 1; }
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  case $code in
+    2??) printf '%s\n' "$out" ;;
+    401) CERR="login rejected (HTTP 401) — check the e-mail / API token"; echo "confluence-fzf: $CERR" >&2; return 1 ;;
+    *)   CERR="HTTP $code: $(jq -r '[.message?, .errors[]?.title?, .errors[]?.detail?, .data.errors[]?.message.translation?] | map(select(. != null and . != "")) | unique | join("; ")' <<<"$out" 2>/dev/null | head -c 400)"
+         echo "confluence-fzf: $CERR" >&2; return 1 ;;
+  esac
+}
+uri() { jq -rn --arg s "$1" '$s|@uri'; }
+
+#--------------------------------------------------------------------------
+# list
+#--------------------------------------------------------------------------
+VIEW=${VIEW:-mine} SQ=${SQ:-} SPACE=${SPACE:-}
+export VIEW SQ SPACE
+
+page_id_of() {   # link / id → id, else nothing
+  local q=$1
+  [[ $q =~ /pages/([0-9]+) || $q =~ [?\&]pageId=([0-9]+) || $q =~ ^[[:space:]]*([0-9]{5,})[[:space:]]*$ ]] && echo "${BASH_REMATCH[1]}"
+}
+
+cql() {
+  local q=${SQ#"${SQ%%[![:space:]]*}"} sp=""
+  q=${q%"${q##*[![:space:]]}"}
+  [[ -n $SPACE ]] && sp=" AND space = \"$SPACE\""
+  if [[ -n $q ]]; then
+    q=${q//\\/\\\\}; q=${q//\"/\\\"}
+    echo "type = page$sp AND siteSearch ~ \"$q\""
+    return
+  fi
+  case $VIEW in
+    starred)  echo "type = page$sp AND favourite = currentUser() ORDER BY lastmodified DESC" ;;
+    watching) echo "type = page$sp AND watcher = currentUser() ORDER BY lastmodified DESC" ;;
+    *)        echo "type = page$sp AND contributor = currentUser() ORDER BY lastmodified DESC" ;;
+  esac
+}
+
+ROWJQ='def pad($n): tostring | if length > $n then .[0:$n-1] + "…" else . + (" " * ($n - length)) end;
+  def c($v): $ENV[$v] // "";'
+list_pages() {   # rows: id <TAB> space key <TAB> shown
+  local id out
+  id=$(page_id_of "$SQ")
+  if [[ -n $id ]]; then
+    out=$(capi GET "/rest/api/content/$id?expand=space,version") || return 1
+    jq -r "$ROWJQ"'[.id, .space.key, c("C_DIM") + (.space.name | pad(22)) + "  " + (.version.when[0:10]) + c("C_OFF") + "  " + .title] | @tsv' <<<"$out"
+    return
+  fi
+  out=$(capi GET "/rest/api/search?limit=60&cql=$(uri "$(cql)")") || return 1
+  jq -r "$ROWJQ"'.results[] | select(.content.id != null) |
+    [.content.id, ((.content._expandable.space // "") | sub(".*/"; "")),
+     c("C_DIM") + (.resultGlobalContainer.title // "" | pad(22)) + "  " + (.friendlyLastModified // "" | pad(12)) + c("C_OFF") + "  " + .content.title] | @tsv' <<<"$out"
+}
+
+safe_list() {   # never fails loudly: it runs on every keystroke
+  local out err=$CACHE/list.err
+  if out=$(list_pages 2>"$err") && [[ -n $out ]]; then printf '%s\n' "$out"; return; fi
+  if [[ -s $err ]]; then printf -- '-\t-\t%s\n' "${C_RED}$(sed 's/^confluence-fzf: //' "$err" | head -1)${C_OFF}"
+  else printf -- '-\t-\t%s\n' "${C_DIM}no pages match${C_OFF}"; fi
+}
+
+view_desc() {
+  case $VIEW in starred) echo -n "starred" ;; watching) echo -n "watching" ;; *) echo -n "pages I edited" ;; esac
+  [[ -n $SPACE ]] && echo -n " · space $SPACE"
+}
+
+#--------------------------------------------------------------------------
+# one page
+#--------------------------------------------------------------------------
+page_json() {   # id [fresh] → v1 content JSON (cached 60 s for previews)
+  local f=$CACHE/page-$1.json
+  if [[ -z ${2:-} && -s $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < 60 )); then cat "$f"; return; fi
+  capi GET "/rest/api/content/$1?expand=body.storage,version,space,ancestors" > "$f.new" && mv "$f.new" "$f" && cat "$f"
+}
+
+as_md() {   # storage XML on stdin → Markdown on stdout
+  local t; t=$(mktemp -d "$CACHE/md-XXXXXX")
+  cat > "$t/p.xml"; "$MD" to-md "$t/p.xml" "$t/p.md" "$t/p.json" && cat "$t/p.md"
+  find "$t" -mindepth 1 -delete; rmdir "$t"
+}
+
+render() {   # Markdown on stdin → coloured
+  sed -E 's/\\$//; s/\\([<_*`~⟦])/\1/g' |   # display only: drop line-break and escape backslashes
+  if command -v bat >/dev/null; then bat -l md --style=plain --color=always --paging=never --wrap=never 2>/dev/null
+  else cat; fi
+}
+
+link_of() { jq -r '._links.base + ._links.webui' "$CACHE/page-$1.json" 2>/dev/null; }
+
+preview() {   # id → detail with 5 comments; the finished preview is kept 60 s (going back is instant)
+  local f=$CACHE/pv-$1
+  if [[ -s $f ]] && (( $(date +%s) - $(stat -c %Y "$f") < ${CONFLUENCE_PREVIEW_TTL:-60} )); then cat "$f"; return; fi
+  detail "$1" 5 | tee "$f.$$"
+  [[ ${PIPESTATUS[0]} == 0 ]] && mv "$f.$$" "$f" || rm -f "$f.$$"
+}
+
+detail() {   # id [ncomments]
+  local c; c=$(mktemp "$CACHE/cm-XXXXXX") || return 1
+  comments "$1" "${2:-50}" >"$c" 2>/dev/null &   # comments load while the page does
+  local cp=$! j; j=$(page_json "$1") || { echo "$CERR"; wait "$cp"; rm -f "$c"; return 1; }
+  jq -r --arg b "$C_BLD" --arg d "$C_DIM" --arg o "$C_OFF" --arg c "$C_CYN" '
+    $b + .title + $o, $d + ([.space.name] + [.ancestors[].title] | join(" › ")) + $o,
+    $d + "v\(.version.number) · \(.version.by.displayName // "?") · \(.version.when[0:16] | sub("T"; " ")) UTC" + $o,
+    $c + ._links.base + ._links.webui + $o, ""' <<<"$j"
+  jq -r '.body.storage.value' <<<"$j" | as_md | render
+  wait "$cp"; cat "$c"; rm -f "$c"
+}
+
+comments() {   # id n
+  local j; j=$(capi GET "/rest/api/content/$1/child/comment?expand=body.storage,version&limit=$2&depth=all" 2>/dev/null) || return 0
+  [[ $(jq '.results | length' <<<"$j") == 0 ]] && return
+  printf '\n%s── comments (%s) ───────────────────────────────%s\n' "$C_PUR" "$(jq '.size' <<<"$j")" "$C_OFF"
+  jq -c '.results[]' <<<"$j" | while read -r c; do
+    printf '%s%s · %s%s\n' "$C_CYN" "$(jq -r '.version.by.displayName // "?"' <<<"$c")" "$(jq -r '.version.when[0:16] | sub("T"; " ")' <<<"$c")" "$C_OFF"
+    jq -r '.body.storage.value' <<<"$c" | as_md | sed -E 's/\\$//; s/\\([<_*`~⟦])/\1/g; s/^/  /'
+  done
+}
+
+#--------------------------------------------------------------------------
+# edit / create / comment
+#--------------------------------------------------------------------------
+diff_md() {   # old new → coloured diff
+  git --no-pager diff --no-index --color=always --word-diff=color -U2 -- "$1" "$2" 2>/dev/null | tail -n +5
+}
+
+edit_page() {   # id
+  local id=$1 j cur ver title space d=$DRAFTS/$1 a msg out t body newtitle nver n
+  j=$(page_json "$id" fresh) || { echo "$CERR"; pause; return; }
+  cur=$(jq -r '.version.number' <<<"$j"); title=$(jq -r '.title' <<<"$j"); space=$(jq -r '.space.name' <<<"$j")
+  if [[ -f $d.md ]]; then
+    ver=$(cat "$d.ver" 2>/dev/null)
+    if [[ $ver == "$cur" ]]; then
+      read -rp "Resume your unsaved edit of “$title” from $(date -r "$d.md" '+%a %H:%M')? [Y/n] " a </dev/tty
+      [[ $a == [nN]* ]] && rm -f "$d.md" "$d.base.md" "$d.map.json" "$d.ver"
+    else
+      echo "${C_RED}“$title” was saved by someone else (v$ver → v$cur) since your unsaved draft.${C_OFF}"
+      echo "Draft: ${d/#$HOME/\~}.md"
+      read -rp "[d] discard the draft and edit the new version · anything else: keep it and stop " a </dev/tty
+      [[ $a == [dD]* ]] || return
+      rm -f "$d.md" "$d.base.md" "$d.map.json" "$d.ver"
+    fi
+  fi
+  if [[ ! -f $d.md ]]; then
+    ( umask 077
+      jq -j '.body.storage.value' <<<"$j" > "$d.xml"
+      "$MD" to-md "$d.xml" "$d.body.md" "$d.map.json" || exit 1
+      { printf '# %s\n\n' "$title"; cat "$d.body.md"; } > "$d.base.md"
+      cp "$d.base.md" "$d.md"; echo "$cur" > "$d.ver"
+      rm -f "$d.xml" "$d.body.md" ) || { echo "could not convert the page"; pause; return; }
+  fi
+  while :; do
+    ${EDITOR:-nvim} "$d.md" </dev/tty >/dev/tty
+    if cmp -s "$d.md" "$d.base.md"; then echo "No changes."; rm -f "$d.md" "$d.base.md" "$d.map.json" "$d.ver"; sleep 0.6; return; fi
+    newtitle=$title
+    if [[ $(head -1 "$d.md") == "# "* ]]; then
+      newtitle=$(head -1 "$d.md"); newtitle=${newtitle#\# }; newtitle=${newtitle%"${newtitle##*[![:space:]]}"}
+      tail -n +2 "$d.md" | sed '/./,$!d' > "$d.body.md"
+    else cp "$d.md" "$d.body.md"; fi
+    [[ -n $newtitle ]] || { echo "${C_RED}The title (first line, “# Title”) is empty.${C_OFF}"; read -rp "Enter to edit again, q to stop: " a </dev/tty; [[ $a == q ]] && return; continue; }
+    "$MD" to-xml "$d.body.md" "$d.map.json" > "$d.out.xml" || { echo "conversion failed; draft kept: $d.md"; pause; return; }
+    clear
+    printf '%sChanges to “%s”%s (%s, v%s)\n\n' "$C_BLD" "$title" "$C_OFF" "$space" "$cur"
+    [[ $newtitle != "$title" ]] && printf '%sTitle:%s %s → %s\n\n' "$C_BLD" "$C_OFF" "$title" "$newtitle"
+    n=$(diff_md "$d.base.md" "$d.md" | wc -l)
+    if (( n > $(tput lines 2>/dev/null || echo 30) - 8 )); then diff_md "$d.base.md" "$d.md" | less -R; diff_md "$d.base.md" "$d.md" | tail -n 12
+    else diff_md "$d.base.md" "$d.md"; fi
+    echo
+    read -rp "Save as v$((cur + 1))? [y]es · [e]dit again · [n]o, keep the draft · [d]iscard the draft: " a </dev/tty
+    case $a in
+      e|E) continue ;;
+      d|D) rm -f "$d".*; echo "Discarded."; sleep 0.6; return ;;
+      y|Y) ;;
+      *)   echo "Kept: ${d/#$HOME/\~}.md (C-e on the page resumes it)"; pause; return ;;
+    esac
+    read -rep "Change note (optional): " msg </dev/tty
+    nver=$(capi GET "/rest/api/content/$id?expand=version" | jq -r '.version.number') || { echo "$CERR — draft kept"; pause; return; }
+    if [[ $nver != "$cur" ]]; then
+      echo "${C_RED}Not saved: someone saved v$nver while you were editing. Draft kept: ${d/#$HOME/\~}.md${C_OFF}"; pause; return
+    fi
+    jq -n --arg id "$id" --arg t "$newtitle" --rawfile b "$d.out.xml" --argjson v $((cur + 1)) --arg m "$msg" \
+      '{id: $id, status: "current", title: $t, body: {representation: "storage", value: $b},
+        version: {number: $v, message: $m}}' > "$d.put.json"
+    if out=$(capi PUT "/api/v2/pages/$id" "@$d.put.json"); then
+      rm -f "$d".* "$CACHE/page-$id.json" "$CACHE/pv-$id"
+      echo "${C_GRN}Saved v$((cur + 1)):${C_OFF} $(jq -r '._links.base + ._links.webui' <<<"$out")"
+      sleep 1.2; return
+    fi
+    rm -f "$d.put.json"
+    echo "${C_RED}Not saved: $CERR${C_OFF}"; echo "Draft kept: ${d/#$HOME/\~}.md"
+    read -rp "Enter to edit again, q to stop: " a </dev/tty; [[ $a == q ]] && return
+  done
+}
+
+pick_space() {   # → "id<TAB>key" of a space you choose
+  capi GET "/api/v2/spaces?limit=250&sort=name&status=current" |
+    jq -r '.results[] | select(.type != "personal" or (.key | startswith("~"))) | [.id, .key, (.name + "  \u001b[2m" + .key + "\u001b[0m")] | @tsv' |
+    fzf --reverse --ansi --color "$FZF_COLORS" -d $'\t' --with-nth 3 --prompt ' space ❯ ' --header 'Pick a space (Esc: cancel)' | cut -f1,2
+}
+
+new_page() {   # [parent id]
+  local parent=${1:-} j space="" sname ptitle="" a d st out title t
+  if [[ -n $parent ]]; then
+    j=$(page_json "$parent") || { echo "$CERR"; pause; return; }
+    ptitle=$(jq -r '.title' <<<"$j"); sname=$(jq -r '.space.name' <<<"$j")
+    read -rp "New page under “$ptitle” ($sname)? [Y/n · s = pick another space] " a </dev/tty
+    case $a in n|N) return ;; s|S) parent="" ;; esac
+  fi
+  if [[ -n $parent ]]; then
+    space=$(capi GET "/api/v2/pages/$parent" | jq -r '.spaceId') || { echo "$CERR"; pause; return; }
+  else
+    space=$(pick_space | cut -f1); [[ -n $space ]] || return
+  fi
+  d=$(mktemp "$DRAFTS/new-XXXXXX"); mv "$d" "$d.md"; d=$d.md
+  printf '# \n\n' > "$d"
+  while :; do
+    ${EDITOR:-nvim} "$d" </dev/tty >/dev/tty
+    title=$(head -1 "$d"); title=${title#\# }; title=${title%"${title##*[![:space:]]}"}
+    tail -n +2 "$d" | sed '/./,$!d' > "$d.body"
+    if [[ -z $title && ! -s $d.body ]]; then rm -f "$d" "$d.body"; echo "Cancelled."; sleep 0.6; return; fi
+    [[ -n $title ]] || { read -rp "The first line must be “# Title”. Enter to edit, q to stop: " a </dev/tty; [[ $a == q ]] && { echo "Draft: $d"; return; }; continue; }
+    clear; printf '%sNew page:%s %s%s\n\n' "$C_BLD" "$C_OFF" "$title" "${ptitle:+  (under “$ptitle”)}"
+    render < "$d.body" | head -n 30; echo
+    read -rp "[p]ublish · [d]raft (only you see it) · [e]dit again · [q]uit (keep the file): " a </dev/tty
+    case $a in
+      e|E) continue ;;
+      p|P) st=current ;;
+      d|D) st=draft ;;
+      *)   echo "Kept: $d"; pause; return ;;
+    esac
+    "$MD" to-xml "$d.body" > "$d.xml" || { echo "conversion failed; kept $d"; pause; return; }
+    jq -n --arg s "$space" --arg t "$title" --arg p "$parent" --arg st "$st" --rawfile b "$d.xml" \
+      '{spaceId: $s, status: $st, title: $t, body: {representation: "storage", value: $b}}
+       + (if $p != "" then {parentId: $p} else {} end)' > "$d.json"
+    if out=$(capi POST "/api/v2/pages" "@$d.json"); then
+      rm -f "$d" "$d.body" "$d.xml" "$d.json"
+      echo "${C_GRN}$([[ $st == draft ]] && echo 'Draft saved' || echo 'Published'):${C_OFF} $C_URL/wiki$(jq -r '._links.webui' <<<"$out")"
+      sleep 1.5; return
+    fi
+    rm -f "$d.json"; echo "${C_RED}Not created: $CERR${C_OFF} (kept $d)"
+    read -rp "Enter to edit again, q to stop: " a </dev/tty; [[ $a == q ]] && return
+  done
+}
+
+comment_page() {   # id
+  local id=$1 f title out
+  title=$(page_json "$id" | jq -r '.title') || { echo "$CERR"; pause; return; }
+  f=$(mktemp "$DRAFTS/comment-XXXXXX"); mv "$f" "$f.md"; f=$f.md
+  echo "Comment on “$title” in Markdown. Save an empty file to cancel."; sleep 0.8
+  ${EDITOR:-nvim} "$f" </dev/tty >/dev/tty
+  if ! grep -q '[^[:space:]]' "$f"; then rm -f "$f"; echo "Cancelled."; sleep 0.6; return; fi
+  clear; printf '%sComment on “%s”:%s\n\n' "$C_BLD" "$title" "$C_OFF"; render < "$f"; echo
+  confirm "Post it?" || { echo "Kept: $f"; pause; return; }
+  "$MD" to-xml "$f" > "$f.xml"
+  jq -n --arg p "$id" --rawfile b "$f.xml" '{pageId: $p, body: {representation: "storage", value: $b}}' > "$f.json"
+  if capi POST "/api/v2/footer-comments" "@$f.json" >/dev/null; then
+    rm -f "$f" "$f.xml" "$f.json" "$CACHE/page-$id.json" "$CACHE/pv-$id"; echo "${C_GRN}Comment posted.${C_OFF}"; sleep 1
+  else rm -f "$f.xml" "$f.json"; echo "${C_RED}Not posted: $CERR${C_OFF} (kept $f)"; pause; fi
+}
+
+ask_claude() {   # id
+  local j title link
+  j=$(page_json "$1") || return
+  title=$(jq -r '.title' <<<"$j"); link=$(jq -r '._links.base + ._links.webui' <<<"$j")
+  jq -r '.body.storage.value' <<<"$j" | as_md | "$BIN/claude-ask" -k confluence -n "wiki ${title:0:20}" \
+    "This is the Confluence page “$title” ($link, page id $1, space $(jq -r '.space.name' <<<"$j")), converted to Markdown below. Read it and wait for what I want to do with it. If I ask for changes, show them to me first and only update Confluence when I say so."
+}
+
+copy() { if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied $1"; else echo "$1"; fi; }
+
+#--------------------------------------------------------------------------
+# menu
+#--------------------------------------------------------------------------
+menu() {
+  local out q key row id sp hdr rc sk
+  while :; do
+    export VIEW SQ SPACE
+    hdr="$(view_desc) · type words, a link or an id · Enter read · C-e edit · C-o comment · C-n new · C-y link
+A-c ✻ Claude · A-m mine · A-f starred · A-w watching · A-p space · C-u refresh"
+    out=$(safe_list | fzf --reverse --no-sort --ansi --color "$FZF_COLORS" -d $'\t' --with-nth 3 \
+      --disabled --query "$SQ" --print-query --prompt " Confluence ❯ " --header "$hdr" \
+      --bind "change:reload(sleep 0.35; SQ={q} '$self' _list)" --bind "ctrl-u:reload(SQ={q} '$self' _list)" \
+      --expect=ctrl-e,ctrl-o,ctrl-n,ctrl-y,alt-c,alt-m,alt-f,alt-w,alt-p \
+      --preview "'$self' _preview {1}" --preview-window 'right,55%,wrap,<110(down,55%,wrap)'); rc=$?
+    (( rc == 130 )) && return 0
+    q=$(sed -n 1p <<<"$out"); key=$(sed -n 2p <<<"$out"); row=$(sed -n 3p <<<"$out")
+    SQ=$q
+    IFS=$'\t' read -r id sp _ <<<"$row"
+    [[ ${id:-} == - ]] && id=""
+    case $key in
+      alt-m) VIEW=mine; SQ=""; continue ;;  alt-f) VIEW=starred; SQ=""; continue ;;
+      alt-w) VIEW=watching; SQ=""; continue ;;
+      alt-p) sk=$(pick_space | cut -f2); SPACE=${sk:-}; continue ;;
+      ctrl-n) new_page "${id:-}"; continue ;;
+    esac
+    [[ -n ${id:-} ]] || continue
+    case $key in
+      ctrl-e) edit_page "$id" ;;
+      ctrl-o) comment_page "$id" ;;
+      ctrl-y) page_json "$id" >/dev/null && copy "$(link_of "$id")" ;;
+      alt-c)  ask_claude "$id"; exit 0 ;;
+      *)      detail "$id" | less -R ;;
+    esac
+  done
+}
+
+brief() {   # since → epoch<TAB>watching<TAB>title (space, who)<TAB>page id   (morning-brief)
+  local out
+  out=$(capi GET "/rest/api/search?limit=30&expand=content.version&cql=$(uri "type = page AND watcher = currentUser() AND lastmodified >= \"$(date -d "@$1" '+%Y/%m/%d %H:%M')\" ORDER BY lastmodified DESC")") || return 1
+  jq -r --arg me "$C_EMAIL" '.results[] | select(.content.id != null)
+    | select((.content.version.by.email // "") != $me)
+    | "\(.lastModified // "" | sub("\\.[0-9]+"; "") | sub("Z$"; "Z") | (try fromdateiso8601 catch 0))\twatching\t\(.content.title)  (\(.resultGlobalContainer.title // "?")\(if .content.version.by.displayName then ", edited by " + .content.version.by.displayName else "" end))\t\(.content.id)"' <<<"$out"
+}
+
+shift_report() {   # since-epoch → pages you changed in the window (shift-summary)
+  local out
+  out=$(capi GET "/rest/api/search?limit=40&cql=$(uri "type = page AND contributor = currentUser() AND lastmodified >= \"$(date -d "@$1" '+%Y/%m/%d %H:%M')\" ORDER BY lastmodified DESC")") || return 1
+  jq -r --arg w "$WIKI" '.results[] | select(.content.id != null) | "- \(.content.title)  (\(.resultGlobalContainer.title // "?"), \(.friendlyLastModified // ""))  \($w)\(.url // "")"' <<<"$out"
+}
+
+case "${1:-}" in
+  _brief)    brief "${2:?since}"; exit ;;
+  _check)    j=$(capi GET /rest/api/user/current) || exit 1; jq -r '"\(.displayName) <\(.email // "?")>"' <<<"$j"; exit ;;   # tm-doctor
+  _shift)    shift_report "${2:?since epoch}" ;;
+  -h|--help) sed -n '2,26p' "$self" | sed 's/^# \{0,1\}//' ;;
+  _list)     safe_list ;;
+  _preview)  [[ ${2:-} =~ ^[0-9]+$ ]] && preview "$2" ;;
+  -l)        SQ=${*:2}; list_pages | cut -f3 | sed 's/\x1b\[[0-9;]*m//g' ;;
+  -e)        id=$(page_id_of "${2:?page link or id}"); [[ -n $id ]] || die "not a page link or id: $2"; edit_page "$id" ;;
+  -n)        new_page "" ;;
+  "")        command -v fzf >/dev/null || die "needs fzf"; menu ;;
+  *)         SQ=$*; menu ;;
+esac

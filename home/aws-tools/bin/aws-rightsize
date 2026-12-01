@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# aws-rightsize — AWS Compute Optimizer: what is too big, too small or idle,
+#                 and what it would save. Sorted by monthly savings.
+#
+# Usage:
+#   aws-rightsize [ec2]   EC2 instances: finding, current -> recommended type,
+#                         performance risk, $/month saved
+#   aws-rightsize ebs     EBS volumes (type/size/IOPS)
+#   aws-rightsize lambda  Lambda memory size
+#   aws-rightsize asg     Auto Scaling group instance types
+#   aws-rightsize ecs     ECS (Fargate) service CPU/memory
+#   aws-rightsize rds     RDS instance class + storage
+#   aws-rightsize idle    idle resources (EC2, EBS, RDS, DynamoDB, NAT, ...)
+#   aws-rightsize all     everything above in one list
+#   -n                    only resources with savings (hide "Optimized")
+#
+# Savings are Compute Optimizer's estimates after your Savings Plans/RI discounts
+# where it has them. Needs Compute Optimizer opted in (it is free).
+# Picker: enter details (all options, utilisation) · ctrl-y copy resource id
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# kind → "cli-command json-key"
+co_call() {
+    case "$1" in
+        ec2) echo "get-ec2-instance-recommendations instanceRecommendations" ;;
+        ebs) echo "get-ebs-volume-recommendations volumeRecommendations" ;;
+        lambda) echo "get-lambda-function-recommendations lambdaFunctionRecommendations" ;;
+        asg) echo "get-auto-scaling-group-recommendations autoScalingGroupRecommendations" ;;
+        ecs) echo "get-ecs-service-recommendations ecsServiceRecommendations" ;;
+        rds) echo "get-rds-database-recommendations rdsDBRecommendations" ;;
+        idle) echo "get-idle-recommendations idleRecommendations" ;;
+    esac
+}
+KINDS_ALL="ec2 ebs lambda asg ecs rds idle"
+
+# Normalise every kind into {kind, id, name, finding, current, recommended, risk, savings, pct, reasons}
+JQ_NORM='
+def sav: (.savingsOpportunityAfterDiscounts // .savingsOpportunity // {}) | {s: (.estimatedMonthlySavings.value // 0), p: (.savingsOpportunityPercentage // 0)};
+def best(opts): (opts // [] | sort_by(.rank // 1) | .[0]) // {};
+def risk: if . == null then "-" elif type == "number" then (["none","very low","low","medium","high"][. | floor] // tostring) else tostring end;
+def arnid: split(":") | .[-1] | split("/") | .[-1];
+def row($k; $id; $name; $f; $cur; $rec; $risk; $o; $reasons):
+  ($o | sav) as $sv | {kind: $k, id: $id, name: $name, finding: $f, current: $cur, recommended: $rec, risk: $risk,
+                       savings: $sv.s, pct: $sv.p, reasons: ($reasons // [] | join(","))};
+if $k == "ec2" then .[] | best(.recommendationOptions) as $o
+  | row("ec2"; (.instanceArn | arnid); (.instanceName // "-"); .finding; .currentInstanceType; ($o.instanceType // "-"); ($o.performanceRisk | risk); $o; .findingReasonCodes)
+elif $k == "ebs" then .[] | best(.volumeRecommendationOptions) as $o | .currentConfiguration as $c
+  | row("ebs"; (.volumeArn | arnid); "-"; .finding; "\($c.volumeType) \($c.volumeSize)G \($c.volumeBaselineIOPS)iops \($c.volumeBaselineThroughput)MBs";
+        ($o.configuration // {} | "\(.volumeType) \(.volumeSize)G \(.volumeBaselineIOPS)iops \(.volumeBaselineThroughput)MBs"); ($o.performanceRisk | risk); $o; [])
+elif $k == "lambda" then .[] | best(.memorySizeRecommendationOptions) as $o
+  | row("lambda"; (.functionArn | split(":") | .[6]); "-"; .finding; "\(.currentMemorySize)MB"; (if $o.memorySize then "\($o.memorySize)MB" else "-" end);
+        (.currentPerformanceRisk // "-" | risk); $o; .findingReasonCodes)
+elif $k == "asg" then .[] | best(.recommendationOptions) as $o
+  | row("asg"; .autoScalingGroupName; "-"; .finding; .currentConfiguration.instanceType; ($o.configuration.instanceType // "-"); ($o.performanceRisk | risk); $o; [])
+elif $k == "ecs" then .[] | best(.serviceRecommendationOptions) as $o
+  | row("ecs"; (.serviceArn | split("/") | .[-2:] | join("/")); "-"; .finding;
+        "cpu \(.currentServiceConfiguration.cpu) mem \(.currentServiceConfiguration.memory)"; (if $o.cpu then "cpu \($o.cpu) mem \($o.memory)" else "-" end);
+        (.currentPerformanceRisk // "-" | risk); $o; .findingReasonCodes)
+elif $k == "rds" then .[] | best(.instanceRecommendationOptions) as $i | best(.storageRecommendationOptions) as $s
+  | (if (($i | sav).s) >= (($s | sav).s) then $i else $s end) as $o
+  | row("rds"; (.dbClusterIdentifier // (.resourceArn | arnid)); (.engine // "-");
+        ([.instanceFinding, .storageFinding] | map(select(. != null and . != "")) | join("/"));
+        ([.currentDBInstanceClass, .currentStorageConfiguration.storageType] | map(select(. != null)) | join(" "));
+        ([$i.dbInstanceClass, $s.storageConfiguration.storageType] | map(select(. != null)) | join(" ") | if . == "" then "-" else . end);
+        (.currentInstancePerformanceRisk // "-" | if . == "" then "-" else risk end); $o;
+        ((.instanceFindingReasonCodes // []) + (.storageFindingReasonCodes // [])))
+elif $k == "idle" then .[]
+  | row("idle"; .resourceId; .resourceType; .finding; .resourceType; "stop / delete"; "-"; .; [.findingDescription // empty])
+else empty end'
+
+fetch_kind() {  # kind → co-<kind>.json (normalised array); errors in co-<kind>.err
+    local k="$1" cmd key
+    read -r cmd key <<<"$(co_call "$k")"
+    if aws compute-optimizer "$cmd" --output json >"$AWSFZ_TMP/raw-$k.json" 2>"$AWSFZ_TMP/co-$k.err"; then
+        jq --arg key "$key" '.[$key] // []' "$AWSFZ_TMP/raw-$k.json" >"$AWSFZ_TMP/rawl-$k.json"
+        jq -c --arg k "$k" "[$JQ_NORM]" "$AWSFZ_TMP/rawl-$k.json" >"$AWSFZ_TMP/co-$k.json"
+    else
+        echo '[]' >"$AWSFZ_TMP/co-$k.json"
+    fi
+}
+
+check_optin() {
+    if grep -qh 'OptInRequired' "$AWSFZ_TMP"/co-*.err 2>/dev/null; then
+        warn "Compute Optimizer is not enabled for $(awsfz_where). It is free; enable it with"
+        warn "  aws compute-optimizer update-enrollment-status --status Active"
+        warn "(or console > Compute Optimizer > Get started). First results take up to 24 hours."
+        return 1
+    fi
+    local e; e="$(cat "$AWSFZ_TMP"/co-*.err 2>/dev/null | grep -v '^$' | head -3)"
+    [ -n "$e" ] && warn "$e"
+    return 0
+}
+
+src_recs() {
+    local k kinds="${RS_KIND:-ec2}"
+    [ "$kinds" = all ] && kinds="$KINDS_ALL"
+    rm -f "$AWSFZ_TMP"/co-*.json "$AWSFZ_TMP"/co-*.err
+    for k in $kinds; do fetch_kind "$k" & done; wait
+    jq -s add "$AWSFZ_TMP"/co-*.json >"$AWSFZ_TMP/recs.json"
+    jqf -r --arg n "${RS_NEEDED:-}" '.[] | select($n == "" or .savings > 0 or (.finding | ascii_downcase | test("^optimized$") | not))
+      | (.finding | ascii_downcase) as $f
+      | ["\(.kind)|\(.id)", .kind, (.id | cell), (.name | cell | .[0:30]),
+         (.finding | if ($f | test("^optimized$")) then green elif ($f | test("over|idle|not_optimized|notoptimized")) then orange
+                     elif ($f | test("under")) then red else . end),
+         (.current | cell), (.recommended | cell), .risk,
+         (if .savings > 0 then "$" + (.savings | money) else "-" end), (if .pct > 0 then "\(.pct | floor)%" else "-" end),
+         (.reasons | cell | .[0:50]), (.savings | tostring)] | @tsv' "$AWSFZ_TMP/recs.json" \
+      | sort -t$'\t' -k12,12gr | cut -f1-11
+}
+H_RS=$'KIND\tRESOURCE\tNAME\tFINDING\tCURRENT\tRECOMMENDED\tPERF_RISK\tSAVES/MO\tSAVES\tREASONS'
+
+prev_rec() {
+    local k="${1%%|*}" id="${1#*|}"
+    jq --arg id "$id" '.[] | select(.id == $id)' "$AWSFZ_TMP/co-$k.json" 2>/dev/null | jq -s '.[0]' \
+      | jqf -r '{Kind: .kind, Resource: .id, Name: .name, Finding: .finding, Reasons: .reasons, Current: .current,
+          Recommended: .recommended, PerformanceRisk: .risk, MonthlySavings: "$\(.savings | money) (\(.pct | floor)%)"} | kv'
+    section "All options"
+    jq -r --arg id "$id" '[.[] | select(tojson | contains($id))][0]
+        | (.recommendationOptions // .volumeRecommendationOptions // .memorySizeRecommendationOptions // .serviceRecommendationOptions
+           // ((.instanceRecommendationOptions // []) + (.storageRecommendationOptions // [])) // [])[]
+        | ((.savingsOpportunityAfterDiscounts // .savingsOpportunity).estimatedMonthlySavings.value // 0) as $s
+        | "  #\(.rank // "-")  \(.instanceType // .dbInstanceClass // (if .memorySize then "\(.memorySize)MB" else null end)
+              // (.configuration | if . then (.instanceType // "\(.volumeType) \(.volumeSize)G \(.volumeBaselineIOPS)iops \(.volumeBaselineThroughput)MBs") else null end)
+              // (.storageConfiguration.storageType) // (if .cpu then "cpu \(.cpu) mem \(.memory)" else "?" end))"
+          + "  risk \(.performanceRisk // "-")  saves $\($s * 100 | floor / 100)/mo  \(.migrationEffort // "")"' \
+        "$AWSFZ_TMP/rawl-$k.json" 2>/dev/null
+    section "Utilisation (lookback)"
+    jq -r --arg id "$id" '[.[] | select(tojson | contains($id))][0] | (.utilizationMetrics // [])[] | "  \(.name) \(.statistic): \(.value * 100 | floor / 100)"' \
+        "$AWSFZ_TMP/rawl-$k.json" 2>/dev/null
+}
+rec_id() { printf '%s' "${1#*|}"; }
+
+recs() {
+    export RS_KIND RS_NEEDED
+    if [ -n "$AWSFZ_PLAIN" ]; then
+        awsfz_rows src_recs >/dev/null; check_optin
+        awsfz_plain "$H_RS" cat_rows; return
+    fi
+    awsfz_rows src_recs >/dev/null; check_optin || { awsfz_pause; exit 1; }
+    while awsfz_pick --source src_recs --header "$H_RS" --title "Rightsize ${RS_KIND:-ec2}" --preview prev_rec \
+            --copy rec_id --keys "enter: details · sorted by savings"; do
+        prev_rec "$PICK_ID" | awsfz_page
+    done
+}
+cat_rows() { cat "$AWSFZ_TMP/rows.src_recs"; }
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local a
+    for a in "$@"; do
+        case "$a" in
+            -n|--needed) RS_NEEDED=1 ;;
+            ec2|ebs|lambda|asg|ecs|rds|idle|all) RS_KIND="$a" ;;
+            *) die "unknown argument '$a' (ec2, ebs, lambda, asg, ecs, rds, idle, all, -n)" ;;
+        esac
+    done
+    awsfz_init
+    recs
+}
+awsfz_run "$@"

@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+# aws-vpc — VPC / network lookups.
+#
+# Usage:
+#   aws-vpc [vpcs]        VPCs — preview: subnets, route tables, IGW/NAT, endpoints,
+#                         peering, Transit Gateway attachments
+#   aws-vpc subnets       subnets with free IPs, AZ, public/private
+#   aws-vpc sg [filter]   security groups — preview: inbound/outbound rules and
+#                         what uses them (ENIs)
+#   aws-vpc ip <ip>       which ENI/instance/service owns a private or public IP
+#   aws-vpc vpn           Site-to-Site VPNs: customer gateway, TGW/VGW, both tunnels
+#                         UP/DOWN + BGP status — preview: routes, tunnel options
+#   aws-vpc tgw           Transit Gateways, their route tables and attachments —
+#                         preview of a route table: its static + propagated routes
+#   aws-vpc nat           NAT gateways: subnet, public IP, traffic in/out last 24h
+#   aws-vpc endpoints     VPC endpoints: service, type, state, private DNS
+#   aws-vpc flowlogs      flow logs (VPC/subnet/ENI/TGW) + VPCs that have none
+#   aws-vpc peering       VPC peering connections, both sides
+#
+# VPCs: enter full report in a pager · ctrl-s its subnets · ctrl-g its security groups
+#-----------------------------------------------------------------------------
+. "$(dirname "$(readlink -f "$0")")/../lib/awsfz.sh"
+
+# --- VPCs -----------------------------------------------------------------------------
+src_vpcs() {
+    awsj ec2 describe-vpcs >"$AWSFZ_TMP/vpcs.json" || return 1
+    local sn; sn="$(cached subnets awsj ec2 describe-subnets)"
+    jqf -r --argjson sn "${sn:-{\}}" '.Vpcs[] | .VpcId as $v
+      | [.VpcId, (name | cell), .VpcId, .CidrBlock,
+         ([.CidrBlockAssociationSet[]?.CidrBlock] | map(select(. != null)) | length | if . > 1 then "+\(. - 1)" else "-" end),
+         ([$sn.Subnets[]? | select(.VpcId == $v)] | length | tostring),
+         (if .IsDefault then "default" | orange else "-" end), (.State | st), .OwnerId] | @tsv' "$AWSFZ_TMP/vpcs.json" \
+      | sort -t$'\t' -k2,2f
+}
+H_VPC=$'NAME\tVPC_ID\tCIDR\tMORE_CIDRS\tSUBNETS\tDEFAULT\tSTATE\tOWNER'
+
+vpc_report() {  # vpc-id → full report
+    local v="$1" f="Name=vpc-id,Values=$1"
+    jq --arg v "$v" '.Vpcs[] | select(.VpcId == $v)' "$AWSFZ_TMP/vpcs.json" | jqf -r '
+      {Name: name, VpcId, CIDRs: ([.CidrBlockAssociationSet[]?.CidrBlock] + [.CidrBlock] | unique), IPv6: [.Ipv6CidrBlockAssociationSet[]?.Ipv6CidrBlock],
+       State: (.State | st), Default: .IsDefault, DhcpOptions: .DhcpOptionsId, Tenancy: .InstanceTenancy, Owner: .OwnerId,
+       Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv'
+
+    section "Subnets"
+    cached subnets awsj ec2 describe-subnets | jqf -r --arg v "$v" '.Subnets[] | select(.VpcId == $v)
+      | [(name), .SubnetId, .CidrBlock, .AvailabilityZone, (.AvailableIpAddressCount | tostring),
+         (if .MapPublicIpOnLaunch then "public-ip" else "-" end)] | @tsv' | sort | table $'NAME\tSUBNET\tCIDR\tAZ\tFREE_IPS\tAUTO_IP'
+
+    section "Route tables"
+    cached "rt-$v" awsj ec2 describe-route-tables --filters "$f" | jqf -r '.RouteTables[]
+      | "\(name | pink)  \(.RouteTableId)  \(if any(.Associations[]?; .Main) then "(main)" | yellow else "" end) \([.Associations[]?.SubnetId // empty] | length) subnet(s)",
+        (.Routes[] | "    \((.DestinationCidrBlock // .DestinationIpv6CidrBlock // .DestinationPrefixListId) | pad(20)) → \(.GatewayId // .NatGatewayId // .TransitGatewayId // .VpcPeeringConnectionId // .NetworkInterfaceId // .InstanceId // .VpcEndpointId // "?")  \(.State | if . == "blackhole" then red else dim end)")'
+
+    section "Gateways"
+    {
+        cached "igw-$v" awsj ec2 describe-internet-gateways --filters "Name=attachment.vpc-id,Values=$v" \
+          | jqf -r '.InternetGateways[] | ["IGW", .InternetGatewayId, (name), (.Attachments[0].State | st), "-"] | @tsv'
+        cached "nat-$v" awsj ec2 describe-nat-gateways --filter "$f" \
+          | jqf -r '.NatGateways[] | ["NAT", .NatGatewayId, (name), (.State | st), "\(.SubnetId) \(.NatGatewayAddresses[0].PublicIp // .NatGatewayAddresses[0].PrivateIp // "")"] | @tsv'
+        cached "tgw-$v" awsj ec2 describe-transit-gateway-attachments --filters "Name=resource-id,Values=$v" 2>/dev/null \
+          | jqf -r '.TransitGatewayAttachments[]? | ["TGW", .TransitGatewayId, (name), (.State | st), .TransitGatewayAttachmentId] | @tsv'
+        cached "vgw-$v" awsj ec2 describe-vpn-gateways --filters "Name=attachment.vpc-id,Values=$v" 2>/dev/null \
+          | jqf -r '.VpnGateways[]? | ["VGW", .VpnGatewayId, (name), (.State | st), "-"] | @tsv'
+    } | table $'TYPE\tID\tNAME\tSTATE\tDETAIL'
+
+    section "Peering"
+    cached "pcx-$v" awsj ec2 describe-vpc-peering-connections --filters "Name=requester-vpc-info.vpc-id,Values=$v" \
+      | jqf -r --arg v "$v" '.VpcPeeringConnections[]? | [.VpcPeeringConnectionId, (name), (.Status.Code | st),
+          "\(.RequesterVpcInfo.VpcId) \(.RequesterVpcInfo.CidrBlock) (\(.RequesterVpcInfo.OwnerId))",
+          "\(.AccepterVpcInfo.VpcId) \(.AccepterVpcInfo.CidrBlock) (\(.AccepterVpcInfo.OwnerId))"] | @tsv' \
+      | table $'PEERING\tNAME\tSTATUS\tREQUESTER\tACCEPTER'
+    cached "pcx2-$v" awsj ec2 describe-vpc-peering-connections --filters "Name=accepter-vpc-info.vpc-id,Values=$v" \
+      | jqf -r '.VpcPeeringConnections[]? | "    accepted: \(.VpcPeeringConnectionId) from \(.RequesterVpcInfo.VpcId) \(.RequesterVpcInfo.CidrBlock) (\(.RequesterVpcInfo.OwnerId)) \(.Status.Code | st)"'
+
+    section "Endpoints"
+    cached "vpce-$v" awsj ec2 describe-vpc-endpoints --filters "$f" \
+      | jqf -r '.VpcEndpoints[]? | [.VpcEndpointId, .VpcEndpointType, .ServiceName, (.State | st)] | @tsv' \
+      | table $'ENDPOINT\tTYPE\tSERVICE\tSTATE'
+}
+
+vpcs() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_VPC" src_vpcs; return; fi
+    while awsfz_pick --source src_vpcs --header "$H_VPC" --title VPC --preview vpc_report \
+            --expect ctrl-s,ctrl-g --keys "enter: full report · ctrl-s: subnets · ctrl-g: security groups"; do
+        case "$PICK_KEY" in
+            ctrl-s) SUBNET_VPC="$PICK_ID" subnets ;;
+            ctrl-g) PICK_QUERY_SAVE="$PICK_QUERY"; PICK_QUERY="$PICK_ID"; sgs; PICK_QUERY="$PICK_QUERY_SAVE" ;;
+            *) vpc_report "$PICK_ID" | awsfz_page ;;
+        esac
+    done
+}
+
+# --- Subnets ----------------------------------------------------------------------------
+src_subnets() {
+    local f=(); [ -n "${SUBNET_VPC:-}" ] && f=(--filters "Name=vpc-id,Values=$SUBNET_VPC")
+    awsj ec2 describe-subnets "${f[@]}" >"$AWSFZ_TMP/subnets.json" || return 1
+    jqf -r '.Subnets[] | [.SubnetId, (name | cell), .SubnetId, .CidrBlock, .AvailabilityZone,
+        (.AvailableIpAddressCount | tostring), (if .MapPublicIpOnLaunch then "public-ip" | orange else "-" end),
+        .VpcId, (if .DefaultForAz then "default" else "-" end)] | @tsv' "$AWSFZ_TMP/subnets.json" | sort -t$'\t' -k2,2f
+}
+H_SUB=$'NAME\tSUBNET\tCIDR\tAZ\tFREE_IPS\tAUTO_IP\tVPC\tDEFAULT'
+prev_subnet() {
+    jq --arg id "$1" '.Subnets[] | select(.SubnetId == $id)' "$AWSFZ_TMP/subnets.json" | jqf -r '
+      {Name: name, SubnetId, VpcId, CidrBlock, AZ: .AvailabilityZone, FreeIPs: .AvailableIpAddressCount,
+       AutoPublicIp: .MapPublicIpOnLaunch, IPv6: [.Ipv6CidrBlockAssociationSet[]?.Ipv6CidrBlock],
+       Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv'
+    section "Route table"
+    local rt
+    rt="$(cached "rtsub-$1" awsj ec2 describe-route-tables --filters "Name=association.subnet-id,Values=$1")"
+    if [ "$(jq '.RouteTables | length' <<<"$rt")" = 0 ]; then
+        printf '  %s(main route table of the VPC)%s\n' "$C_DIM" "$C_RST"
+    else
+        jqf -r '.RouteTables[] | "  \(name | pink) \(.RouteTableId)", (.Routes[] | "    \((.DestinationCidrBlock // .DestinationPrefixListId // .DestinationIpv6CidrBlock) | pad(20)) → \(.GatewayId // .NatGatewayId // .TransitGatewayId // .VpcPeeringConnectionId // .NetworkInterfaceId // "?")")' <<<"$rt"
+    fi
+    section "Network ACL"
+    cached "nacl-$1" awsj ec2 describe-network-acls --filters "Name=association.subnet-id,Values=$1" | jqf -r '.NetworkAcls[]
+      | "  \(name | pink) \(.NetworkAclId)",
+        (.Entries | sort_by(.Egress, .RuleNumber)[] | "    \(if .Egress then "OUT" | orange else "IN " | green end) \(.RuleNumber | lpad(5)) \(.RuleAction | if . == "deny" then red else green end) \((if .Protocol == "-1" then "all" elif .Protocol == "6" then "tcp" elif .Protocol == "17" then "udp" else .Protocol end) | pad(4)) \(if .PortRange then "\(.PortRange.From)-\(.PortRange.To)" else "all" end | pad(12)) \(.CidrBlock // .Ipv6CidrBlock)")'
+}
+subnets() {
+    export SUBNET_VPC
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_SUB" src_subnets; return; fi
+    while awsfz_pick --source src_subnets --header "$H_SUB" --title "Subnets${SUBNET_VPC:+ $SUBNET_VPC}" \
+            --preview prev_subnet --keys "enter: details"; do
+        prev_subnet "$PICK_ID" | awsfz_page
+    done
+    rm -f "$AWSFZ_TMP/rows.src_subnets"
+}
+
+# --- Security groups -----------------------------------------------------------------------
+src_sgs() {
+    awsj ec2 describe-security-groups >"$AWSFZ_TMP/sgs.json" || return 1
+    jqf -r '.SecurityGroups[] | [.GroupId, .GroupName, .GroupId, .VpcId // "-",
+        (.IpPermissions | length | tostring), (.IpPermissionsEgress | length | tostring),
+        (if any(.IpPermissions[]?; any(.IpRanges[]?; .CidrIp == "0.0.0.0/0")) then "0.0.0.0/0" | orange else "-" end),
+        (.Description | cell | .[0:50])] | @tsv' "$AWSFZ_TMP/sgs.json" | sort -t$'\t' -k2,2f
+}
+H_SG=$'NAME\tGROUP_ID\tVPC\tIN\tOUT\tOPEN_TO_WORLD\tDESCRIPTION'
+prev_sg() {
+    jqf -r --arg id "$1" '.SecurityGroups[] | select(.GroupId == $id)
+      | "\(.GroupName | pink)  \(.GroupId)  \(.VpcId)\n\(.Description | dim)",
+        (["IN", .IpPermissions[]], ["OUT", .IpPermissionsEgress[]] | .[0] as $dir | .[1:][]
+          | (if .IpProtocol == "-1" then "all" else "\(.IpProtocol)/\(if .FromPort == .ToPort then .FromPort else "\(.FromPort)-\(.ToPort)" end)" end) as $port
+          | ((.IpRanges // [] | map(.CidrIp + (if .Description then "  " + (.Description | dim) else "" end)))
+             + (.Ipv6Ranges // [] | map(.CidrIpv6))
+             + (.UserIdGroupPairs // [] | map(.GroupId + (if .Description then "  " + (.Description | dim) else "" end)))
+             + (.PrefixListIds // [] | map(.PrefixListId)))[]
+          | "  \($dir | pad(4) | if . == "IN  " then green else orange end) \($port | pad(14)) \(if test("^0\\.0\\.0\\.0/0|^::/0") then red else . end)")' "$AWSFZ_TMP/sgs.json"
+    section "Used by (network interfaces)"
+    cached "eni-$1" awsj ec2 describe-network-interfaces --filters "Name=group-id,Values=$1" | jqf -r '.NetworkInterfaces[]
+      | [.NetworkInterfaceId, (.Attachment.InstanceId // .InterfaceType // "-"), (.Description | cell | .[0:45]), .PrivateIpAddress] | @tsv' \
+      | table $'ENI\tATTACHED_TO\tDESCRIPTION\tPRIVATE_IP'
+}
+sgs() {
+    [ -n "${1:-}" ] && PICK_QUERY="$*"
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_SG" src_sgs; return; fi
+    while awsfz_pick --source src_sgs --header "$H_SG" --title "Security groups" --preview prev_sg \
+            --keys "enter: rules + usage"; do
+        prev_sg "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Who owns this IP? ---------------------------------------------------------------------
+whois_ip() {
+    [ -n "${1:-}" ] || die "usage: aws-vpc ip <ip-address>"
+    local j
+    j="$(awsj ec2 describe-network-interfaces --filters "Name=addresses.private-ip-address,Values=$1")" || exit 1
+    [ "$(jq '.NetworkInterfaces | length' <<<"$j")" -gt 0 ] \
+        || j="$(awsj ec2 describe-network-interfaces --filters "Name=association.public-ip,Values=$1")" || exit 1
+    [ "$(jq '.NetworkInterfaces | length' <<<"$j")" -gt 0 ] || die "$1 not found on any ENI in $(awsfz_where)"
+    jqf -r '.NetworkInterfaces[] | {ENI: .NetworkInterfaceId, Type: .InterfaceType, Description, Status: (.Status | st),
+        Instance: .Attachment.InstanceId, RequesterManaged, RequesterId, PrivateIp: .PrivateIpAddress,
+        PublicIp: .Association.PublicIp, VPC: .VpcId, Subnet: .SubnetId, AZ: .AvailabilityZone,
+        SecurityGroups: [.Groups[]? | "\(.GroupName) (\(.GroupId))"]} | kv' <<<"$j" | awsfz_page
+}
+
+# --- Site-to-Site VPN ------------------------------------------------------------------------
+# Pre-shared keys are in describe-vpn-connections output: they are deleted before anything is
+# shown or written to disk.
+src_vpn() {
+    awsj ec2 describe-vpn-connections | jq 'del(.VpnConnections[].CustomerGatewayConfiguration,
+        .VpnConnections[].Options.TunnelOptions[]?.PreSharedKey)' >"$AWSFZ_TMP/vpn.json" || return 1
+    cached cgw awsj ec2 describe-customer-gateways >"$AWSFZ_TMP/cgw.json" 2>/dev/null || echo '{}' >"$AWSFZ_TMP/cgw.json"
+    jqf -r --slurpfile c "$AWSFZ_TMP/cgw.json" '
+      ($c[0].CustomerGateways // [] | map({key: .CustomerGatewayId, value: .}) | from_entries) as $cg
+      | .VpnConnections[] | select(.State != "deleted")
+      | def tun: "\(.OutsideIpAddress) \(.Status | if . == "UP" then green else red end)";
+        ([.VgwTelemetry[]? | select(.Status == "UP")] | length) as $up
+      | [.VpnConnectionId, (name | cell), .VpnConnectionId, (.State | st),
+         "\($cg[.CustomerGatewayId].IpAddress // "?") (\(($cg[.CustomerGatewayId] | name) // "-"))",
+         (.TransitGatewayId // .VpnGatewayId // "-"),
+         (if .Options.StaticRoutesOnly then "static" else "bgp" end),
+         (.VgwTelemetry[0] // {} | tun), (.VgwTelemetry[1] // {} | tun),
+         (if $up == 2 then "2/2" | green elif $up == 1 then "1/2" | orange else "0/2" | red end)] | @tsv' "$AWSFZ_TMP/vpn.json" \
+      | sort -t$'\t' -k2,2f
+}
+H_VPN=$'NAME\tVPN\tSTATE\tCUSTOMER_GW\tATTACHED_TO\tROUTING\tTUNNEL_1\tTUNNEL_2\tUP'
+prev_vpn() {
+    jq --arg id "$1" '.VpnConnections[] | select(.VpnConnectionId == $id)' "$AWSFZ_TMP/vpn.json" >"$AWSFZ_TMP/vpn1.json"
+    jqf -r --slurpfile c "$AWSFZ_TMP/cgw.json" '
+      ($c[0].CustomerGateways // [] | map(select(.CustomerGatewayId == $in.CustomerGatewayId)) | .[0]) as $g
+      | {Name: name, VPN: .VpnConnectionId, State: (.State | st), Type, Category,
+         CustomerGateway: "\(.CustomerGatewayId) \($g.IpAddress // "") ASN \($g.BgpAsn // "?") \(($g // {}) | name)",
+         TransitGateway: .TransitGatewayId, VpnGateway: .VpnGatewayId, Routing: (if .Options.StaticRoutesOnly then "static" else "BGP" end),
+         LocalCidr: .Options.LocalIpv4NetworkCidr, RemoteCidr: .Options.RemoteIpv4NetworkCidr, Acceleration: .Options.EnableAcceleration} | kv' \
+         --argjson in "$(cat "$AWSFZ_TMP/vpn1.json")" "$AWSFZ_TMP/vpn1.json"
+    section "Tunnels"
+    jqf -r '.VgwTelemetry[]? | [.OutsideIpAddress, (.Status | if . == "UP" then green else red end), (.StatusMessage | cell),
+        (.AcceptedRouteCount // 0 | tostring), "\(.LastStatusChange | d) (\(.LastStatusChange | ago))"] | @tsv' "$AWSFZ_TMP/vpn1.json" \
+      | table $'OUTSIDE_IP\tSTATUS\tMESSAGE\tROUTES\tLAST_CHANGE'
+    section "Tunnel options"
+    jqf -r '.Options.TunnelOptions[]? | "  \(.OutsideIpAddress | pink)  inside \(.TunnelInsideCidr)  IKE \([.IkeVersions[]?.Value] | join(",") | if . == "" then "default" else . end)"
+        + "  P1 \([.Phase1EncryptionAlgorithms[]?.Value] | join(",") | if . == "" then "default" else . end)"
+        + "  P2 \([.Phase2EncryptionAlgorithms[]?.Value] | join(",") | if . == "" then "default" else . end)"
+        + "  DPD \(.DpdTimeoutSeconds // 30)s \(.DpdTimeoutAction // "clear")  logs \(.LogOptions.CloudWatchLogOptions.LogEnabled // false)"' "$AWSFZ_TMP/vpn1.json"
+    section "Static routes"
+    jqf -r '.Routes | if length == 0 then "  (none — BGP or TGW route tables)" | dim else (.[] | "  \(.DestinationCidrBlock)  \(.State | st)  \(.Source // "")") end' "$AWSFZ_TMP/vpn1.json"
+}
+vpn() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_VPN" src_vpn; return; fi
+    while awsfz_pick --source src_vpn --header "$H_VPN" --title "Site-to-Site VPN" --preview prev_vpn \
+            --keys "enter: details (pre-shared keys never shown)"; do
+        prev_vpn "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Transit Gateway -------------------------------------------------------------------------
+src_tgw() {
+    awsj ec2 describe-transit-gateways >"$AWSFZ_TMP/tgw.json" || return 1
+    awsj ec2 describe-transit-gateway-attachments >"$AWSFZ_TMP/tgwa.json" || echo '{}' >"$AWSFZ_TMP/tgwa.json"
+    awsj ec2 describe-transit-gateway-route-tables >"$AWSFZ_TMP/tgwrt.json" || echo '{}' >"$AWSFZ_TMP/tgwrt.json"
+    jqf -r --slurpfile a "$AWSFZ_TMP/tgwa.json" --slurpfile r "$AWSFZ_TMP/tgwrt.json" '
+      ($a[0].TransitGatewayAttachments // [] | map(select(.State != "deleted"))) as $att
+      | .TransitGateways[] | select(.State != "deleted") | .TransitGatewayId as $t
+      | ([.TransitGatewayId + " 0", .TransitGatewayId, (name | cell), ("tgw" | purple), .TransitGatewayId, (.State | st),
+          "ASN \(.Options.AmazonSideAsn)", "\([$att[] | select(.TransitGatewayId == $t)] | length) attachments", (.OwnerId)] | @tsv),
+        ($r[0].TransitGatewayRouteTables // [] | .[] | select(.TransitGatewayId == $t and .State != "deleted") | .TransitGatewayRouteTableId as $rt
+          | [$t + " 1 " + $rt, $rt, ("  " + (name | cell)), ("route table" | cyan), $rt, (.State | st),
+             ([if .DefaultAssociationRouteTable then "default-assoc" else empty end, if .DefaultPropagationRouteTable then "default-prop" else empty end] | join(" ") | cell),
+             "\([$att[] | select(.Association.TransitGatewayRouteTableId == $rt)] | length) associated", "-"] | @tsv),
+        ($att[] | select(.TransitGatewayId == $t)
+          | [$t + " 2 " + .ResourceType + .TransitGatewayAttachmentId, .TransitGatewayAttachmentId, ("  " + (name | cell)), (.ResourceType | dim),
+             .ResourceId, (.State | st), (.Association.TransitGatewayRouteTableId // "not associated"), (.Association.State // "-"), .ResourceOwnerId] | @tsv)' \
+        "$AWSFZ_TMP/tgw.json" | sort -t$'\t' -k1,1 | cut -f2-
+}
+H_TGW=$'NAME\tKIND\tRESOURCE\tSTATE\tDETAIL\tASSOCIATION\tOWNER'
+prev_tgw() {
+    case "$1" in
+        tgw-rtb-*)
+            jqf -r --arg id "$1" '.TransitGatewayRouteTables[] | select(.TransitGatewayRouteTableId == $id)
+              | {RouteTable: .TransitGatewayRouteTableId, Name: name, TransitGateway: .TransitGatewayId, State: (.State | st),
+                 DefaultAssociation: .DefaultAssociationRouteTable, DefaultPropagation: .DefaultPropagationRouteTable} | kv' "$AWSFZ_TMP/tgwrt.json"
+            section "Routes (static + propagated)"
+            cached "tgwr-$1" awsj ec2 search-transit-gateway-routes --transit-gateway-route-table-id "$1" \
+                --filters Name=type,Values=static,propagated --max-results 1000 \
+              | jqf -r '.Routes | sort_by(.DestinationCidrBlock // .PrefixListId)[]
+                  | [(.DestinationCidrBlock // .PrefixListId), (.Type | if . == "static" then yellow else . end), (.State | if . == "blackhole" then red else st end),
+                     ([.TransitGatewayAttachments[]? | "\(.ResourceType):\(.ResourceId)"] | join(" ") | cell)] | @tsv' \
+              | table $'DESTINATION\tTYPE\tSTATE\tTARGET'
+            section "Associated attachments"
+            jqf -r --arg id "$1" '.TransitGatewayAttachments[] | select(.Association.TransitGatewayRouteTableId == $id)
+              | [(name | cell), .ResourceType, .ResourceId, .ResourceOwnerId] | @tsv' "$AWSFZ_TMP/tgwa.json" \
+              | table $'NAME\tTYPE\tRESOURCE\tOWNER' ;;
+        tgw-attach-*)
+            jqf -r --arg id "$1" '.TransitGatewayAttachments[] | select(.TransitGatewayAttachmentId == $id)
+              | {Attachment: .TransitGatewayAttachmentId, Name: name, TransitGateway: .TransitGatewayId, Type: .ResourceType,
+                 Resource: .ResourceId, ResourceOwner: .ResourceOwnerId, State: (.State | st),
+                 RouteTable: .Association.TransitGatewayRouteTableId, Association: .Association.State, Created: (.CreationTime | d),
+                 Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv' "$AWSFZ_TMP/tgwa.json" ;;
+        *)
+            jqf -r --arg id "$1" '.TransitGateways[] | select(.TransitGatewayId == $id)
+              | {TransitGateway: .TransitGatewayId, Name: name, State: (.State | st), Owner: .OwnerId, Description,
+                 AmazonASN: .Options.AmazonSideAsn, DefaultAssociationTable: .Options.AssociationDefaultRouteTableId,
+                 DefaultPropagationTable: .Options.PropagationDefaultRouteTableId, AutoAcceptShared: .Options.AutoAcceptSharedAttachments,
+                 DnsSupport: .Options.DnsSupport, CidrBlocks: .Options.TransitGatewayCidrBlocks, Created: (.CreationTime | d)} | kv' "$AWSFZ_TMP/tgw.json"
+            section "Attachments"
+            jqf -r --arg id "$1" '.TransitGatewayAttachments[] | select(.TransitGatewayId == $id and .State != "deleted")
+              | [(name | cell), .ResourceType, .ResourceId, (.State | st), (.Association.TransitGatewayRouteTableId // "-"), .ResourceOwnerId] | @tsv' \
+              "$AWSFZ_TMP/tgwa.json" | sort | table $'NAME\tTYPE\tRESOURCE\tSTATE\tROUTE_TABLE\tOWNER' ;;
+    esac
+}
+tgw() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_TGW" src_tgw; return; fi
+    while awsfz_pick --source src_tgw --header "$H_TGW" --title "Transit Gateway" --preview prev_tgw \
+            --keys "enter: details · route table preview = its routes"; do
+        prev_tgw "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- NAT gateways ---------------------------------------------------------------------------
+src_nat() {
+    awsj ec2 describe-nat-gateways >"$AWSFZ_TMP/nat.json" || return 1
+    # one get-metric-data call for every NAT gateway (bytes out + in, last 24 h)
+    jq '[.NatGateways[] | select(.State != "deleted") | .NatGatewayId as $n | (.NatGatewayId | gsub("-"; "_")) as $i
+        | {Id: ("o" + $i), MetricStat: {Metric: {Namespace: "AWS/NATGateway", MetricName: "BytesOutToDestination",
+            Dimensions: [{Name: "NatGatewayId", Value: $n}]}, Period: 86400, Stat: "Sum"}},
+          {Id: ("i" + $i), MetricStat: {Metric: {Namespace: "AWS/NATGateway", MetricName: "BytesInFromDestination",
+            Dimensions: [{Name: "NatGatewayId", Value: $n}]}, Period: 86400, Stat: "Sum"}}]' "$AWSFZ_TMP/nat.json" >"$AWSFZ_TMP/natq.json"
+    if [ "$(jq length "$AWSFZ_TMP/natq.json")" -gt 0 ]; then
+        awsj cloudwatch get-metric-data --metric-data-queries "file://$AWSFZ_TMP/natq.json" \
+            --start-time "$(date -u -d '-24 hour' +%FT%H:%M:00Z)" --end-time "$(date -u +%FT%H:%M:00Z)" \
+            >"$AWSFZ_TMP/natm.json" 2>/dev/null || echo '{}' >"$AWSFZ_TMP/natm.json"
+    else echo '{}' >"$AWSFZ_TMP/natm.json"; fi
+    jqf -r --slurpfile m "$AWSFZ_TMP/natm.json" '
+      ($m[0].MetricDataResults // [] | map({key: .Id, value: (.Values | add // 0)}) | from_entries) as $v
+      | .NatGateways[] | select(.State != "deleted") | (.NatGatewayId | gsub("-"; "_")) as $i
+      | [.NatGatewayId, (name | cell), .NatGatewayId, (.State | st), (.ConnectivityType // "public"),
+         (.NatGatewayAddresses[0].PublicIp // "-"), (.NatGatewayAddresses[0].PrivateIp // "-"), .SubnetId, .VpcId,
+         ($v["o" + $i] // 0 | hb), ($v["i" + $i] // 0 | hb), (.CreateTime | day)] | @tsv' "$AWSFZ_TMP/nat.json" | sort -t$'\t' -k2,2f
+}
+H_NAT=$'NAME\tNAT\tSTATE\tTYPE\tPUBLIC_IP\tPRIVATE_IP\tSUBNET\tVPC\tOUT_24H\tIN_24H\tCREATED'
+prev_nat() {
+    jqf -r --arg id "$1" '.NatGateways[] | select(.NatGatewayId == $id)
+      | {NAT: .NatGatewayId, Name: name, State: (.State | st), Type: .ConnectivityType, Vpc: .VpcId, Subnet: .SubnetId,
+         Addresses: [.NatGatewayAddresses[] | "\(.PublicIp // "-") / \(.PrivateIp) \(.AllocationId // "") \(if .IsPrimary then "primary" else "" end)"],
+         Failure: .FailureMessage, Created: (.CreateTime | d), Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv' "$AWSFZ_TMP/nat.json"
+    printf '\n%sNAT pricing (us-east-1): ~$0.045/h (~$32/month) + $0.045 per GB processed%s\n' "$C_DIM" "$C_RST"
+}
+nat() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_NAT" src_nat; return; fi
+    while awsfz_pick --source src_nat --header "$H_NAT" --title "NAT gateways" --preview prev_nat --keys "enter: details"; do
+        prev_nat "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- VPC endpoints --------------------------------------------------------------------------
+src_vpce() {
+    awsj ec2 describe-vpc-endpoints >"$AWSFZ_TMP/vpce.json" || return 1
+    jqf -r '.VpcEndpoints[] | [.VpcEndpointId, (name | cell), .VpcEndpointId,
+        (.ServiceName | sub("^com\\.amazonaws\\.[a-z0-9-]+\\."; "")), .VpcEndpointType, (.State | st), .VpcId,
+        (if .VpcEndpointType == "Interface" then (if .PrivateDnsEnabled then "yes" else "no" | orange end) else "-" end),
+        ((.SubnetIds // []) | length | tostring), ((.RouteTableIds // []) | length | tostring)] | @tsv' "$AWSFZ_TMP/vpce.json" \
+      | sort -t$'\t' -k4,4
+}
+H_VPCE=$'NAME\tENDPOINT\tSERVICE\tTYPE\tSTATE\tVPC\tPRIVATE_DNS\tSUBNETS\tROUTE_TABLES'
+prev_vpce() {
+    jqf -r --arg id "$1" '.VpcEndpoints[] | select(.VpcEndpointId == $id)
+      | {Endpoint: .VpcEndpointId, Name: name, Service: .ServiceName, Type: .VpcEndpointType, State: (.State | st), Vpc: .VpcId,
+         PrivateDns: .PrivateDnsEnabled, Subnets: .SubnetIds, RouteTables: .RouteTableIds,
+         SecurityGroups: [.Groups[]? | "\(.GroupName) (\(.GroupId))"], DNS: [.DnsEntries[]?.DnsName][0:4], Created: (.CreationTimestamp | d)} | kv' "$AWSFZ_TMP/vpce.json"
+    section "Policy"
+    jq -r --arg id "$1" '.VpcEndpoints[] | select(.VpcEndpointId == $id) | .PolicyDocument // "(none)"' "$AWSFZ_TMP/vpce.json" \
+        | { jq -C . 2>/dev/null || cat; }
+}
+endpoints() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_VPCE" src_vpce; return; fi
+    while awsfz_pick --source src_vpce --header "$H_VPCE" --title "VPC endpoints" --preview prev_vpce --keys "enter: details + policy"; do
+        prev_vpce "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Flow logs ------------------------------------------------------------------------------
+src_flowlogs() {
+    awsj ec2 describe-flow-logs >"$AWSFZ_TMP/fl.json" || return 1
+    cached vpcs-all awsj ec2 describe-vpcs >"$AWSFZ_TMP/fl-vpcs.json" || echo '{}' >"$AWSFZ_TMP/fl-vpcs.json"
+    jqf -r --slurpfile v "$AWSFZ_TMP/fl-vpcs.json" '
+      ($v[0].Vpcs // [] | map({key: .VpcId, value: (name)}) | from_entries) as $vn
+      | (.FlowLogs | map(.ResourceId)) as $covered
+      | (.FlowLogs[] | [.FlowLogId, .ResourceId,
+          (.ResourceId | if startswith("vpc-") then "VPC" elif startswith("subnet-") then "subnet" elif startswith("eni-") then "ENI"
+            elif startswith("tgw-attach-") then "TGW attach" elif startswith("tgw-") then "TGW" else "?" end),
+          ($vn[.ResourceId] // "-" | cell), .TrafficType // "-", .LogDestinationType,
+          ((.LogDestination // .LogGroupName // "-") | split(":") | if length >= 6 then .[5:] | join(":") else join(":") end),
+          (.FlowLogStatus | st), (.DeliverLogsStatus | if . == "SUCCESS" then green else red end), (.CreationTime | day)] | @tsv),
+        ($v[0].Vpcs // [] | .[] | select(.VpcId as $id | $covered | index($id) | not)
+          | ["none-" + .VpcId, .VpcId, "VPC", (name | cell), "-", "-", ("NO FLOW LOGS" | red), "-", "-", "-"] | @tsv)' "$AWSFZ_TMP/fl.json"
+}
+H_FL=$'RESOURCE\tTYPE\tVPC_NAME\tTRAFFIC\tDEST_TYPE\tDESTINATION\tSTATUS\tDELIVERY\tCREATED'
+prev_fl() {
+    case "$1" in
+        none-*) printf 'VPC %s has no VPC-level flow log (subnet or ENI flow logs may still cover parts of it).\n' "${1#none-}" ;;
+        *) jq --arg id "$1" '.FlowLogs[] | select(.FlowLogId == $id)' "$AWSFZ_TMP/fl.json" | kv ;;
+    esac
+}
+flowlogs() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_FL" src_flowlogs; return; fi
+    while awsfz_pick --source src_flowlogs --header "$H_FL" --title "Flow logs" --preview prev_fl --keys "enter: details · red = VPC without flow logs"; do
+        prev_fl "$PICK_ID" | awsfz_page
+    done
+}
+
+# --- Peering --------------------------------------------------------------------------------
+src_peering() {
+    awsj ec2 describe-vpc-peering-connections >"$AWSFZ_TMP/pcx.json" || return 1
+    jqf -r '.VpcPeeringConnections[] | select(.Status.Code != "deleted")
+      | [.VpcPeeringConnectionId, (name | cell), .VpcPeeringConnectionId, (.Status.Code | st),
+         "\(.RequesterVpcInfo.VpcId) \(.RequesterVpcInfo.CidrBlock)", "\(.RequesterVpcInfo.OwnerId) \(.RequesterVpcInfo.Region)",
+         "\(.AccepterVpcInfo.VpcId) \(.AccepterVpcInfo.CidrBlock)", "\(.AccepterVpcInfo.OwnerId) \(.AccepterVpcInfo.Region)"] | @tsv' \
+      "$AWSFZ_TMP/pcx.json" | sort -t$'\t' -k2,2f
+}
+H_PCX=$'NAME\tPEERING\tSTATUS\tREQUESTER_VPC\tREQUESTER_ACCT\tACCEPTER_VPC\tACCEPTER_ACCT'
+prev_pcx() {
+    jqf -r --arg id "$1" '.VpcPeeringConnections[] | select(.VpcPeeringConnectionId == $id)
+      | {Peering: .VpcPeeringConnectionId, Name: name, Status: "\(.Status.Code | st) \(.Status.Message // "")",
+         Requester: "\(.RequesterVpcInfo.VpcId) \(.RequesterVpcInfo.OwnerId) \(.RequesterVpcInfo.Region)",
+         RequesterCidrs: [.RequesterVpcInfo.CidrBlockSet[]?.CidrBlock],
+         RequesterRemoteDns: .RequesterVpcInfo.PeeringOptions.AllowDnsResolutionFromRemoteVpc,
+         Accepter: "\(.AccepterVpcInfo.VpcId) \(.AccepterVpcInfo.OwnerId) \(.AccepterVpcInfo.Region)",
+         AccepterCidrs: [.AccepterVpcInfo.CidrBlockSet[]?.CidrBlock],
+         AccepterRemoteDns: .AccepterVpcInfo.PeeringOptions.AllowDnsResolutionFromRemoteVpc,
+         Expires: (.ExpirationTime | d), Tags: ((.Tags // []) | map({(.Key): .Value}) | add)} | kv' "$AWSFZ_TMP/pcx.json"
+    section "Routes to this peering"
+    cached "rt-pcx-$1" awsj ec2 describe-route-tables --filters "Name=route.vpc-peering-connection-id,Values=$1" \
+      | jqf -r --arg id "$1" '.RouteTables[] | . as $t | .Routes[] | select(.VpcPeeringConnectionId == $id)
+          | [$t.RouteTableId, ($t | name), $t.VpcId, .DestinationCidrBlock, (.State | if . == "blackhole" then red else st end)] | @tsv' \
+      | table $'ROUTE_TABLE\tNAME\tVPC\tDESTINATION\tSTATE'
+}
+peering() {
+    if [ -n "$AWSFZ_PLAIN" ]; then awsfz_plain "$H_PCX" src_peering; return; fi
+    while awsfz_pick --source src_peering --header "$H_PCX" --title "VPC peering" --preview prev_pcx --keys "enter: details + routes"; do
+        prev_pcx "$PICK_ID" | awsfz_page
+    done
+}
+
+main() {
+    awsfz_parse "$@"; set -- "${REST[@]}"
+    local cmd="${1:-vpcs}"; [ $# -gt 0 ] && shift
+    awsfz_init
+    case "$cmd" in
+        vpc|vpcs) vpcs ;;
+        subnet|subnets) subnets ;;
+        sg|sgs|security-groups) sgs "$@" ;;
+        ip|whois) whois_ip "$@" ;;
+        vpn|vpns) vpn ;;
+        tgw|transit) tgw ;;
+        nat|nats) nat ;;
+        endpoints|vpce|endpoint) endpoints ;;
+        flowlogs|flow|fl) flowlogs ;;
+        peering|pcx|peer) peering ;;
+        *) die "unknown command '$cmd' (vpcs, subnets, sg, ip, vpn, tgw, nat, endpoints, flowlogs, peering)" ;;
+    esac
+}
+awsfz_run "$@"
