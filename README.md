@@ -65,7 +65,7 @@ install -m 755 jq-linux-amd64 ~/.local/bin/jq && hash -r && jq --version
 
 | Key | What |
 |---|---|
-| **Alt+m** | Launcher menu, in three sizes (Alt+m → Z, or Options → "Launcher menu size"): **large** = every item in one list, grouped by section (default); **medium** = the most-used items per section plus "more…"; **small** = 8 sections, each its own short menu ("Alt+m z B" = section z, item B; `<` back). Item keys are the same in all three. A size that does not fit the window drops to the next smaller one |
+| **Alt+m** · **prefix m** | Launcher menu, in three sizes (Alt+m → Z, or Options → "Launcher menu size"): **large** = every item in one list, grouped by section (default); **medium** = the most-used items per section plus "more…"; **small** = 8 sections, each its own short menu ("Alt+m z B" = section z, item B; `<` back). Item keys are the same in all three. A size that does not fit the window drops to the next smaller one. On macOS, run `tm-macos-term` to enable Option-as-Alt in Rex, Ghostty, Kitty, and iTerm2 |
 | Alt+m → T · Alt+m → O | Theme picker · Options menu (bar, separators, mouse, alerts…); see [Themes and options](#themes-and-options) |
 | Alt+a | AWS tools menu (`aws-*`: cost, IAM, CloudTrail, GuardDuty, ECS, RDS, S3, ...) |
 | prefix F · Alt+m → D · `cff` | Cloudflare (`cloudflare-fzf`): zones & DNS (live `dig`, purge cache), Workers (`C-t` `wrangler tail`), Pages, R2 buckets & object browser (`C-d` download), KV, D1 interactive SQL runner, Zero Trust Tunnels, and one-key `cf dev`/`cf deploy` (leaves `cf` free for Cloudflare's official `cf` CLI). Live status pill (`☁`) pushed by `tm-core daemon` (toggle via `Alt+m → O → F`) |

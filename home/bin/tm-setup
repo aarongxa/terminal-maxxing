@@ -3,7 +3,7 @@
 #
 #   tm-setup             walk through every step (Alt+m F); safe to run again: anything already
 #                        working is shown and kept unless you choose to change it
-#   tm-setup STEP        one step: logins · clipboard · prefs · ssh · check
+#   tm-setup STEP        one step: logins · antigravity · terminals · clipboard · prefs · ssh · check
 #
 # Logins are written to ~/.config/<tool>/credentials (mode 600). Tokens are typed hidden and
 # never passed on a command line; each login is tested right after you enter it.
@@ -200,6 +200,15 @@ PYEOF
              3|gemini)          "$BIN/tm-options" set @tm_ai gemini --no-reload; ok "default AI: gemini" ;; esac
 }
 
+terminals_step() {
+  [[ "$(uname -s)" == Darwin ]] || return 0
+  say "macOS terminal Option-as-Alt  (Rex · Ghostty · Kitty · iTerm2)"
+  "$BIN/tm-macos-term" --check
+  if yes "Configure Option-as-Alt on detected macOS terminals (so Alt+m, Alt+c, Alt+g work)?"; then
+    "$BIN/tm-macos-term"
+  fi
+}
+
 clipboard() {
   say "Clipboard history  (Alt+y)"
   if "$BIN/clip-history" _check >/dev/null 2>&1; then ok "on — $("$BIN/clip-history" _check)"; return 0; fi
@@ -251,7 +260,7 @@ hint() {   # tmux start: one message a day until setup has run
 all() {
   printf '%sterminal-maxxing setup%s — logins, clipboard history, preferences, then a health check.\n' "$B" "$O"
   printf '%sEvery step can be skipped and run again later (tm-setup STEP). Ctrl+c stops.%s\n' "$D" "$O"
-  logins; clipboard; prefs; ssh_step; check_step
+  logins; terminals_step; clipboard; prefs; ssh_step; check_step
   mkdir -p "$TM_DIR" && date '+%F %T' >"$DONE"
   say "Done"
   note "Alt+m launcher · myhelp cheat sheet · tm-doctor health check · tm-setup runs this again"
@@ -261,6 +270,7 @@ case "${1:-}" in
   "")          all ;;
   logins)      logins ;;
   antigravity|agy|gemini) antigravity_step ;;
+  terminals|macos-term)   terminals_step ;;
   clipboard)   clipboard ;;
   prefs)       prefs ;;
   ssh)         ssh_step ;;

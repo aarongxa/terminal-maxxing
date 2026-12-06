@@ -736,6 +736,9 @@ func chkTmux(home string) []result {
 	} else if os.Getenv("TMUX") != "" {
 		out = append(out, result{lvlInfo, "tm-core daemon", "not running (falling back to bash scripts)", "prefix r  (or: tm-core daemon &)"})
 	}
+	if runtime.GOOS == "darwin" {
+		out = append(out, chkMacOSTerminals(home)...)
+	}
 	if os.Getenv("TMUX") == "" {
 		out = append(out, result{lvlInfo, "tmux", "not inside tmux: bar and link checks skipped", ""})
 		return out
@@ -779,6 +782,61 @@ func chkTmux(home string) []result {
 
 	if _, err := os.Stat(filepath.Join(home, ".config", "terminal-maxxing", "setup-done")); err != nil {
 		out = append(out, result{lvlInfo, "setup", "first-time setup not run", "tm-setup (Alt+m F)"})
+	}
+	return out
+}
+
+func chkMacOSTerminals(home string) []result {
+	var okTerms, badTerms []string
+	// Rex
+	if _, err := os.Stat("/Applications/Rex.app"); err == nil {
+		v := cmdLine("defaults", "read", "com.superlogical.rex", "Workspace.terminalOptionKeyBehavior")
+		if v == "sends_alt" || v == "left_sends_alt" || v == "right_sends_alt" {
+			okTerms = append(okTerms, "Rex")
+		} else {
+			badTerms = append(badTerms, "Rex")
+		}
+	}
+	// Ghostty
+	for _, p := range []string{
+		filepath.Join(home, "Library", "Application Support", "com.mitchellh.ghostty", "config"),
+		filepath.Join(home, ".config", "ghostty", "config"),
+	} {
+		if b, err := os.ReadFile(p); err == nil {
+			txt := string(b)
+			if strings.Contains(txt, "macos-option-as-alt = true") || strings.Contains(txt, "macos-option-as-alt = left") || strings.Contains(txt, "macos-option-as-alt=true") || strings.Contains(txt, "macos-option-as-alt=left") {
+				okTerms = append(okTerms, "Ghostty")
+			} else {
+				badTerms = append(badTerms, "Ghostty")
+			}
+			break
+		}
+	}
+	// Kitty
+	if b, err := os.ReadFile(filepath.Join(home, ".config", "kitty", "kitty.conf")); err == nil {
+		txt := string(b)
+		if strings.Contains(txt, "macos_option_as_alt yes") || strings.Contains(txt, "macos_option_as_alt left") || strings.Contains(txt, "macos_option_as_alt both") {
+			okTerms = append(okTerms, "Kitty")
+		} else {
+			badTerms = append(badTerms, "Kitty")
+		}
+	}
+	// iTerm2
+	plist := filepath.Join(home, "Library", "Preferences", "com.googlecode.iterm2.plist")
+	if _, err := os.Stat(plist); err == nil {
+		l := cmdLine("/usr/libexec/PlistBuddy", "-c", `Print :New\ Bookmarks:0:Option\ Key\ Sends`, plist)
+		r := cmdLine("/usr/libexec/PlistBuddy", "-c", `Print :New\ Bookmarks:0:Right\ Option\ Key\ Sends`, plist)
+		if l == "2" || r == "2" {
+			okTerms = append(okTerms, "iTerm2")
+		} else {
+			badTerms = append(badTerms, "iTerm2")
+		}
+	}
+	var out []result
+	if len(badTerms) > 0 {
+		out = append(out, result{lvlWarn, "macOS Option-as-Alt", "disabled in: " + strings.Join(badTerms, ", ") + " (Alt+m won't work)", "tm-macos-term"})
+	} else if len(okTerms) > 0 {
+		out = append(out, result{lvlOK, "macOS Option-as-Alt", "enabled (" + strings.Join(okTerms, ", ") + ")", ""})
 	}
 	return out
 }

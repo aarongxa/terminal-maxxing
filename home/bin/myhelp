@@ -213,6 +213,7 @@ t_theme() {
 
 t_tmux() {
     h "tmux  (prefix = Ctrl+b)"
+    k "Alt+m  ·  prefix m"         "main launcher menu (on macOS, run tm-macos-term for Alt+ keys)"
     k "Alt+i  /  prefix I"         "EC2 picker popup (running / all states)"
     k "Alt+a"                      "AWS menu popup — every aws-* lookup (myhelp aws)"
     k "prefix h"                   "this guide in a popup"

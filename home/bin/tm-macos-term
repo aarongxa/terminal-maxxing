@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# tm-macos-term — configure macOS Option (⌥) as Alt/Meta across Rex, Ghostty, Kitty, and iTerm2.
+# Fixes Alt+m (launcher), Alt+c (Claude), Alt+g (Antigravity), Alt+x (Codex), Alt+o, Alt+y, etc.
+#
+#   tm-macos-term            enable Option-as-Alt (both Option keys) for all detected terminals
+#   tm-macos-term --left     Left Option = Alt, Right Option = macOS accents/special characters
+#   tm-macos-term --check    inspect current settings without changing anything
+#   tm-macos-term -h         show help
+set -u
+
+MODE="both"
+CHECK=0
+for arg in "$@"; do
+  case "$arg" in
+    --left)  MODE="left" ;;
+    --both)  MODE="both" ;;
+    --check|-c) CHECK=1 ;;
+    -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "tm-macos-term: unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "tm-macos-term: macOS only (Linux terminals already send Alt/Meta by default)"
+  exit 0
+fi
+
+C_GRN=$'\e[32m' C_YEL=$'\e[33m' C_DIM=$'\e[2m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+ok()   { printf '  %s✔%s %-10s %s\n' "$C_GRN" "$C_OFF" "$1" "$2"; }
+warn() { printf '  %s⚠%s %-10s %s\n' "$C_YEL" "$C_OFF" "$1" "$2"; }
+info() { printf '  %sℹ%s %-10s %s\n' "$C_DIM" "$C_OFF" "$1" "$2"; }
+
+# ---- 1. Rex (com.superlogical.rex) ------------------------------------------
+handle_rex() {
+  if [[ ! -d "/Applications/Rex.app" && ! -f "$HOME/Library/Preferences/com.superlogical.rex.plist" ]]; then
+    info "Rex" "not installed"
+    return 0
+  fi
+  local cur want
+  cur=$(defaults read com.superlogical.rex Workspace.terminalOptionKeyBehavior 2>/dev/null || echo "composes_characters")
+  [[ "$MODE" == left ]] && want="left_sends_alt" || want="sends_alt"
+  if (( CHECK )); then
+    if [[ "$cur" == sends_alt || "$cur" == left_sends_alt || "$cur" == right_sends_alt ]]; then
+      ok "Rex" "Workspace.terminalOptionKeyBehavior = $cur"
+    else
+      warn "Rex" "Workspace.terminalOptionKeyBehavior = $cur (Alt+ shortcuts blocked; run: tm-macos-term)"
+    fi
+    return 0
+  fi
+  defaults write com.superlogical.rex Workspace.terminalOptionKeyBehavior -string "$want"
+  ok "Rex" "set Workspace.terminalOptionKeyBehavior = $want (restart Rex or open Settings to apply)"
+}
+
+# ---- 2. Ghostty -------------------------------------------------------------
+handle_ghostty() {
+  local cfgs=()
+  [[ -f "$HOME/Library/Application Support/com.mitchellh.ghostty/config" ]] && cfgs+=("$HOME/Library/Application Support/com.mitchellh.ghostty/config")
+  [[ -f "$HOME/.config/ghostty/config" ]] && cfgs+=("$HOME/.config/ghostty/config")
+  if (( ${#cfgs[@]} == 0 )); then
+    if [[ -d "/Applications/Ghostty.app" ]]; then
+      cfgs+=("$HOME/Library/Application Support/com.mitchellh.ghostty/config")
+    else
+      info "Ghostty" "not installed"
+      return 0
+    fi
+  fi
+  local want
+  [[ "$MODE" == left ]] && want="left" || want="true"
+  local f cur
+  for f in "${cfgs[@]}"; do
+    cur=$(grep -E '^[[:space:]]*macos-option-as-alt[[:space:]]*=' "$f" 2>/dev/null | tail -1 | awk -F= '{gsub(/[[:space:]]/,"",$2); print $2}' || true)
+    if (( CHECK )); then
+      if [[ "$cur" == true || "$cur" == left || "$cur" == right ]]; then
+        ok "Ghostty" "macos-option-as-alt = $cur (${f/#$HOME/\~})"
+      else
+        warn "Ghostty" "macos-option-as-alt not set in ${f/#$HOME/\~} (run: tm-macos-term)"
+      fi
+      continue
+    fi
+    mkdir -p "$(dirname "$f")"
+    [[ -f "$f" ]] && cp -p "$f" "$f.bak-$(date +%Y%m%d%H%M%S)"
+    if [[ -f "$f" ]] && grep -qE '^[[:space:]]*macos-option-as-alt[[:space:]]*=' "$f"; then
+      python3 - "$f" "$want" <<'PY'
+import re, sys
+p, want = sys.argv[1], sys.argv[2]
+txt = open(p).read()
+txt = re.sub(r'(?m)^[ \t]*macos-option-as-alt[ \t]*=.*$', f'macos-option-as-alt = {want}', txt)
+open(p, 'w').write(txt)
+PY
+    else
+      printf '\n# terminal-maxxing: enable Option as Alt for tmux shortcuts (Alt+m, Alt+c, Alt+g, ...)\nmacos-option-as-alt = %s\n' "$want" >> "$f"
+    fi
+    ok "Ghostty" "set macos-option-as-alt = $want in ${f/#$HOME/\~} (Cmd+Shift+, to reload)"
+  done
+}
+
+# ---- 3. Kitty ---------------------------------------------------------------
+handle_kitty() {
+  local f="$HOME/.config/kitty/kitty.conf"
+  if [[ ! -f "$f" && ! -d "/Applications/kitty.app" ]]; then
+    info "Kitty" "not installed"
+    return 0
+  fi
+  local want
+  [[ "$MODE" == left ]] && want="left" || want="yes"
+  local cur
+  cur=$(grep -E '^[[:space:]]*macos_option_as_alt[[:space:]]+' "$f" 2>/dev/null | tail -1 | awk '{print $2}' || true)
+  if (( CHECK )); then
+    if [[ "$cur" == yes || "$cur" == both || "$cur" == left || "$cur" == right ]]; then
+      ok "Kitty" "macos_option_as_alt $cur (~/.config/kitty/kitty.conf)"
+    else
+      warn "Kitty" "macos_option_as_alt not set in ~/.config/kitty/kitty.conf (run: tm-macos-term)"
+    fi
+    return 0
+  fi
+  mkdir -p "$(dirname "$f")"
+  [[ -f "$f" ]] && cp -p "$f" "$f.bak-$(date +%Y%m%d%H%M%S)"
+  if [[ -f "$f" ]] && grep -qE '^[[:space:]]*macos_option_as_alt[[:space:]]+' "$f"; then
+    python3 - "$f" "$want" <<'PY'
+import re, sys
+p, want = sys.argv[1], sys.argv[2]
+txt = open(p).read()
+txt = re.sub(r'(?m)^[ \t]*macos_option_as_alt[ \t]+.*$', f'macos_option_as_alt {want}', txt)
+open(p, 'w').write(txt)
+PY
+  else
+    printf '\n# terminal-maxxing: enable Option as Alt for tmux shortcuts (Alt+m, Alt+c, Alt+g, ...)\nmacos_option_as_alt %s\n' "$want" >> "$f"
+  fi
+  ok "Kitty" "set macos_option_as_alt $want in ~/.config/kitty/kitty.conf (Ctrl+Cmd+, to reload)"
+}
+
+# ---- 4. iTerm2 (com.googlecode.iterm2) --------------------------------------
+handle_iterm2() {
+  local plist="$HOME/Library/Preferences/com.googlecode.iterm2.plist"
+  if [[ ! -f "$plist" && ! -d "/Applications/iTerm.app" ]]; then
+    info "iTerm2" "not installed"
+    return 0
+  fi
+  if [[ ! -f "$plist" ]]; then
+    info "iTerm2" "installed (launch iTerm2 once to initialize preferences)"
+    return 0
+  fi
+  local cur_l cur_r
+  cur_l=$(/usr/libexec/PlistBuddy -c "Print :New\ Bookmarks:0:Option\ Key\ Sends" "$plist" 2>/dev/null || echo 0)
+  cur_r=$(/usr/libexec/PlistBuddy -c "Print :New\ Bookmarks:0:Right\ Option\ Key\ Sends" "$plist" 2>/dev/null || echo 0)
+  if (( CHECK )); then
+    if [[ "$cur_l" == 2 || "$cur_r" == 2 ]]; then
+      ok "iTerm2" "Option Key Sends = Esc+ (left=$cur_l right=$cur_r)"
+    else
+      warn "iTerm2" "Option Key Sends = Normal (left=$cur_l right=$cur_r; run: tm-macos-term)"
+    fi
+    return 0
+  fi
+  cp -p "$plist" "$plist.bak-$(date +%Y%m%d%H%M%S)"
+  python3 - "$plist" "$MODE" <<'PY'
+import plistlib, sys
+p, mode = sys.argv[1], sys.argv[2]
+with open(p, 'rb') as f:
+    data = plistlib.load(f)
+bookmarks = data.get('New Bookmarks', [])
+for bm in bookmarks:
+    bm['Option Key Sends'] = 2          # 2 = Esc+
+    bm['Right Option Key Sends'] = 2 if mode == 'both' else 0
+with open(p, 'wb') as f:
+    plistlib.dump(data, f, fmt=plistlib.FMT_BINARY)
+PY
+  # Flush cfprefsd cache so iTerm2 picks it up cleanly on next launch
+  defaults read com.googlecode.iterm2 >/dev/null 2>&1 || true
+  if [[ "$MODE" == left ]]; then
+    ok "iTerm2" "set Left Option = Esc+, Right Option = Normal (restart iTerm2 to apply)"
+  else
+    ok "iTerm2" "set Left & Right Option = Esc+ on all profiles (restart iTerm2 to apply)"
+  fi
+}
+
+printf '%smacOS terminal Option-as-Alt (%s)%s\n' "$C_BOLD" "$( (( CHECK )) && echo check || echo "$MODE" )" "$C_OFF"
+handle_rex
+handle_ghostty
+handle_kitty
+handle_iterm2
