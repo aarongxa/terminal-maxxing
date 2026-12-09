@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Jetstream Mono — Interactive Specimen &amp; 3-Font Switcher</title>
+  <style>
+    @font-face { font-family: "Jetstream Mono"; src: url("../dist/woff2/JetstreamMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; }
+    @font-face { font-family: "Jetstream Mono"; src: url("../dist/woff2/JetstreamMono-Medium.woff2") format("woff2"); font-weight: 500; font-style: normal; }
+    @font-face { font-family: "Jetstream Mono"; src: url("../dist/woff2/JetstreamMono-Bold.woff2") format("woff2"); font-weight: 700; font-style: normal; }
+    @font-face { font-family: "Jetstream Mono"; src: url("../dist/woff2/JetstreamMono-Italic.woff2") format("woff2"); font-weight: 400; font-style: italic; }
+    @font-face { font-family: "Jetstream Mono"; src: url("../dist/woff2/JetstreamMono-MediumItalic.woff2") format("woff2"); font-weight: 500; font-style: italic; }
+    @font-face { font-family: "Jetstream Mono"; src: url("../dist/woff2/JetstreamMono-BoldItalic.woff2") format("woff2"); font-weight: 700; font-style: italic; }
+
+    @font-face { font-family: "Kestrel Mono"; src: url("../../kestrel-mono/dist/woff2/KestrelMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; }
+    @font-face { font-family: "Kestrel Mono"; src: url("../../kestrel-mono/dist/woff2/KestrelMono-Medium.woff2") format("woff2"); font-weight: 500; font-style: normal; }
+    @font-face { font-family: "Kestrel Mono"; src: url("../../kestrel-mono/dist/woff2/KestrelMono-Bold.woff2") format("woff2"); font-weight: 700; font-style: normal; }
+    @font-face { font-family: "Kestrel Mono"; src: url("../../kestrel-mono/dist/woff2/KestrelMono-Italic.woff2") format("woff2"); font-weight: 400; font-style: italic; }
+
+    @font-face { font-family: "Carbon Mono"; src: url("../../carbon-mono/dist/woff2/CarbonMono-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; }
+    @font-face { font-family: "Carbon Mono"; src: url("../../carbon-mono/dist/woff2/CarbonMono-Medium.woff2") format("woff2"); font-weight: 500; font-style: normal; }
+    @font-face { font-family: "Carbon Mono"; src: url("../../carbon-mono/dist/woff2/CarbonMono-Bold.woff2") format("woff2"); font-weight: 700; font-style: normal; }
+    @font-face { font-family: "Carbon Mono"; src: url("../../carbon-mono/dist/woff2/CarbonMono-Italic.woff2") format("woff2"); font-weight: 400; font-style: italic; }
+
+    :root { --bg: #0f141b; --panel: #161d27; --border: #263244; --text: #e2e8f0; --muted: #94a3b8; --accent: #c084fc; }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 32px; background: var(--bg); color: var(--text); font-family: "Jetstream Mono", monospace; line-height: 1.5; }
+    .wrap { max-width: 1060px; margin: 0 auto; }
+    h1 { margin: 0 0 6px; font-size: 28px; font-weight: 700; color: var(--accent); }
+    .sub { color: var(--muted); margin-bottom: 24px; font-size: 14px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; padding: 14px 18px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; margin-bottom: 20px; font-size: 13px; }
+    label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; }
+    select, input[type="range"] { accent-color: var(--accent); }
+    textarea { width: 100%; min-height: 360px; padding: 22px; background: var(--panel); color: var(--text); border: 1px solid var(--border); border-radius: 10px; font-family: "Jetstream Mono", monospace; font-size: 16px; line-height: 1.25; resize: vertical; outline: none; }
+    textarea:focus { border-color: var(--accent); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 20px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; font-size: 14px; }
+    .card h2 { margin: 0 0 10px; font-size: 13px; color: var(--accent); text-transform: uppercase; letter-spacing: 0.06em; }
+    .card pre { margin: 0; white-space: pre-wrap; line-height: 1.35; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>Jetstream Mono v1.000</h1>
+    <div class="sub">JetBrains Mono-faithful coding &amp; terminal family (550 x-height, 484u fill, round-dotted zero, parallel-slanted &lt;= &gt;=, 37 calt ligatures) — switch between all 3 terminal-maxxing fonts live below.</div>
+
+    <div class="controls">
+      <label>Family:
+        <select id="fam">
+          <option value="Jetstream Mono" selected>Jetstream Mono (600u, JetBrains-faithful)</option>
+          <option value="Kestrel Mono">Kestrel Mono (600u, humanist warmth)</option>
+          <option value="Carbon Mono">Carbon Mono (540u, compact industrial)</option>
+        </select>
+      </label>
+      <label>Size: <input id="sz" type="range" min="11" max="32" value="16" /> <span id="szv">16px</span></label>
+      <label>Weight:
+        <select id="wt">
+          <option value="400" selected>Regular (400)</option>
+          <option value="500">Medium (500)</option>
+          <option value="700">Bold (700)</option>
+        </select>
+      </label>
+      <label><input id="it" type="checkbox" /> True Italic</label>
+      <label><input id="calt" type="checkbox" checked /> Ligatures (calt)</label>
+      <label><input id="zero" type="checkbox" /> Alternate Zero (+zero)</label>
+    </div>
+
+    <textarea id="editor" spellcheck="false">// Jetstream Mono — JetBrains Mono proportions (550 x-height, slanted &lt;= &gt;=)
+pub fn evaluate&lt;T: Ord&gt;(items: &amp;[T], limit: usize) -&gt; Option&lt;usize&gt; {
+    let mut count := 0;
+    for (idx, val) in items.iter().enumerate() {
+        if idx &gt;= limit || val != &amp;items[0] {
+            return items.len().checked_sub(count) ?? Some(0);
+        }
+        count += 1 ** 2;  /* fast path: a === b &amp;&amp; c !== d */
+    }
+    pipeline |&gt; transform |&gt; filter(|x| x &lt;= 0xFF &amp;&amp; x &gt;= 0x10)
+}
+
+╭─────────────────────────────────────────────────────────╮
+│   main   Jetstream Mono Terminal Proof ✓ 663 glyphs  │
+├──────────────────────────┬──────────────────────────────┤
+│ CPU  ████████████▓▒░ 78% │ ╔═══════════╦══════════════╗ │
+│ NET  ▁▂▃▄▅▆▇█▇▆▅▄▃▂▁     │ ║ ┏━━━┳━━━┓ ║ ╱╲╳ ▀▄▌▐ ■□  ║ │
+│ BUSY ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏ ⣿⣶⣤⣀     │ ║ ┗━━━┻━━━┛ ║ ○●◉ ▖▗▘▙▛▜▝  ║ │
+╰──────────────────────────┴──────────────────────────────╯</textarea>
+
+    <div class="grid">
+      <div class="card">
+        <h2>Disambiguation</h2>
+        <pre>0O  1lI|  5S  8B  2Z  6G  79
+0123456789  0xDEADBEEF  a * b</pre>
+      </div>
+      <div class="card">
+        <h2>37 Ligatures (calt)</h2>
+        <pre>-&gt; &lt;- =&gt; --&gt; &lt;-- &lt;-&gt; &lt;=&gt; ==&gt; &lt;==
+== === != !== &lt;= &gt;= ~= |&gt; &lt;|
+:: := ::= &lt;&lt; &gt;&gt; ++ -- ---
+&amp;&amp; || ** !! ?? ?. ... // /* */ &lt;!--</pre>
+      </div>
+      <div class="card">
+        <h2>True 9° Italic</h2>
+        <pre style="font-style: italic;">The quick brown fox jumps over
+a lazy dog! // flag_info(a, f, g, l)</pre>
+      </div>
+    </div>
+  </div>
+  <script>
+    const ed = document.getElementById("editor");
+    const fam = document.getElementById("fam");
+    const sz = document.getElementById("sz");
+    const szv = document.getElementById("szv");
+    const wt = document.getElementById("wt");
+    const it = document.getElementById("it");
+    const calt = document.getElementById("calt");
+    const zero = document.getElementById("zero");
+    function update() {
+      ed.style.fontFamily = `"${fam.value}", monospace`;
+      ed.style.fontSize = sz.value + "px";
+      szv.textContent = sz.value + "px";
+      ed.style.fontWeight = wt.value;
+      ed.style.fontStyle = it.checked ? "italic" : "normal";
+      ed.style.fontFeatureSettings = `"calt" ${calt.checked ? 1 : 0}, "zero" ${zero.checked ? 1 : 0}`;
+    }
+    [fam, sz, wt, it, calt, zero].forEach(el => el.addEventListener("input", update));
+    update();
+  </script>
+</body>
+</html>
