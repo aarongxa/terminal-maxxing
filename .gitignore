@@ -10,3 +10,4 @@ id_*
 dotfiles.tar.gz
 credentials
 .DS_Store
+.venv/

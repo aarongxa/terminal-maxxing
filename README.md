@@ -27,6 +27,7 @@ cd terminal-maxxing
 * Claude Code tmux hooks are **merged** into `~/.claude/settings.json` (nothing else is changed). Safe to re-run.
 * Gemini CLI tmux hooks and default model (`gemini-4-neon`) are **merged** into `~/.gemini/settings.json`. Override the model anytime via `GEMINI_MODEL=...` or `-m`.
 * Claude Code mods are installed for your user (skip with `--no-mods`); see [Claude Code mods](#claude-code-mods).
+* Bundled coding/terminal fonts in `fonts/` are installed into `~/Library/Fonts` (macOS) or `~/.local/share/fonts/terminal-maxxing` (Linux) (skip with `--no-fonts`); see [Custom fonts (`fonts/`)](#custom-fonts-fonts).
 * Your `~/.config/ec2-fzf/keymap` and `ssm-profiles` are never overwritten.
 
 Then:
@@ -343,6 +344,14 @@ Layout is set in the Theme section of `~/.tmux.conf` (see the plugin README); co
 **Not included** (per machine, or secret): `~/.aws`, `~/.ssh` keys/config,
 `~/.kubes`, your `ec2-fzf/keymap` entries, `~/.config/{jenkins,zabbix,incident}-fzf/credentials`. `/opt/shared/...` (shared AWS config,
 bconn bastions and keys) exists only on the shared boxes; the scripts fall back without it.
+
+## Custom fonts (`fonts/`)
+
+Built-in, reproducible coding and terminal monospace fonts (`.ttf`, `.otf`, `.woff2` + Python source & visual specimens), installed automatically by `./install.sh` (skip with `--no-fonts`):
+
+| Font | Path | Character | Cell | Features |
+|---|---|---|---|---|
+| **Kestrel Mono** | `fonts/kestrel-mono/` | JetBrains Mono-inspired geometric superellipse with subtle humanist warmth, tall `550` x-height, true 9° italics (`a`, `f`) | `600 × 1200` | 6 styles (`Regular`, `Medium`, `Bold` + Italics), 34 `calt` ligatures, slashed zero (`+zero` dotted), 128 Box Drawing, 32 Blocks, 256 Braille, Powerline (`    `) |
 
 ## Contributing
 

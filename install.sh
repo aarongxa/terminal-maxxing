@@ -3,21 +3,24 @@
 #   ./install.sh            copy configs + install tools (nvim, lazygit, fd, delta, fzf, ...)
 #   ./install.sh --no-tools configs only
 #   ./install.sh --no-mods  skip the Claude Code mods (blast-radius, replay-theater, token-weather)
+#   ./install.sh --no-fonts skip installing bundled coding/terminal fonts
 #   ./install.sh --dry-run  show what would change
 # Anything it replaces is backed up to ~/.dotfile-backups/install-<timestamp>/.
 # No sudo needed: on Linux tools go into ~/.local/bin; on macOS Homebrew is used.
 set -euo pipefail
 
 OS="$(uname -s)"
-SRC="$(cd "$(dirname "$0")" && pwd)/home"
+REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+SRC="$REPO_ROOT/home"
 BACKUP="$HOME/.dotfile-backups/install-$(date +%Y%m%d%H%M%S)"
-TOOLS=1 DRY="" MODS=1
+TOOLS=1 DRY="" MODS=1 FONTS=1
 for a in "$@"; do
     case "$a" in
         --no-tools) TOOLS="" ;;
         --no-mods)  MODS="" ;;
+        --no-fonts) FONTS="" ;;
         --dry-run)  DRY=1 ;;
-        -h|--help)  sed -n '2,8p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,9p' "$0"; exit 0 ;;
         *) echo "unknown option: $a" >&2; exit 2 ;;
     esac
 done
@@ -305,6 +308,32 @@ if [ -n "$MODS" ] && command -v claude >/dev/null; then
             if claude plugin list 2>/dev/null | grep -q "$p@$MODS_MKT"; then echo "    ok      $p"
             else run claude plugin install "$p@$MODS_MKT" --scope user; fi
         done
+    fi
+fi
+
+#--------------------------------------------------------------------------
+# 3c. Bundled coding & terminal fonts (fonts/*/dist/ttf/*.ttf)
+#--------------------------------------------------------------------------
+if [ -n "$FONTS" ] && [ -d "$REPO_ROOT/fonts" ]; then
+    if [ "$OS" = "Darwin" ]; then
+        FONT_DEST="$HOME/Library/Fonts"
+    else
+        FONT_DEST="$HOME/.local/share/fonts/terminal-maxxing"
+    fi
+    font_changed=0
+    say "Checking bundled fonts → $FONT_DEST"
+    for ttf in "$REPO_ROOT"/fonts/*/dist/ttf/*.ttf; do
+        [ -f "$ttf" ] || continue
+        base="$(basename "$ttf")"
+        dst="$FONT_DEST/$base"
+        if [ -f "$dst" ] && cmp -s "$ttf" "$dst"; then continue; fi
+        echo "    font    $base"
+        run mkdir -p "$FONT_DEST"
+        run cp -p "$ttf" "$dst"
+        font_changed=1
+    done
+    if [ "$font_changed" -eq 1 ] && [ "$OS" != "Darwin" ] && command -v fc-cache >/dev/null 2>&1; then
+        run fc-cache -f "$FONT_DEST" >/dev/null 2>&1 || true
     fi
 fi
 
