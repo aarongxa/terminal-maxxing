@@ -352,6 +352,7 @@ Built-in, reproducible coding and terminal monospace fonts (`.ttf`, `.otf`, `.wo
 | Font | Path | Character | Cell | Features |
 |---|---|---|---|---|
 | **Kestrel Mono** | `fonts/kestrel-mono/` | JetBrains Mono-inspired geometric superellipse with subtle humanist warmth, tall `550` x-height, true 9° italics (`a`, `f`) | `600 × 1200` | 6 styles (`Regular`, `Medium`, `Bold` + Italics), 34 `calt` ligatures, slashed zero (`+zero` dotted), 128 Box Drawing, 32 Blocks, 256 Braille, Powerline (`    `) |
+| **Carbon Mono** | `fonts/carbon-mono/` | Compact Berkeley Mono × Iosevka retro-technical monospace (+11% columns per tmux split), taut `k = 0.68` geometry, square-cut dots, chamfered `{}`, hooked `7`, true 10° italics | `540 × 1200` | 6 styles (`Regular`, `Medium`, `Bold` + Italics), 34 `calt` ligatures, dotted zero (`+zero` slashed), 128 Box Drawing, 32 Blocks, 256 Braille, Powerline (`    `) |
 
 ## Contributing
 
