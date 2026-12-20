@@ -32,6 +32,8 @@ alias ghf='gh-fzf'
 alias dkf='docker-fzf'
 alias gwf='wt-fzf'
 alias pf='ports-fzf'
+alias netf='net-fzf'
+alias sysf='sys-fzf'
 alias olf='ollama-fzf'
 alias brf='brew-fzf'
 alias aia='ai-agents'
@@ -240,9 +242,13 @@ if whence -w compdef >/dev/null 2>&1 || autoload -Uz compinit; then
     }
     typeset -gA TM_COMP_WORDS
     TM_COMP_WORDS=(
-        [myhelp]="start ec2 aws cloudflare ssh keys bconn alerts theme tmux nvim fzf git claude gemini fail files --login --status --list"
+        [myhelp]="start ec2 aws cloudflare net ssh keys bconn alerts theme tmux nvim fzf git claude gemini fail files --login --status --list"
         [cloudflare-fzf]="zones dns workers pages r2 kv d1 tunnels dev deploy whoami menu -l"
         [cff]="zones dns workers pages r2 kv d1 tunnels dev deploy whoami menu -l"
+        [net-fzf]="status speed interfaces dns ping trace sockets tune menu -l --offline --parallel --skip-power"
+        [netf]="status speed interfaces dns ping trace sockets tune menu -l --offline --parallel --skip-power"
+        [sys-fzf]="summary usb procs services displays logs menu -l"
+        [sysf]="summary usb procs services displays logs menu -l"
         [gh-fzf]="prs actions issues repos menu -l"
         [ghf]="prs actions issues repos menu -l"
         [docker-fzf]="containers compose images volumes menu -l"

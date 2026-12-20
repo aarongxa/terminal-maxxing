@@ -234,6 +234,7 @@ t_tmux() {
     k "Alt+C"                      "Claude sessions picker (running + past, resume)"
     k "Alt+o  ·  prefix V"         "dev window: nvim left │ AI CLI (@tm_ai) right"
     k "prefix H · D · W · O"       "GitHub (gh-fzf) · Docker · Git worktrees · Listening ports"
+    k "prefix N · T · O"           "Network (net-fzf) · Local troubleshooting (sys-fzf) · Listening ports"
     k "prefix B · prefix u · M"    "Homebrew (brew-fzf) · Update all (tm-update) · btop"
     k "prefix g  ·  prefix G"      "lazygit popup  ·  git-fzf actions menu"
     k "Ctrl+p"                     "paste buffer"
@@ -424,6 +425,24 @@ t_aws() {
     n "Uses the asp/asr profile+region; -p PROFILE -r REGION override. Old: ~/aws-tools/legacy"
 }
 
+t_net() {
+    h "Networking & Local Troubleshooting  (net-fzf · sys-fzf)"
+    k "net-fzf  ·  netf · pfx N"   "network hub (macOS + Linux): status, speed, interfaces, dns, sockets, tune"
+    k "  net-fzf status | -l"      "active NIC, link rate, USB/NCM dock detection, gateway ping, DNS, VPNs, drops"
+    k "  net-fzf speed [IFACE]"    "speed & bufferbloat test (macOS networkQuality -s · Linux speedtest/curl)"
+    k "  net-fzf dns [bench]"      "live DNS + CDN GeoDNS latency bench & switcher (1.1.1.1, 8.8.8.8, Router, AdGuard)"
+    k "  net-fzf interfaces"       "NIC picker: offloads, USB driver, ping, DNS, IPv6 link-local, Wi-Fi toggle"
+    k "  net-fzf sockets"          "active TCP/UDP connections + owning PIDs (C-t live nettop/nethogs)"
+    k "  net-fzf tune [apply]"     "reversible TCP/UDP/pacing/L4S/BBR kernel tuning (LaunchDaemon / sysctl.d)"
+    k "sys-fzf  ·  sysf · pfx T"   "local machine hub (macOS + Linux): health, USB/docks, procs, services, logs"
+    k "  sys-fzf summary | -l"     "hardware, load, memory pressure, disk, power mode, top CPU/RAM hogs, warnings"
+    k "  sys-fzf usb"              "USB / Thunderbolt / dock speeds & nested hubs (catches USB 2.0 & DisplayLink)"
+    k "  sys-fzf procs"            "top CPU/RAM process inspector & killer (A-m sort · C-x SIGTERM · A-x SIGKILL)"
+    k "  sys-fzf services"         "macOS System Extensions + LaunchAgents/Daemons · Linux systemd failed/active"
+    k "  sys-fzf displays | logs"  "HiDPI scaling, charger wattage & audio · crash reports & system error logs"
+    k "ports-fzf  ·  pf · pfx O"   "listening TCP ports: open localhost, inspect PID, SIGTERM/SIGKILL"
+}
+
 t_files() {
     h "Files"
     k "~/bin/ec2-fzf"              "GetInstances picker          (-h for help)"
@@ -448,6 +467,7 @@ TOPICS=(
   "ec2|getinstances gi ec2-fzf|t_getinstances|GetInstances / ec2-fzf picker keys"
   "aws|menu cost iam guardduty ecs eks lambda rds security lookups|t_aws|Alt+a menu and aws-* lookup tools"
   "cloudflare|cf wrangler workers dns r2 kv d1 tunnels|t_cloudflare|Cloudflare zones, DNS, Workers, Pages, R2, KV, D1 & Tunnels"
+  "net|network net-fzf sys-fzf diag speed dns usb dock local|t_net|Networking (net-fzf) & local troubleshooting (sys-fzf)"
   "ssh||t_ssh|SSH by name, bastions, ssh-config-gen"
   "keys|key keymap|t_keys|SSH key matching and overrides"
   "bconn||t_bconn|shared team bastion menu"
