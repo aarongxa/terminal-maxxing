@@ -231,7 +231,7 @@ fzf_run() {   # size client pane  (executes inside display-popup -E)
   local want=$1 c=$2 pane=$3
   local fzf_args=(
     --reverse
-    --no-sort
+    --tiebreak=index
     --ansi
     --color "$FZF_COLORS"
     -d $'\t'
@@ -239,9 +239,10 @@ fzf_run() {   # size client pane  (executes inside display-popup -E)
     --nth '1,2'
     --prompt '   '
     --pointer '▸'
+    --gutter ' '
     --info=inline-right
     --margin '0,1'
-    --header 'Type to filter · ↑↓ move · Enter run · Tab details · C-k native menu · Esc close'
+    --header 'Type to filter · ↑↓ move · Enter run · Tab info · C-k native'
     --expect 'ctrl-k'
     --preview 'printf "\033[1m%s\033[0m  \033[2m(%s)\033[0m\n%s\n\033[2m%s\033[0m\n" {4} {3} {5} {7}'
     --preview-window 'down,3,hidden,border-top,wrap'
