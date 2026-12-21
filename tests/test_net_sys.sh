@@ -17,11 +17,11 @@ assert_contains() {
 }
 
 echo "==> 1. Shell syntax checks (Bash & Zsh)"
-for f in "$NET" "$SYS" "$REPO_ROOT/home/bin/tmux-menu" "$REPO_ROOT/home/bin/myhelp" "$REPO_ROOT/home/bin/tm-doctor" "$REPO_ROOT/home/.bashrc"; do
+for f in "$NET" "$SYS" "$REPO_ROOT/home/bin/tmux-menu" "$REPO_ROOT/home/bin/tm-options" "$REPO_ROOT/home/bin/myhelp" "$REPO_ROOT/home/bin/tm-doctor" "$REPO_ROOT/home/.bashrc"; do
   if bash -n "$f"; then pass "bash -n ${f#$REPO_ROOT/}"; else fail "bash -n ${f#$REPO_ROOT/}"; fi
 done
 if [[ -x /bin/bash ]]; then
-  for f in "$NET" "$SYS"; do
+  for f in "$NET" "$SYS" "$REPO_ROOT/home/bin/tmux-menu"; do
     if /bin/bash -n "$f"; then pass "/bin/bash (3.2) -n ${f#$REPO_ROOT/}"; else fail "/bin/bash -n ${f#$REPO_ROOT/}"; fi
   done
 fi
@@ -50,6 +50,75 @@ if [[ -z "$dups" ]]; then pass "tmux-menu keys unique across all sections"; else
 out=$(MYHELP_NOPAGER=1 "$REPO_ROOT/home/bin/myhelp" net)
 assert_contains "myhelp net includes net-fzf" "$out" "net-fzf"
 assert_contains "myhelp net includes sys-fzf" "$out" "sys-fzf"
+
+echo "==> 2b. Searchable tmux-menu fzf rows, alignment & dispatch"
+fzf_large=$("$REPO_ROOT/home/bin/tmux-menu" _fzf_rows large c p)
+fzf_med=$("$REPO_ROOT/home/bin/tmux-menu" _fzf_rows medium c p)
+n_large=$(printf '%s\n' "$fzf_large" | wc -l | tr -d ' ')
+n_med=$(printf '%s\n' "$fzf_med" | wc -l | tr -d ' ')
+if (( n_large >= 60 )); then pass "tmux-menu _fzf_rows large emits $n_large items"; else fail "tmux-menu _fzf_rows large too few ($n_large)"; fi
+if (( n_med > 15 && n_med < n_large )); then pass "tmux-menu _fzf_rows medium emits $n_med picks (< $n_large)"; else fail "tmux-menu _fzf_rows medium unexpected ($n_med vs $n_large)"; fi
+assert_contains "tmux-menu _fzf_rows includes Network diag" "$fzf_large" "Network diag (net-fzf)"
+assert_contains "tmux-menu _fzf_rows includes Local diag" "$fzf_large" "Local diag (sys-fzf)"
+assert_contains "tmux-menu _fzf_rows includes searchable keywords" "$fzf_large" "speedtest"
+
+# Verify every row has 7 tab fields and consistent section rail alignment
+align_bad=$(python3 -c '
+import re, sys
+ansi = re.compile(r"\x1b\[[0-9;]*m")
+bad = []
+for i, line in enumerate(sys.stdin, 1):
+    parts = line.rstrip("\n").split("\t")
+    if len(parts) < 7:
+        bad.append(f"line {i}: {len(parts)} fields")
+        continue
+    vis = ansi.sub("", parts[0])
+    pos = vis.find("│")
+    if pos != 11:
+        bad.append(f"line {i}: rail at {pos}")
+print("; ".join(bad[:5]))
+' <<<"$fzf_large")
+if [[ -z "$align_bad" ]]; then pass "tmux-menu _fzf_rows all rows have 7 fields & aligned │ rail"; else fail "tmux-menu alignment: $align_bad"; fi
+
+# Verify tm-options keys are unique
+opt_dups=$(python3 - "$REPO_ROOT/home/bin/tm-options" <<'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+keys = re.findall(r'"[^|]+\|[^|]+\|[^|]+\|([^"]+)"', txt)
+seen, d = set(), []
+for k in keys:
+    if k in seen: d.append(k)
+    seen.add(k)
+print(" ".join(d))
+PY
+)
+if [[ -z "$opt_dups" ]]; then pass "tm-options menu keys unique"; else fail "tm-options duplicate keys: $opt_dups"; fi
+
+# Isolated tmux dispatch test
+if command -v tmux >/dev/null 2>&1; then
+  sock="tm-menu-regtest-$$"
+  if tmux -L "$sock" new-session -d -s t -x 100 -y 30 'sleep 5' 2>/dev/null; then
+    cmdf=$(mktemp)
+    printf '%s' "set-option -g @tm_dispatch_regtest 'ok'" > "$cmdf"
+    TMUX="" tmux_bin=$(command -v tmux)
+    # Run dispatch pointing at isolated server via TMUX_TMPDIR/socket wrapper
+    (
+      mock_t=$(mktemp -d)
+      printf '#!/usr/bin/env bash\nexec "%s" -L "%s" "$@"\n' "$tmux_bin" "$sock" > "$mock_t/tmux"
+      chmod +x "$mock_t/tmux"
+      PATH="$mock_t:$PATH" "$REPO_ROOT/home/bin/tmux-menu" _dispatch c %0 "$cmdf"
+      rm -rf "$mock_t"
+    )
+    got=$(tmux -L "$sock" show-option -gqv @tm_dispatch_regtest 2>/dev/null || true)
+    tmux -L "$sock" kill-server 2>/dev/null || true
+    if [[ "$got" == "ok" && ! -e "$cmdf" ]]; then
+      pass "tmux-menu _dispatch executes command & cleans up temp file"
+    else
+      rm -f "$cmdf"
+      fail "tmux-menu _dispatch failed (got='$got')"
+    fi
+  fi
+fi
 
 echo "==> 3. Help & CLI argument handling"
 assert_contains "net-fzf -h" "$("$NET" -h)" "net-fzf status"
