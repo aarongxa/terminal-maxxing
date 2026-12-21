@@ -1,0 +1,484 @@
+#!/usr/bin/env bash
+# sys-fzf — interactive local machine & hardware troubleshooting hub (macOS-first + Linux parity).
+#
+#   sys-fzf                 interactive fzf menu (summary, usb/docks, procs, services/extensions, displays/power, logs)
+#   sys-fzf summary | -l    instant local health report (hardware, load, memory pressure, disk, power, top hogs, warnings)
+#   sys-fzf usb             USB, Thunderbolt & docking station topology inspector (catches USB 2.0 hubs, DisplayLink, unused TB)
+#   sys-fzf procs           top CPU/RAM process inspector & killer in fzf (C-m toggle CPU/MEM · C-x SIGTERM · A-x SIGKILL)
+#   sys-fzf services        macOS System Extensions + LaunchAgents/Daemons · Linux systemd units & failed services
+#   sys-fzf displays        displays (HiDPI virtual resolution), AC charger wattage, battery health, pmset & audio transport
+#   sys-fzf logs            recent crash reports (macOS DiagnosticReports) & system errors (log show / journalctl / dmesg)
+#
+# Env: TM_SYS_OS (override uname -s for testing)
+set -u
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+OS="${TM_SYS_OS:-$(uname -s)}"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+[[ -t 1 ]] || { C_RED="" C_GRN="" C_YEL="" C_ORG="" C_PUR="" C_CYN="" C_DIM="" C_BOLD="" C_OFF=""; }
+
+is_mac() { [[ "$OS" == "Darwin" ]]; }
+fz()     { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause()  { [[ -t 0 ]] && read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+hdr()    { printf '\n%s%s━━ %s %s%s\n' "$C_BOLD" "$C_CYN" "$1" "$(printf '━%.0s' $(seq 1 $((60 - ${#1} > 4 ? 60 - ${#1} : 4))))" "$C_OFF"; }
+kv()     { printf '  %s%-18s%s %s\n' "$C_DIM" "$1" "$C_OFF" "$2"; }
+ok()     { printf '  %s✔%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+warn()   { printf '  %s⚠%s %s\n' "$C_YEL" "$C_OFF" "$*"; }
+err()    { printf '  %s✖%s %s\n' "$C_RED" "$C_OFF" "$*"; }
+
+#--------------------------------------------------------------------------
+# 1. Local Health Summary (macOS + Linux)
+#--------------------------------------------------------------------------
+cmd_summary() {
+  hdr "Local System Health (${OS} · $(hostname -s))"
+  local up_str load_str disk_root
+  up_str=$(uptime 2>/dev/null | sed 's/^ *//')
+  disk_root=$(df -h / 2>/dev/null | awk 'NR==2{printf "%s used / %s (%s full, %s avail)", $3, $2, $5, $4}')
+
+  if is_mac; then
+    local os_v chip mem_tot cores mem_free batt ac_w pmode
+    os_v="$(sw_vers -productName 2>/dev/null) $(sw_vers -productVersion 2>/dev/null) ($(sw_vers -buildVersion 2>/dev/null))"
+    chip=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo "Apple Silicon")
+    cores=$(sysctl -n hw.ncpu 2>/dev/null || echo "?")
+    mem_tot=$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%.0f GB", $1/1073741824}')
+    mem_free=$(memory_pressure 2>/dev/null | awk -F': ' '/free percentage/{print $2; exit}')
+    batt=$(pmset -g batt 2>/dev/null | awk 'NR==1{src=$0} NR==2{gsub(/\t/," "); print src " · " $0}')
+    pmode=$(pmset -g custom 2>/dev/null | awk '/^AC Power:/,0' | awk '/powermode/{print $2; exit}')
+    local pmode_lbl="Automatic"
+    [[ "$pmode" == "1" ]] && pmode_lbl="Low Power"
+    [[ "$pmode" == "2" ]] && pmode_lbl="${C_GRN}High Power${C_OFF}"
+
+    kv "OS"              "$os_v"
+    kv "Hardware"        "${chip} (${cores} cores · ${mem_tot})"
+    kv "Uptime / Load"   "$up_str"
+    kv "Memory Free"     "${mem_free:-unknown}"
+    kv "Root Disk (/)"   "${disk_root:-unknown}"
+    kv "Power"           "${batt:-unknown}"
+    kv "AC Power Mode"   "$pmode_lbl"
+
+    # Quick anomaly checks
+    local stale_ext
+    stale_ext=$(systemextensionsctl list 2>/dev/null | grep -E "waiting for user|waiting to uninstall" || true)
+    if [[ -n "$stale_ext" ]]; then
+      local n_stale
+      n_stale=$(printf '%s\n' "$stale_ext" | wc -l | tr -d ' ')
+      warn "${n_stale} stale/pending System Extension(s) — run 'sys-fzf services' to inspect"
+    fi
+    if system_profiler SPUSBHostDataType 2>/dev/null | grep -qi "DisplayLink"; then
+      warn "DisplayLink USB device attached — Ethernet/video share USB bandwidth (run 'sys-fzf usb')"
+    fi
+  else
+    local os_v cpu cores mem_line
+    os_v=$(awk -F= '/^PRETTY_NAME=/{gsub(/"/,"",$2); print $2; exit}' /etc/os-release 2>/dev/null || uname -sr)
+    cpu=$(awk -F': ' '/^model name/{print $2; exit}' /proc/cpuinfo 2>/dev/null || uname -m)
+    cores=$(nproc 2>/dev/null || echo "?")
+    mem_line=$(free -h 2>/dev/null | awk '/^Mem:/{printf "%s used / %s (%s avail)", $3, $2, $7}')
+    local swap_line
+    swap_line=$(free -h 2>/dev/null | awk '/^Swap:/{printf "%s used / %s", $3, $2}')
+
+    kv "OS"              "$os_v ($(uname -r))"
+    kv "CPU"             "${cpu} (${cores} cores)"
+    kv "Uptime / Load"   "$up_str"
+    kv "Memory"          "${mem_line:-unknown}  ${C_DIM}Swap: ${swap_line:-none}${C_OFF}"
+    kv "Root Disk (/)"   "${disk_root:-unknown}"
+
+    if command -v systemctl >/dev/null 2>&1; then
+      local failed
+      failed=$(systemctl --failed --no-legend 2>/dev/null | wc -l | tr -d ' ')
+      if [[ "${failed:-0}" -gt 0 ]]; then
+        err "${failed} failed systemd unit(s) — run 'sys-fzf services' to inspect"
+      else
+        ok "systemd: 0 failed units"
+      fi
+    fi
+  fi
+
+  hdr "Top CPU Processes"
+  if is_mac; then
+    ps -Ao pid,pcpu,pmem,comm -r 2>/dev/null | head -n 8 | sed 's/^/  /'
+  else
+    ps -eo pid,pcpu,pmem,comm --sort=-pcpu 2>/dev/null | head -n 8 | sed 's/^/  /'
+  fi
+
+  hdr "Top Memory Processes"
+  if is_mac; then
+    ps -Ao pid,pmem,pcpu,comm -m 2>/dev/null | head -n 6 | sed 's/^/  /'
+  else
+    ps -eo pid,pmem,pcpu,comm --sort=-pmem 2>/dev/null | head -n 6 | sed 's/^/  /'
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 2. USB, Thunderbolt & Dock Topology Inspector (macOS + Linux)
+#--------------------------------------------------------------------------
+cmd_usb() {
+  if is_mac; then
+    hdr "Thunderbolt / USB4 Buses"
+    system_profiler SPThunderboltDataType 2>/dev/null | awk '
+      /Thunderbolt\/USB4 Bus|Status:|Speed:|Device Name:|Vendor Name:/ { print "  " $0 }
+    '
+    hdr "USB Host Topology (Speeds, Hubs & Docks)"
+    system_profiler SPUSBHostDataType 2>/dev/null | awk '
+      /USB [0-9.]+ Bus:|^[[:space:]]{8,}[^[:space:]].*:$|Manufacturer:|Link Speed:|USB Vendor ID:|USB Product ID:|Power Allocated:/ {
+        print "  " $0
+      }'
+  else
+    hdr "USB Topology (lsusb -tv)"
+    if command -v lsusb >/dev/null 2>&1; then
+      lsusb -tv 2>/dev/null | sed 's/^/  /'
+    else
+      warn "lsusb not installed (install usbutils)"
+    fi
+    if command -v boltctl >/dev/null 2>&1; then
+      hdr "Thunderbolt Devices (boltctl)"
+      boltctl list 2>/dev/null | sed 's/^/  /'
+    fi
+    if command -v lspci >/dev/null 2>&1; then
+      hdr "Network / USB / Thunderbolt PCI Controllers"
+      lspci 2>/dev/null | grep -iE "Ethernet|Network|USB|Thunderbolt|VGA|3D" | sed 's/^/  /'
+    fi
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 3. Interactive Process Inspector & Killer (macOS + Linux)
+#--------------------------------------------------------------------------
+proc_rows() {
+  local mode="${1:-cpu}"
+  if is_mac; then
+    local flag="-r"
+    [[ "$mode" == mem ]] && flag="-m"
+    ps -Ao pid=,pcpu=,pmem=,user=,etime=,comm= "$flag" 2>/dev/null | head -n 120 |
+      awk -v red="$C_RED" -v yel="$C_YEL" -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '
+        {
+          pid=$1; cpu=$2; mem=$3; usr=$4; et=$5
+          $1=$2=$3=$4=$5=""; sub(/^ +/, "")
+          cmd=$0; base=cmd; sub(/.*\//, "", base)
+          cc = (cpu + 0 >= 50 ? red : (cpu + 0 >= 15 ? yel : cyn))
+          printf "%s\t%s\t%s%6.1f%%%s  %5.1f%%  %spid:%-6s %-9s %-10s%s  %s\n",
+            pid, base, cc, cpu, off, mem, dim, pid, usr, et, off, base
+        }'
+  else
+    local sk="-pcpu"
+    [[ "$mode" == mem ]] && sk="-pmem"
+    ps -eo pid=,pcpu=,pmem=,user=,etime=,comm= --sort="$sk" 2>/dev/null | head -n 120 |
+      awk -v red="$C_RED" -v yel="$C_YEL" -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '
+        {
+          pid=$1; cpu=$2; mem=$3; usr=$4; et=$5
+          $1=$2=$3=$4=$5=""; sub(/^ +/, "")
+          cmd=$0
+          cc = (cpu + 0 >= 50 ? red : (cpu + 0 >= 15 ? yel : cyn))
+          printf "%s\t%s\t%s%6.1f%%%s  %5.1f%%  %spid:%-6s %-9s %-10s%s  %s\n",
+            pid, cmd, cc, cpu, off, mem, dim, pid, usr, et, off, cmd
+        }'
+  fi
+}
+
+pick_procs() {
+  local mode="cpu"
+  while true; do
+    local rows out key row pid name
+    rows=$(proc_rows "$mode")
+    local mode_up
+    mode_up=$(printf '%s' "$mode" | tr '[:lower:]' '[:upper:]')
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 3 \
+      --prompt " 🔥 procs (${mode}) ❯ " \
+      --header "Sort: ${mode_up} · Enter inspect sockets/files · A-m toggle CPU/MEM · C-x SIGTERM · A-x SIGKILL · C-u refresh · Esc back" \
+      --expect 'alt-m,ctrl-x,alt-x,ctrl-u' \
+      --preview 'ps -p {1} -o pid,ppid,user,%cpu,%mem,rss,etime,command 2>/dev/null; echo; if command -v lsof >/dev/null 2>&1; then echo "--- Open Network Sockets ---"; lsof -i -n -P -a -p {1} 2>/dev/null | head -n 20; fi' \
+      --preview-window 'right,50%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    case "$key" in
+      ctrl-u) continue ;;
+      alt-m)  [[ "$mode" == cpu ]] && mode="mem" || mode="cpu"; continue ;;
+    esac
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r pid name _ <<<"$row"
+    case "$key" in
+      ctrl-x)
+        read -rp "Send SIGTERM to $name (PID $pid)? [y/N] " yn </dev/tty
+        [[ $yn =~ ^[Yy]$ ]] && kill "$pid" && ok "Sent SIGTERM to $pid"
+        pause ;;
+      alt-x)
+        read -rp "Send SIGKILL (-9) to $name (PID $pid)? [y/N] " yn </dev/tty
+        [[ $yn =~ ^[Yy]$ ]] && kill -9 "$pid" && warn "Sent SIGKILL to $pid"
+        pause ;;
+      *)
+        clear
+        hdr "Process $name (PID $pid)"
+        ps -p "$pid" -o pid,ppid,user,%cpu,%mem,rss,etime,command 2>/dev/null
+        echo
+        if command -v lsof >/dev/null 2>&1; then
+          hdr "Network Sockets & Open Files (top 35)"
+          lsof -n -P -p "$pid" 2>/dev/null | head -n 36
+        fi
+        pause ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# 4. Services, LaunchAgents/Daemons & System Extensions Auditor
+#--------------------------------------------------------------------------
+service_rows() {
+  if is_mac; then
+    # System extensions first (flags stale VPN/HID extensions)
+    if command -v systemextensionsctl >/dev/null 2>&1; then
+      systemextensionsctl list 2>/dev/null | awk -v grn="$C_GRN" -v yel="$C_YEL" -v red="$C_RED" -v dim="$C_DIM" -v off="$C_OFF" '
+        /\[.*\]/ {
+          st=$0; sub(/^.*\[/, "[", st)
+          col = (st ~ /activated enabled/ ? grn : (st ~ /terminated/ ? red : yel))
+          line=$0; sub(/^[[:space:]]*/, "", line)
+          printf "sysext\t%s\t%s[sysext]%s %s%s%s\n", line, col, off, dim, line, off
+        }'
+    fi
+    # LaunchAgents / LaunchDaemons plists
+    for dir in "$HOME/Library/LaunchAgents" "/Library/LaunchAgents" "/Library/LaunchDaemons"; do
+      [[ -d "$dir" ]] || continue
+      local tag="user-agent"
+      [[ "$dir" == "/Library/LaunchAgents" ]] && tag="sys-agent"
+      [[ "$dir" == "/Library/LaunchDaemons" ]] && tag="sys-daemon"
+      for f in "$dir"/*.plist; do
+        [[ -e "$f" ]] || continue
+        local base="${f##*/}"
+        printf '%s\t%s\t%s[%-10s]%s %s\n' "$tag" "$f" "$C_CYN" "$tag" "$C_OFF" "$base"
+      done
+    done
+  else
+    if command -v systemctl >/dev/null 2>&1; then
+      systemctl --failed --no-legend --no-pager 2>/dev/null | awk -v red="$C_RED" -v off="$C_OFF" '
+        NF { printf "failed\t%s\t%s✖ FAILED  %s %s\n", $1, red, off, $0 }'
+      systemctl list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk -v grn="$C_GRN" -v dim="$C_DIM" -v off="$C_OFF" '
+        NF { printf "system\t%s\t%s● running %s %-36s %s%s%s\n", $1, grn, off, $1, dim, substr($0, index($0,$5)), off }'
+      systemctl --user list-units --type=service --state=running --no-legend --no-pager 2>/dev/null | awk -v cyn="$C_CYN" -v dim="$C_DIM" -v off="$C_OFF" '
+        NF { printf "user\t%s\t%s● user    %s %-36s %s%s%s\n", $1, cyn, off, $1, dim, substr($0, index($0,$5)), off }'
+    fi
+  fi
+}
+
+service_preview() {
+  local kind=$1 target=$2
+  if is_mac; then
+    if [[ "$kind" == sysext ]]; then
+      echo "${C_BOLD}macOS System Extension${C_OFF}"
+      echo "$target"
+      echo
+      echo "Manage in: System Settings → General → Login Items & Extensions"
+    else
+      echo "${C_BOLD}$target${C_OFF}"
+      echo
+      plutil -p "$target" 2>/dev/null || cat "$target" 2>/dev/null
+    fi
+  else
+    if [[ "$kind" == user ]]; then
+      systemctl --user status --no-pager -l "$target" 2>/dev/null || true
+      echo "--- Recent logs ---"
+      journalctl --user -u "$target" -n 20 --no-pager 2>/dev/null || true
+    else
+      systemctl status --no-pager -l "$target" 2>/dev/null || true
+      echo "--- Recent logs ---"
+      journalctl -u "$target" -n 20 --no-pager 2>/dev/null || true
+    fi
+  fi
+}
+
+pick_services() {
+  while true; do
+    local rows out key row kind target
+    rows=$(service_rows)
+    [[ -n "$rows" ]] || { warn "No services/extensions found"; pause; return 0; }
+    local hdr_txt="Enter view · C-u refresh · Esc back"
+    if is_mac; then
+      hdr_txt="macOS Extensions & LaunchAgents/Daemons · Enter inspect · C-x unload user-agent · C-u refresh · Esc back"
+    else
+      hdr_txt="Linux systemd services · Enter logs · C-r restart · C-x stop · C-u refresh · Esc back"
+    fi
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 3 \
+      --prompt ' ⚙ services ❯ ' \
+      --header "$hdr_txt" \
+      --expect 'ctrl-r,ctrl-x,ctrl-u' \
+      --preview "'$self' --_svc-preview {1} {2}" \
+      --preview-window 'right,52%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ "$key" == ctrl-u ]] && continue
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r kind target _ <<<"$row"
+    if is_mac; then
+      case "$key" in
+        ctrl-x)
+          if [[ "$kind" == user-agent ]]; then
+            read -rp "Unload user LaunchAgent $target? [y/N] " yn </dev/tty
+            if [[ $yn =~ ^[Yy]$ ]]; then
+              launchctl bootout "gui/$(id -u)" "$target" 2>/dev/null || launchctl unload "$target" 2>/dev/null
+              ok "Unloaded $target"
+            fi
+          else
+            warn "System agents/daemons require sudo launchctl bootout system '$target'"
+          fi
+          pause ;;
+        *)
+          clear; service_preview "$kind" "$target"; pause ;;
+      esac
+    else
+      case "$key" in
+        ctrl-r)
+          read -rp "Restart $target ($kind)? [y/N] " yn </dev/tty
+          if [[ $yn =~ ^[Yy]$ ]]; then
+            [[ "$kind" == user ]] && systemctl --user restart "$target" || sudo systemctl restart "$target"
+          fi
+          pause ;;
+        ctrl-x)
+          read -rp "Stop $target ($kind)? [y/N] " yn </dev/tty
+          if [[ $yn =~ ^[Yy]$ ]]; then
+            [[ "$kind" == user ]] && systemctl --user stop "$target" || sudo systemctl stop "$target"
+          fi
+          pause ;;
+        *)
+          clear
+          [[ "$kind" == user ]] && journalctl --user -u "$target" -n 60 --no-pager || journalctl -u "$target" -n 60 --no-pager
+          pause ;;
+      esac
+    fi
+  done
+}
+
+#--------------------------------------------------------------------------
+# 5. Displays, Power & Audio Diagnostics (macOS + Linux)
+#--------------------------------------------------------------------------
+cmd_displays() {
+  if is_mac; then
+    hdr "Displays & HiDPI Virtual Scaling"
+    system_profiler SPDisplaysDataType 2>/dev/null | grep -E "(Chipset Model:|Total Number of Cores:|Displays:|^[[:space:]]{8}[^[:space:]].*:$|Resolution:|UI Looks like:|Main Display:|Online:|Mirror:)" | sed 's/^/  /'
+    hdr "AC Charger, Battery & Power Mode"
+    system_profiler SPPowerDataType 2>/dev/null | grep -E "(AC Charger|Connected:|Wattage|Name:|Charging:|Condition:|Cycle Count:|Maximum Capacity:)" | sed 's/^/  /'
+    echo
+    pmset -g custom 2>/dev/null | awk '/^AC Power:/,0' | sed 's/^/  /'
+    hdr "Audio Devices & Transports"
+    system_profiler SPAudioDataType 2>/dev/null | grep -E "(^[[:space:]]{8}[^[:space:]].*:$|Manufacturer:|Transport:|Default Output|Default Input|SampleRate:)" | sed 's/^/  /'
+  else
+    hdr "Displays"
+    if command -v wlr-randr >/dev/null 2>&1; then
+      wlr-randr 2>/dev/null | head -n 40 | sed 's/^/  /'
+    elif command -v xrandr >/dev/null 2>&1 && [[ -n "${DISPLAY:-}" ]]; then
+      xrandr --current 2>/dev/null | grep -E " connected|\*" | sed 's/^/  /'
+    else
+      for s in /sys/class/drm/card*-*/status; do
+        [[ -r "$s" ]] && printf '  %s: %s\n' "$(basename "$(dirname "$s")")" "$(cat "$s")"
+      done
+    fi
+    hdr "Power & Battery"
+    if command -v upower >/dev/null 2>&1; then
+      for dev in $(upower -e 2>/dev/null | grep -E "BAT|line_power"); do
+        upower -i "$dev" 2>/dev/null | grep -E "native-path|state|percentage|energy-rate|capacity|online" | sed 's/^/  /'
+      done
+    else
+      for p in /sys/class/power_supply/*; do
+        [[ -d "$p" ]] || continue
+        printf '  %s: status=%s capacity=%s\n' "$(basename "$p")" "$(cat "$p/status" 2>/dev/null || echo ?)" "$(cat "$p/capacity" 2>/dev/null || echo ?)"
+      done
+    fi
+    hdr "Audio Sinks"
+    if command -v wpctl >/dev/null 2>&1; then
+      wpctl status 2>/dev/null | head -n 30 | sed 's/^/  /'
+    elif command -v pactl >/dev/null 2>&1; then
+      pactl list short sinks 2>/dev/null | sed 's/^/  /'
+    fi
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 6. Recent Crash Reports & System Errors
+#--------------------------------------------------------------------------
+cmd_logs() {
+  if is_mac; then
+    local reports=()
+    for d in "$HOME/Library/Logs/DiagnosticReports" "/Library/Logs/DiagnosticReports"; do
+      [[ -d "$d" ]] || continue
+      while IFS= read -r f; do reports+=("$f"); done < <(find "$d" -maxdepth 1 -type f \( -name '*.ips' -o -name '*.crash' -o -name '*.diag' \) 2>/dev/null | sort -r | head -n 40)
+    done
+    if (( ${#reports[@]} )) && [[ -t 0 && -t 1 ]] && command -v fzf >/dev/null 2>&1; then
+      local out key file
+      out=$(printf '%s\n' "${reports[@]}" | fz \
+        --prompt ' 🪵 crash reports ❯ ' \
+        --header 'Enter view report · C-e recent macOS error logs (15m) · Esc back' \
+        --expect 'ctrl-e' \
+        --preview 'head -n 60 {} 2>/dev/null' \
+        --preview-window 'right,58%,border-left,wrap') || return 0
+      key=$(sed -n 1p <<<"$out"); file=$(sed -n 2p <<<"$out")
+      if [[ "$key" == ctrl-e ]]; then
+        clear; hdr "macOS Unified Log Errors (last 15m)"
+        log show --last 15m --style compact --predicate 'messageType == error OR messageType == fault' 2>/dev/null | tail -n 80
+        pause
+      elif [[ -n "$file" ]]; then
+        less -R "$file"
+      fi
+    else
+      hdr "Recent macOS Diagnostic Reports"
+      if (( ${#reports[@]} )); then
+        printf '  %s\n' "${reports[@]:0:15}"
+      else
+        ok "No recent crash reports found"
+      fi
+      hdr "Recent System Errors (last 10m)"
+      log show --last 10m --style compact --predicate 'messageType == error OR messageType == fault' 2>/dev/null | tail -n 30 | sed 's/^/  /'
+    fi
+  else
+    hdr "Recent System Errors (journalctl -p err)"
+    if command -v journalctl >/dev/null 2>&1; then
+      journalctl -p err -n 60 --no-pager 2>/dev/null | sed 's/^/  /'
+    elif command -v dmesg >/dev/null 2>&1; then
+      dmesg -T --level=err,warn 2>/dev/null | tail -n 60 | sed 's/^/  /'
+    fi
+  fi
+}
+
+#--------------------------------------------------------------------------
+# Top-level fzf menu
+#--------------------------------------------------------------------------
+main_menu() {
+  while true; do
+    local choice
+    choice=$(printf '%s\n' \
+      "summary	🩺 Local System Health	Hardware, load, memory pressure, disk, power, top CPU/RAM hogs" \
+      "usb	🔌 USB / Thunderbolt / Docks	Bus speeds, nested hubs, DisplayLink/NCM docks, Thunderbolt ports" \
+      "procs	🔥 Top Processes (CPU/RAM)	Inspect & kill runaway processes, inspect open sockets/files" \
+      "services	⚙  Services & Extensions	macOS System Extensions & LaunchAgents/Daemons · Linux systemd" \
+      "displays	🖥  Displays, Power & Audio	HiDPI virtual scaling, charger wattage, battery health, audio" \
+      "logs	🪵 Crash & Error Logs	Recent crash reports & system errors (DiagnosticReports / journalctl)" \
+      "net	🌐 Networking Hub (net-fzf)	Jump to net-fzf (speedtest, DNS GeoDNS, interfaces, kernel tune)" \
+      "ports	🔌 Listening Ports (ports-fzf)	Inspect & kill local TCP listeners" |
+      fz -d $'\t' --with-nth '2,3' \
+        --prompt ' 🛠 sys-fzf ❯ ' \
+        --header "Local troubleshooting (${OS}) · Enter run · Esc quit" \
+        --preview "'$self' summary" \
+        --preview-window 'right,52%,border-left,wrap') || return 0
+    case "${choice%%$'\t'*}" in
+      summary)  clear; cmd_summary; pause ;;
+      usb)      clear; cmd_usb | less -RFX ;;
+      procs)    pick_procs ;;
+      services) pick_services ;;
+      displays) clear; cmd_displays; pause ;;
+      logs)     clear; cmd_logs; pause ;;
+      net)      command -v net-fzf >/dev/null 2>&1 && net-fzf || { warn "net-fzf not found"; pause; } ;;
+      ports)    command -v ports-fzf >/dev/null 2>&1 && ports-fzf || { warn "ports-fzf not found"; pause; } ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  -h|--help)      sed -n '2,12p' "$self" | sed 's/^# \{0,1\}//' ;;
+  menu)           main_menu ;;
+  summary|-l)     cmd_summary ;;
+  usb|dock|docks) cmd_usb ;;
+  procs|top|cpu)  pick_procs ;;
+  services|ext)   pick_services ;;
+  displays|power) cmd_displays ;;
+  logs|crashes)   cmd_logs ;;
+  --_svc-preview) service_preview "${2:-}" "${3:-}" ;;
+  *)              echo "sys-fzf: unknown command '$1' (see: sys-fzf -h)" >&2; exit 1 ;;
+esac

@@ -58,7 +58,7 @@ chk_programs() {
   if [[ -n $v ]]; then vge "$v" 1.7 && r ok jq "$v ($(command -v jq))" ||
     r warn jq "$v starts ~10× slower than 1.7+, and the pickers run it often" "README → \"jq 1.7 or newer\" (a static build in ~/.local/bin)"; fi
   local missing=()
-  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude cf wrangler cloudflared; do command -v "$c" >/dev/null || missing+=("$c"); done
+  for c in bat fd starship aws kubectl nvim lazygit k9s gemini claude cf wrangler cloudflared mtr; do command -v "$c" >/dev/null || missing+=("$c"); done
   (( ${#missing[@]} )) && r info "optional" "not installed: ${missing[*]}"
   return 0
 }

@@ -1,0 +1,909 @@
+#!/usr/bin/env bash
+# net-fzf — interactive networking diagnostics, speed/bufferbloat, DNS GeoDNS bench, sockets & kernel tuning (macOS + Linux).
+#
+#   net-fzf                     interactive fzf menu (status, speed, interfaces, dns, ping, trace, sockets, tune)
+#   net-fzf status | -l         instant network health summary (active NIC, link rate, driver/NCM check, gateway ping, DNS, VPNs, drops)
+#   net-fzf speed [IFACE]       speed & bufferbloat test (macOS networkQuality -s; Linux speedtest / curl fallback) [--parallel]
+#   net-fzf interfaces          interactive NIC picker (link speed, offloads, USB/dock driver, DNS/IPv6/Wi-Fi actions)
+#   net-fzf dns [bench|flush]   live DNS + CDN GeoDNS latency benchmark & resolver switcher (Cloudflare, Google, Router, Quad9, AdGuard)
+#   net-fzf ping [HOST]         latency & jitter test (defaults to gateway + 1.1.1.1)
+#   net-fzf trace [HOST]        route / hop diagnostics (mtr if installed, else traceroute / tracepath)
+#   net-fzf sockets             active TCP/UDP connections & owning processes in fzf
+#   net-fzf tune [status|apply|revert]  macOS (LaunchDaemon) & Linux (sysctl.d) reversible TCP/UDP/pacing/L4S/BBR tuning
+#
+# Flags:
+#   --offline       skip external pings/public IP in status
+#   --parallel      run simultaneous up+down networkQuality on macOS
+#   --skip-power    skip AC High Power Mode changes during `net-fzf tune apply` on macOS
+set -u
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+OS="${TM_NET_OS:-$(uname -s)}"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+[[ -t 1 ]] || { C_RED="" C_GRN="" C_YEL="" C_ORG="" C_PUR="" C_CYN="" C_DIM="" C_BOLD="" C_OFF=""; }
+
+OFFLINE=0
+PARALLEL=0
+SKIP_POWER=0
+PLIST_PATH="/Library/LaunchDaemons/com.local.network-tuning.plist"
+LINUX_SYSCTL_CONF="/etc/sysctl.d/99-terminal-maxxing-net.conf"
+
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { [[ -t 0 ]] && read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+hdr()   { printf '\n%s%s━━ %s %s%s\n' "$C_BOLD" "$C_CYN" "$1" "$(printf '━%.0s' $(seq 1 $((60 - ${#1} > 4 ? 60 - ${#1} : 4))))" "$C_OFF"; }
+kv()    { printf '  %s%-18s%s %s\n' "$C_DIM" "$1" "$C_OFF" "$2"; }
+ok()    { printf '  %s✔%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+warn()  { printf '  %s⚠%s %s\n' "$C_YEL" "$C_OFF" "$*"; }
+err()   { printf '  %s✖%s %s\n' "$C_RED" "$C_OFF" "$*"; }
+copy_v(){
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied: $1"
+  elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; echo "copied: $1"
+  elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$1" | wl-copy; echo "copied: $1"
+  elif command -v xclip >/dev/null 2>&1; then printf '%s' "$1" | xclip -selection clipboard; echo "copied: $1"
+  else echo "$1"; fi
+}
+
+is_mac() { [[ "$OS" == "Darwin" ]]; }
+
+#--------------------------------------------------------------------------
+# Cross-platform network getters (macOS-first, Linux parity)
+#--------------------------------------------------------------------------
+default_iface() {
+  if is_mac; then
+    route -n get default 2>/dev/null | awk '/interface:/{print $2; exit}'
+  else
+    ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}'
+  fi
+}
+
+default_gw() {
+  if is_mac; then
+    route -n get default 2>/dev/null | awk '/gateway:/{print $2; exit}'
+  else
+    ip route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}'
+  fi
+}
+
+iface_ipv4() {
+  local dev=$1
+  if is_mac; then
+    ifconfig "$dev" 2>/dev/null | awk '/inet /{print $2; exit}'
+  else
+    ip -4 -o addr show dev "$dev" 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}'
+  fi
+}
+
+iface_mtu() {
+  local dev=$1
+  if is_mac; then
+    ifconfig "$dev" 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="mtu"){print $(i+1); exit}}'
+  else
+    ip link show dev "$dev" 2>/dev/null | awk 'NR==1{for(i=1;i<=NF;i++) if($i=="mtu"){print $(i+1); exit}}'
+  fi
+}
+
+mac_service_for_dev() {
+  local dev=$1
+  networksetup -listallhardwareports 2>/dev/null | awk -v d="$dev" '
+    /^Hardware Port:/ { sub(/^Hardware Port: /, ""); port=$0 }
+    /^Device:/        { if ($2 == d) { print port; exit } }
+  '
+}
+
+mac_wifi_dev() {
+  networksetup -listallhardwareports 2>/dev/null | awk '
+    /^Hardware Port: (Wi-Fi|AirPort)/ { f=1; next }
+    f && /^Device:/ { print $2; exit }
+  '
+}
+
+ping_summary() {
+  # $1=host $2=count [$3=iface]
+  local host=$1 cnt=${2:-5} dev=${3:-} out
+  if is_mac; then
+    if [[ -n "$dev" ]]; then
+      out=$(ping -c "$cnt" -i 0.2 -t 3 -b "$dev" "$host" 2>/dev/null || true)
+    else
+      out=$(ping -c "$cnt" -i 0.2 -t 3 "$host" 2>/dev/null || true)
+    fi
+  else
+    if [[ -n "$dev" ]]; then
+      out=$(ping -c "$cnt" -i 0.2 -W 2 -I "$dev" "$host" 2>/dev/null || true)
+    else
+      out=$(ping -c "$cnt" -i 0.2 -W 2 "$host" 2>/dev/null || true)
+    fi
+  fi
+  local loss rtt
+  loss=$(awk -F',' '/packet loss/{gsub(/^ +| +$/,"",$3); print $3; exit}' <<<"$out")
+  rtt=$(awk -F'=' '/round-trip|rtt /{gsub(/^ +/,"",$2); print $2; exit}' <<<"$out")
+  if [[ -n "$rtt" ]]; then
+    printf '%s (%s)' "$rtt" "${loss:-0% loss}"
+  else
+    printf 'unreachable'
+  fi
+}
+
+active_dns_list() {
+  if is_mac; then
+    scutil --dns 2>/dev/null | awk '/nameserver\[[0-9]+\]/{if(!seen[$3]++) printf "%s ", $3}' | sed 's/ $//'
+  elif command -v resolvectl >/dev/null 2>&1; then
+    resolvectl dns 2>/dev/null | awk -F': ' 'NF>1 && $2!=""{print $2}' | tr '\n' ' ' | sed 's/ $//'
+  else
+    awk '/^nameserver/{printf "%s ", $2}' /etc/resolv.conf 2>/dev/null | sed 's/ $//'
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 1. Status dashboard (macOS + Linux)
+#--------------------------------------------------------------------------
+cmd_status() {
+  local dev gw ip mtu svc dns vpn_list
+  dev=$(default_iface)
+  gw=$(default_gw)
+  ip=""; mtu=""; svc=""
+  [[ -n "$dev" ]] && ip=$(iface_ipv4 "$dev") && mtu=$(iface_mtu "$dev")
+
+  hdr "Network Health (${OS} · $(hostname -s))"
+  if [[ -z "$dev" ]]; then
+    err "No default route detected"
+    return 1
+  fi
+
+  if is_mac; then
+    svc=$(mac_service_for_dev "$dev")
+    local ifv media rate sched opts
+    ifv=$(ifconfig -v "$dev" 2>/dev/null)
+    media=$(awk -F': ' '/media:/{print $2; exit}' <<<"$ifv")
+    rate=$(awk -F': ' '/link rate:|uplink rate:/{print $2; exit}' <<<"$ifv")
+    sched=$(awk -F': ' '/scheduler:/{print $2; exit}' <<<"$ifv")
+    opts=$(awk -F'=' '/options=/{print $2; exit}' <<<"$ifv")
+    kv "Active Interface" "${C_GRN}${dev}${C_OFF} ${svc:+(${C_CYN}${svc}${C_OFF})}"
+    kv "IPv4 / Gateway"   "${ip:-none}  →  ${gw:-none}  (MTU ${mtu:-?})"
+    kv "Link / Media"     "${media:-unknown} ${rate:+· ${C_BOLD}${rate}${C_OFF}}"
+    kv "Scheduler"        "${sched:-unknown}   ${C_DIM}offloads: ${opts:-none}${C_OFF}"
+
+    # Detect USB Ethernet / DisplayLink / CDC-NCM hardware context
+    local usb_drv
+    usb_drv=$(ioreg -p IOService -l -w 0 -c IOEthernetInterface 2>/dev/null | awk -v d="\"BSD Name\" = \"$dev\"" '
+      /AppleUSBNCMData|AppleUSBRealtek|AppleUSBECM|IOUserNetworkEthernet|IONetworkingFamily|AppleBCMWLAN|AppleEthernet/ { last=$0 }
+      index($0, d) { print last; exit }
+    ')
+    if grep -q "AppleUSBNCMData" <<<"$usb_drv"; then
+      local ncm_info
+      ncm_info=$(ioreg -p IOService -l -w 0 -c AppleUSBNCMData 2>/dev/null | awk '
+        /"InputSize" =/{is=$NF} /"OutputSize" =/{os=$NF}
+        /"InputRecordCount" =/{ir=$NF} /"OutputRecordCount" =/{or=$NF}
+        /"idVendor" =/{v=$NF} /"idProduct" =/{p=$NF}
+        END { if(v+0) printf "VID:PID=0x%04x:0x%04x NTB=%s/%s URBs=%s/%s", v+0, p+0, is, os, ir, or }
+      ')
+      kv "USB Driver" "${C_YEL}AppleUSBNCMData${C_OFF} ${C_DIM}${ncm_info}${C_OFF}"
+      if grep -q "0x17e9" <<<"$ncm_info"; then
+        warn "DisplayLink USB Ethernet detected (0x17e9) — hardware-capped below 1 Gbps on macOS"
+      fi
+    fi
+
+    # Wi-Fi state if not primary
+    local wdev wpow
+    wdev=$(mac_wifi_dev)
+    if [[ -n "$wdev" && "$wdev" != "$dev" ]]; then
+      wpow=$(networksetup -getairportpower "$wdev" 2>/dev/null | awk '{print $NF}')
+      kv "Wi-Fi ($wdev)" "${wpow:-unknown}"
+    fi
+  else
+    local speed duplex drv qdisc
+    kv "Active Interface" "${C_GRN}${dev}${C_OFF}"
+    kv "IPv4 / Gateway"   "${ip:-none}  →  ${gw:-none}  (MTU ${mtu:-?})"
+    if command -v ethtool >/dev/null 2>&1; then
+      local et
+      et=$(ethtool "$dev" 2>/dev/null || true)
+      speed=$(awk '/Speed:/{print $2; exit}' <<<"$et")
+      duplex=$(awk '/Duplex:/{print $2; exit}' <<<"$et")
+      drv=$(ethtool -i "$dev" 2>/dev/null | awk '/^driver:/{print $2; exit}')
+      kv "Link / Driver" "${speed:-?} ${duplex:-} ${drv:+(driver: ${drv})}"
+    fi
+    if command -v tc >/dev/null 2>&1; then
+      qdisc=$(tc qdisc show dev "$dev" 2>/dev/null | awk 'NR==1{print $2, $3}')
+      kv "Queue Disc" "${qdisc:-unknown}"
+    fi
+  fi
+
+  dns=$(active_dns_list)
+  kv "DNS Resolvers" "${dns:-none}"
+
+  # Active VPNs / Tunnels
+  if is_mac; then
+    vpn_list=$(scutil --nc list 2>/dev/null | awk '/\(Connected\)/{if (match($0, /"[^"]+"/)) print substr($0, RSTART+1, RLENGTH-2)}' | paste -sd ',' - | sed 's/,/, /g')
+    local ts_ip
+    ts_ip=$(ifconfig 2>/dev/null | awk '/inet 100\./{print $2; exit}')
+    if [[ -n "$vpn_list" || -n "$ts_ip" ]]; then
+      kv "VPN / Tunnels" "${C_PUR}${vpn_list:-Tailscale}${C_OFF} ${ts_ip:+(${ts_ip})}"
+    else
+      kv "VPN / Tunnels" "${C_DIM}none connected${C_OFF}"
+    fi
+  else
+    vpn_list=$(ip -br link show 2>/dev/null | awk '$1 ~ /^(tun|tap|wg|tailscale|zt)/ && $2 ~ /UP|UNKNOWN/{printf "%s(%s) ", $1, $2}' | sed 's/ $//')
+    kv "VPN / Tunnels" "${vpn_list:-${C_DIM}none active${C_OFF}}"
+  fi
+
+  # Packet drops / errors
+  if is_mac; then
+    local errs udp_full
+    errs=$(netstat -in 2>/dev/null | awk -v d="$dev" '$1==d && $3 ~ /^<Link/{printf "in_err=%s out_err=%s coll=%s", $6, $8, $9; exit}')
+    udp_full=$(netstat -s -p udp 2>/dev/null | awk '/full socket buffers/{print $1; exit}')
+    kv "Counters" "${errs:-ok} · udp_buf_drops=${udp_full:-0}"
+  else
+    local rx_d tx_d
+    rx_d=$(cat "/sys/class/net/$dev/statistics/rx_dropped" 2>/dev/null || echo 0)
+    tx_d=$(cat "/sys/class/net/$dev/statistics/tx_dropped" 2>/dev/null || echo 0)
+    kv "Counters" "rx_dropped=${rx_d} tx_dropped=${tx_d}"
+  fi
+
+  # Live latency probes (unless --offline)
+  if (( ! OFFLINE )); then
+    hdr "Latency & Reachability"
+    [[ -n "$gw" ]] && kv "Gateway ($gw)" "$(ping_summary "$gw" 5)"
+    kv "Cloudflare 1.1.1.1" "$(ping_summary 1.1.1.1 5)"
+    local pubip
+    pubip=$(curl -fsS --max-time 2 https://api.ipify.org 2>/dev/null || true)
+    [[ -n "$pubip" ]] && kv "Public IP" "$pubip"
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 2. Speed & Bufferbloat test (macOS networkQuality / Linux speedtest or curl)
+#--------------------------------------------------------------------------
+cmd_speed() {
+  local dev="${1:-}"
+  if is_mac; then
+    if ! command -v networkQuality >/dev/null 2>&1; then
+      err "networkQuality not found (requires macOS 12+)"
+      return 1
+    fi
+    local args=(-v)
+    (( ! PARALLEL )) && args=(-s -v)
+    [[ -n "$dev" ]] && args+=(-I "$dev")
+    hdr "Speed & Bufferbloat Test (macOS networkQuality ${args[*]})"
+    networkQuality "${args[@]}"
+  else
+    hdr "Speed & Bufferbloat Test (Linux)"
+    if command -v speedtest >/dev/null 2>&1; then
+      speedtest
+    elif command -v speedtest-cli >/dev/null 2>&1; then
+      speedtest-cli
+    elif command -v fast >/dev/null 2>&1; then
+      fast -u
+    else
+      local gw
+      gw=$(default_gw)
+      echo "${C_DIM}No speedtest CLI installed; running curl + ping bufferbloat benchmark (Cloudflare 50 MB)...${C_OFF}"
+      local idle_rtt
+      idle_rtt=$(ping_summary 1.1.1.1 5)
+      kv "Idle Ping (1.1.1.1)" "$idle_rtt"
+      local ptmp
+      ptmp=$(mktemp)
+      ping -c 25 -i 0.2 1.1.1.1 >"$ptmp" 2>/dev/null &
+      local ppid=$!
+      local bps mbps
+      bps=$(curl -fsS -A "Mozilla/5.0" -o /dev/null -w '%{speed_download}' --max-time 20 "https://speed.cloudflare.com/__down?bytes=50000000" 2>/dev/null || echo 0)
+      kill "$ppid" 2>/dev/null || true
+      wait "$ppid" 2>/dev/null || true
+      mbps=$(awk -v b="$bps" 'BEGIN{printf "%.1f", (b * 8) / 1000000}')
+      local loaded_rtt
+      loaded_rtt=$(awk -F'=' '/round-trip|rtt /{gsub(/^ +/,"",$2); print $2; exit}' "$ptmp")
+      rm -f "$ptmp"
+      kv "Downlink (50 MB)"   "${C_GRN}${mbps} Mbps${C_OFF}"
+      kv "Loaded Ping"        "${loaded_rtt:-n/a}"
+      echo "${C_DIM}Tip: install Ookla 'speedtest' or 'iperf3' for full bidirectional testing.${C_OFF}"
+    fi
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 3. Interfaces picker & actions (macOS + Linux)
+#--------------------------------------------------------------------------
+iface_rows() {
+  local def
+  def=$(default_iface)
+  if is_mac; then
+    networksetup -listallhardwareports 2>/dev/null | awk '
+      /^Hardware Port:/ { sub(/^Hardware Port: /, ""); port=$0 }
+      /^Device:/        { print $2 "\t" port }
+    ' | while IFS=$'\t' read -r dev port; do
+      [[ -n "$dev" ]] || continue
+      local info st ip media mark col
+      info=$(ifconfig "$dev" 2>/dev/null || true)
+      st=$(awk '/status:/{print $2; exit}' <<<"$info")
+      ip=$(awk '/inet /{print $2; exit}' <<<"$info")
+      media=$(awk -F': ' '/media:/{print $2; exit}' <<<"$info")
+      mark=" "; [[ "$dev" == "$def" ]] && mark="★"
+      if [[ "$st" == active ]]; then col="$C_GRN"; else col="$C_DIM"; fi
+      printf '%s\t%s\t%s\t%s%s %-7s%s %-26.26s %s%-16s%s %s%s%s\n' \
+        "$dev" "$port" "${ip:-}" "$col" "$mark" "$dev" "$C_OFF" "$port" "$C_CYN" "${ip:--}" "$C_OFF" "$C_DIM" "${media:-$st}" "$C_OFF"
+    done
+  else
+    ip -br addr show 2>/dev/null | while read -r dev st rest; do
+      local ip mark col
+      ip=$(awk '{for(i=1;i<=NF;i++) if($i !~ /:/){split($i,a,"/"); print a[1]; exit}}' <<<"$rest")
+      mark=" "; [[ "$dev" == "$def" ]] && mark="★"
+      if [[ "$st" == UP ]]; then col="$C_GRN"; else col="$C_DIM"; fi
+      printf '%s\t%s\t%s\t%s%s %-14s%s %-8s %s%-16s%s %s%s%s\n' \
+        "$dev" "$dev" "${ip:-}" "$col" "$mark" "$dev" "$C_OFF" "$st" "$C_CYN" "${ip:--}" "$C_OFF" "$C_DIM" "$rest" "$C_OFF"
+    done
+  fi
+}
+
+iface_preview() {
+  local dev=$1 port=${2:-$1}
+  echo "${C_BOLD}${C_CYN}${dev}${C_OFF} ${port:+(${port})}"
+  echo
+  if is_mac; then
+    networksetup -getinfo "$port" 2>/dev/null || true
+    echo "--- DNS ---"
+    networksetup -getdnsservers "$port" 2>/dev/null || true
+    echo "--- Media & MTU ---"
+    networksetup -getmedia "$port" 2>/dev/null || true
+    networksetup -getMTU "$port" 2>/dev/null || true
+    echo "--- ifconfig -v ---"
+    ifconfig -v "$dev" 2>/dev/null | grep -E "(flags=|options=|ether |inet |media:|status:|link rate:|uplink|downlink|scheduler:|type:)" || true
+  else
+    ip -d addr show dev "$dev" 2>/dev/null || true
+    if command -v ethtool >/dev/null 2>&1; then
+      echo "--- ethtool ---"
+      ethtool "$dev" 2>/dev/null | grep -E "(Speed:|Duplex:|Link detected:|Auto-negotiation:)" || true
+      ethtool -i "$dev" 2>/dev/null | head -n 5 || true
+    fi
+    if command -v tc >/dev/null 2>&1; then
+      echo "--- qdisc ---"
+      tc qdisc show dev "$dev" 2>/dev/null || true
+    fi
+  fi
+}
+
+set_dns_for_service() {
+  local svc=$1 preset=$2
+  local servers=()
+  case "$preset" in
+    cloudflare) servers=(1.1.1.1 1.0.0.1) ;;
+    google)     servers=(8.8.8.8 8.8.4.4) ;;
+    quad9)      servers=(9.9.9.9 149.112.112.112) ;;
+    adguard)    servers=(94.140.14.14 94.140.15.15) ;;
+    router+cf)
+      local gw; gw=$(default_gw)
+      [[ -n "$gw" ]] && servers=("$gw" 1.1.1.1 1.0.0.1) || servers=(1.1.1.1 1.0.0.1) ;;
+    dhcp)       servers=(Empty) ;;
+    *)          read -r -a servers <<<"$preset" ;;
+  esac
+
+  if is_mac; then
+    echo "Setting DNS on '${svc}' → ${servers[*]} (requires sudo)..."
+    sudo networksetup -setdnsservers "$svc" "${servers[@]}" && flush_dns
+  elif command -v nmcli >/dev/null 2>&1; then
+    local con
+    con=$(nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | awk -F: -v d="$svc" '$2==d{print $1; exit}')
+    if [[ -n "$con" ]]; then
+      if [[ "${servers[0]}" == Empty ]]; then
+        sudo nmcli con mod "$con" ipv4.ignore-auto-dns no ipv4.dns ""
+      else
+        sudo nmcli con mod "$con" ipv4.ignore-auto-dns yes ipv4.dns "${servers[*]}"
+      fi
+      sudo nmcli con up "$con" && flush_dns
+    else
+      err "No active NetworkManager connection found for $svc"
+    fi
+  elif command -v resolvectl >/dev/null 2>&1; then
+    if [[ "${servers[0]}" == Empty ]]; then
+      sudo resolvectl revert "$svc"
+    else
+      sudo resolvectl dns "$svc" "${servers[@]}"
+    fi
+    flush_dns
+  else
+    err "Unsupported Linux DNS manager (install nmcli or systemd-resolved, or edit /etc/resolv.conf)"
+  fi
+}
+
+flush_dns() {
+  if is_mac; then
+    sudo dscacheutil -flushcache && sudo killall -HUP mDNSResponder
+    ok "macOS DNS cache flushed"
+  elif command -v resolvectl >/dev/null 2>&1; then
+    sudo resolvectl flush-caches
+    ok "systemd-resolved DNS cache flushed"
+  elif command -v systemd-resolve >/dev/null 2>&1; then
+    sudo systemd-resolve --flush-caches
+    ok "DNS cache flushed"
+  else
+    warn "No standard DNS cache daemon found to flush"
+  fi
+}
+
+pick_interfaces() {
+  while true; do
+    local rows out key row dev port ip
+    rows=$(iface_rows)
+    [[ -n "$rows" ]] || { err "No interfaces found"; return 1; }
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 4 \
+      --prompt ' 🌐 interfaces ❯ ' \
+      --header '★=default · Enter ping gw · C-s speed · C-d set DNS · C-6 IPv6 link-local · C-w Wi-Fi toggle · C-y copy IP · C-u refresh' \
+      --expect 'ctrl-s,ctrl-d,ctrl-6,ctrl-w,ctrl-y,ctrl-u' \
+      --preview "'$self' --_iface-preview {1} {2}" \
+      --preview-window 'right,52%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ "$key" == ctrl-u ]] && continue
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r dev port ip _ <<<"$row"
+    case "$key" in
+      ctrl-s)
+        clear; cmd_speed "$dev"; pause ;;
+      ctrl-d)
+        local p
+        p=$(printf 'cloudflare\t1.1.1.1 / 1.0.0.1 (Fastest)\nrouter+cf\tRouter + 1.1.1.1 fallback\ngoogle\t8.8.8.8 / 8.8.4.4 (Best CDN ECS)\nquad9\t9.9.9.9 (Malware filtering)\nadguard\t94.140.14.14 (Ad blocking)\ndhcp\tReset to DHCP automatic\n' |
+          fz -d $'\t' --prompt " DNS preset ($port) ❯ " | cut -f1) || true
+        if [[ -n "$p" ]]; then clear; set_dns_for_service "$port" "$p"; pause; fi ;;
+      ctrl-6)
+        if is_mac; then
+          clear; echo "Setting IPv6 Link-Local Only on '${port}' (requires sudo)..."
+          sudo networksetup -setv6linklocal "$port" && ok "IPv6 set to Link-Local Only"
+          pause
+        else
+          warn "IPv6 link-local shortcut is macOS-specific (use nmcli on Linux)"; pause
+        fi ;;
+      ctrl-w)
+        if is_mac; then
+          local wdev wcur wnext
+          wdev=$(mac_wifi_dev)
+          wcur=$(networksetup -getairportpower "$wdev" 2>/dev/null | awk '{print $NF}')
+          wnext=$([[ "$wcur" == On ]] && echo off || echo on)
+          networksetup -setairportpower "$wdev" "$wnext" && ok "Wi-Fi ($wdev) turned $wnext"
+          sleep 1
+        elif command -v nmcli >/dev/null 2>&1; then
+          local wcur wnext
+          wcur=$(nmcli radio wifi 2>/dev/null)
+          wnext=$([[ "$wcur" == enabled ]] && echo off || echo on)
+          nmcli radio wifi "$wnext" && ok "Wi-Fi turned $wnext"
+          sleep 1
+        fi ;;
+      ctrl-y) [[ -n "$ip" ]] && copy_v "$ip" ;;
+      *)
+        clear
+        local gw; gw=$(default_gw)
+        hdr "Ping Gateway (${gw:-1.1.1.1}) via ${dev}"
+        ping_summary "${gw:-1.1.1.1}" 10 "$dev"; echo
+        pause ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# 4. DNS & CDN GeoDNS Benchmark + Switcher
+#--------------------------------------------------------------------------
+dns_bench_rows() {
+  local gw ts
+  gw=$(default_gw)
+  local targets=()
+  [[ -n "$gw" ]] && targets+=("router+cf|Router ($gw)|$gw")
+  targets+=(
+    "cloudflare|Cloudflare (1.1.1.1)|1.1.1.1"
+    "google|Google (8.8.8.8)|8.8.8.8"
+    "quad9|Quad9 (9.9.9.9)|9.9.9.9"
+    "adguard|AdGuard (94.140.14.14)|94.140.14.14"
+  )
+  if ping -c 1 -W 1 100.100.100.100 >/dev/null 2>&1; then
+    targets+=("tailscale|Tailscale MagicDNS|100.100.100.100")
+  fi
+
+  if ! command -v dig >/dev/null 2>&1; then
+    echo "error	dig not installed (install bind / dnsutils)"
+    return 1
+  fi
+
+  local tmp
+  tmp=$(mktemp -d)
+  local idx=0
+  for entry in "${targets[@]}"; do
+    IFS='|' read -r preset label ns <<<"$entry"
+    (
+      local t1 t2 qavg rtt edge_ip edge_rtt col
+      t1=$(dig "@$ns" +tries=1 +time=2 cloudflare.com 2>/dev/null | awk '/Query time:/{print $4; exit}')
+      t2=$(dig "@$ns" +tries=1 +time=2 apple.com 2>/dev/null | awk '/Query time:/{print $4; exit}')
+      if [[ -n "$t1" && -n "$t2" ]]; then
+        qavg=$(( (t1 + t2) / 2 ))
+      else
+        qavg="${t1:-${t2:-999}}"
+      fi
+      rtt=$(ping -c 3 -i 0.2 -t 2 "$ns" 2>/dev/null | awk -F'/' '/round-trip|rtt /{printf "%.1f", $5; exit}')
+      if [[ -z "$rtt" ]]; then
+        rtt=$(ping -c 3 -i 0.2 -W 2 "$ns" 2>/dev/null | awk -F'/' '/round-trip|rtt /{printf "%.1f", $5; exit}')
+      fi
+      edge_ip=$(dig "@$ns" +tries=1 +time=2 +short mensura.cdn-apple.com 2>/dev/null | grep -E '^[0-9]+\.' | head -n 1)
+      if [[ -n "$edge_ip" ]]; then
+        edge_rtt=$(ping -c 2 -i 0.2 -t 2 "$edge_ip" 2>/dev/null | awk -F'/' '/round-trip|rtt /{printf "%.1f", $5; exit}')
+        [[ -z "$edge_rtt" ]] && edge_rtt=$(ping -c 2 -i 0.2 -W 2 "$edge_ip" 2>/dev/null | awk -F'/' '/round-trip|rtt /{printf "%.1f", $5; exit}')
+      fi
+      col="$C_GRN"
+      awk -v e="${edge_rtt:-99}" 'BEGIN{exit !(e > 35)}' && col="$C_YEL"
+      [[ "$qavg" == 999 ]] && col="$C_RED"
+      printf '%s\t%s\t%s\t%-24s  ping:%s%-7s%s  query:%s%-6s%s  CDN-edge:%s%sms%s %s(%s)%s\n' \
+        "$preset" "$ns" "$label" "$label" \
+        "$C_CYN" "${rtt:--}ms" "$C_OFF" \
+        "$C_BOLD" "${qavg}ms" "$C_OFF" \
+        "$col" "${edge_rtt:--}" "$C_OFF" \
+        "$C_DIM" "${edge_ip:-n/a}" "$C_OFF" > "$tmp/$idx"
+    ) &
+    idx=$((idx + 1))
+  done
+  wait
+  for ((i = 0; i < idx; i++)); do
+    [[ -f "$tmp/$i" ]] && cat "$tmp/$i"
+  done
+  rm -rf "$tmp"
+}
+
+cmd_dns() {
+  local sub="${1:-menu}"
+  case "$sub" in
+    flush) flush_dns; return $? ;;
+    bench|-l)
+      hdr "DNS & CDN GeoDNS Benchmark (Active: $(active_dns_list))"
+      dns_bench_rows | cut -f4
+      return 0 ;;
+  esac
+
+  local dev svc
+  dev=$(default_iface)
+  svc="$dev"
+  is_mac && svc=$(mac_service_for_dev "$dev")
+
+  while true; do
+    echo "${C_DIM}Benchmarking resolvers + CDN GeoDNS locality in parallel...${C_OFF}" >&2
+    local rows out key row preset ns label
+    rows=$(dns_bench_rows)
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 4 \
+      --prompt ' 🔎 dns ❯ ' \
+      --header "Active (${svc:-$dev}): $(active_dns_list) · Enter apply preset · C-f flush cache · C-r reset DHCP · C-u re-bench · Esc back" \
+      --expect 'ctrl-f,ctrl-r,ctrl-u' \
+      --preview "echo 'Resolver: {3} ({2})'; echo; dig @{2} +tries=1 +time=2 cloudflare.com apple.com 2>/dev/null | grep -E '(Query time:|SERVER:|IN[[:space:]]+A)' | head -n 25" \
+      --preview-window 'down,42%,border-top,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    case "$key" in
+      ctrl-u) continue ;;
+      ctrl-f) clear; flush_dns; pause ;;
+      ctrl-r) clear; set_dns_for_service "$svc" dhcp; pause ;;
+      *)
+        [[ -n "$row" ]] || return 0
+        IFS=$'\t' read -r preset ns label _ <<<"$row"
+        if [[ "$preset" == tailscale ]]; then
+          warn "Tailscale MagicDNS is managed by Tailscale (tailscale set --accept-dns=true|false)"; pause
+        else
+          clear; set_dns_for_service "$svc" "$preset"; pause
+        fi ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# 5. Ping & Trace diagnostics
+#--------------------------------------------------------------------------
+cmd_ping() {
+  local target="${1:-}"
+  if [[ -z "$target" ]]; then
+    local gw; gw=$(default_gw)
+    hdr "Latency & Jitter Check"
+    [[ -n "$gw" ]] && kv "Gateway ($gw)" "$(ping_summary "$gw" 15)"
+    kv "Cloudflare 1.1.1.1" "$(ping_summary 1.1.1.1 15)"
+    kv "Google 8.8.8.8"     "$(ping_summary 8.8.8.8 15)"
+    return 0
+  fi
+  hdr "Ping $target (20 packets)"
+  ping -c 20 -i 0.2 "$target"
+}
+
+cmd_trace() {
+  local target="${1:-1.1.1.1}"
+  hdr "Route Trace → $target"
+  if command -v mtr >/dev/null 2>&1; then
+    mtr -rwzbc 10 "$target"
+  elif command -v traceroute >/dev/null 2>&1; then
+    traceroute -n -q 2 -w 2 "$target"
+  elif command -v tracepath >/dev/null 2>&1; then
+    tracepath -n "$target"
+  else
+    err "Install mtr or traceroute to trace routes"
+    return 1
+  fi
+}
+
+#--------------------------------------------------------------------------
+# 6. Active Sockets & Connections picker
+#--------------------------------------------------------------------------
+socket_rows() {
+  if is_mac && command -v lsof >/dev/null 2>&1; then
+    lsof -i -n -P 2>/dev/null | awk -v grn="$C_GRN" -v cyn="$C_CYN" -v yel="$C_YEL" -v dim="$C_DIM" -v off="$C_OFF" '
+      NR > 1 && ($9 ~ /->/ || $8 == "UDP") {
+        cmd=$1; pid=$2; user=$3; proto=$8; name=$9; st=$10
+        gsub(/[()]/, "", st)
+        col = (proto == "TCP" ? grn : yel)
+        printf "%s\t%s\t%s\t%s%-4s%s %s%-16.16s%s %spid:%-6s%s %-46s %s%s%s\n",
+          pid, cmd, name, col, proto, off, cyn, cmd, off, dim, pid, off, name, dim, st, off
+      }' | head -n 300
+  elif command -v ss >/dev/null 2>&1; then
+    ss -tunapH 2>/dev/null | awk -v grn="$C_GRN" -v cyn="$C_CYN" -v yel="$C_YEL" -v dim="$C_DIM" -v off="$C_OFF" '
+      $2 != "LISTEN" && $2 != "UNCONN" {
+        proto=$1; st=$2; loc=$5; rem=$6
+        pid="?"; cmd="?"
+        if (match($0, /"[^"]+"/)) cmd=substr($0, RSTART+1, RLENGTH-2)
+        if (match($0, /pid=[0-9]+/)) pid=substr($0, RSTART+4, RLENGTH-4)
+        col = (proto ~ /^tcp/ ? grn : yel)
+        pair = loc "->" rem
+        printf "%s\t%s\t%s\t%s%-4s%s %s%-16.16s%s %spid:%-6s%s %-46s %s%s%s\n",
+          pid, cmd, pair, col, proto, off, cyn, cmd, off, dim, pid, off, pair, dim, st, off
+      }' | head -n 300
+  fi
+}
+
+pick_sockets() {
+  while true; do
+    local rows out key row pid cmd conn
+    rows=$(socket_rows)
+    [[ -n "$rows" ]] || { warn "No active external sockets found"; pause; return 0; }
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 4 \
+      --prompt ' 📡 sockets ❯ ' \
+      --header 'Enter inspect PID · C-t live traffic (nettop/nethogs) · C-x SIGTERM · C-y copy endpoint · C-u refresh · Esc back' \
+      --expect 'ctrl-t,ctrl-x,ctrl-y,ctrl-u' \
+      --preview 'echo "Endpoint: {3}"; echo "Process:  {2} (PID {1})"; echo; ps -p {1} -o pid,ppid,user,%cpu,%mem,etime,command 2>/dev/null' \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ "$key" == ctrl-u ]] && continue
+    if [[ "$key" == ctrl-t ]]; then
+      if is_mac && command -v nettop >/dev/null 2>&1; then
+        nettop -P -t external
+      elif command -v nethogs >/dev/null 2>&1; then
+        sudo nethogs
+      elif command -v iftop >/dev/null 2>&1; then
+        sudo iftop
+      else
+        warn "Install nethogs or iftop for live per-process bandwidth on Linux"; pause
+      fi
+      continue
+    fi
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r pid cmd conn _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_v "$conn" ;;
+      ctrl-x)
+        if [[ "$pid" =~ ^[0-9]+$ ]]; then
+          read -rp "Send SIGTERM to $cmd (PID $pid)? [y/N] " yn </dev/tty
+          [[ $yn =~ ^[Yy]$ ]] && kill "$pid" && ok "Sent SIGTERM to $pid"
+          pause
+        fi ;;
+      *)
+        clear
+        echo "${C_BOLD}$cmd (PID $pid) — $conn${C_OFF}"
+        ps -p "$pid" -o pid,ppid,user,%cpu,%mem,etime,command 2>/dev/null
+        echo
+        if command -v lsof >/dev/null 2>&1; then
+          lsof -i -n -P -a -p "$pid" 2>/dev/null | head -n 40
+        fi
+        pause ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# 7. Kernel Network Tuning (macOS LaunchDaemon + Linux sysctl.d)
+#--------------------------------------------------------------------------
+tune_status() {
+  hdr "Kernel Network Tuning (${OS})"
+  if is_mac; then
+    sysctl \
+      net.inet.tcp.delayed_ack \
+      net.inet.tcp.pacing \
+      kern.ipc.maxsockbuf \
+      net.inet.udp.recvspace \
+      net.inet.tcp.sendspace \
+      net.inet.tcp.recvspace \
+      net.inet.tcp.autorcvbufmax \
+      net.inet.tcp.autosndbufmax \
+      net.inet.tcp.l4s \
+      net.classq.fq_codel.enable_ecn 2>/dev/null | sed 's/^/  /'
+    echo
+    kv "Persistence" "$( [[ -f "$PLIST_PATH" ]] && echo "${C_GRN}$PLIST_PATH${C_OFF}" || echo "${C_DIM}not installed${C_OFF}" )"
+    local ac_pow
+    ac_pow=$(pmset -g custom 2>/dev/null | awk '/^AC Power:/,0' | awk '/powermode|powernap|disksleep/{printf "%s=%s ", $1, $2}')
+    kv "AC Power" "${ac_pow:-unknown}"
+  else
+    sysctl \
+      net.core.default_qdisc \
+      net.ipv4.tcp_congestion_control \
+      net.core.rmem_max \
+      net.core.wmem_max \
+      net.ipv4.tcp_rmem \
+      net.ipv4.tcp_wmem \
+      net.ipv4.tcp_fastopen \
+      net.ipv4.tcp_mtu_probing 2>/dev/null | sed 's/^/  /'
+    echo
+    kv "Persistence" "$( [[ -f "$LINUX_SYSCTL_CONF" ]] && echo "${C_GRN}$LINUX_SYSCTL_CONF${C_OFF}" || echo "${C_DIM}not installed${C_OFF}" )"
+  fi
+}
+
+tune_apply() {
+  if is_mac; then
+    hdr "Applying macOS Network & Latency Tuning (sudo)"
+    sudo sysctl -w \
+      net.inet.tcp.delayed_ack=0 \
+      net.inet.tcp.pacing=1 \
+      kern.ipc.maxsockbuf=16777216 \
+      net.inet.udp.recvspace=4194304 \
+      net.inet.tcp.sendspace=524288 \
+      net.inet.tcp.recvspace=524288 \
+      net.inet.tcp.autorcvbufmax=8388608 \
+      net.inet.tcp.autosndbufmax=8388608 \
+      net.inet.tcp.l4s=1 \
+      net.classq.fq_codel.enable_ecn=1
+
+    sudo tee "$PLIST_PATH" >/dev/null <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.local.network-tuning</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/sh</string>
+    <string>-c</string>
+    <string>/usr/sbin/sysctl -w net.inet.tcp.delayed_ack=0 net.inet.tcp.pacing=1 kern.ipc.maxsockbuf=16777216 net.inet.udp.recvspace=4194304 net.inet.tcp.sendspace=524288 net.inet.tcp.recvspace=524288 net.inet.tcp.autorcvbufmax=8388608 net.inet.tcp.autosndbufmax=8388608 net.inet.tcp.l4s=1 net.classq.fq_codel.enable_ecn=1</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+    sudo chown root:wheel "$PLIST_PATH"
+    sudo chmod 644 "$PLIST_PATH"
+    sudo launchctl bootout system "$PLIST_PATH" 2>/dev/null || true
+    sudo launchctl bootstrap system "$PLIST_PATH"
+
+    if (( ! SKIP_POWER )); then
+      if pmset -g cap 2>/dev/null | grep -qw highpowermode; then
+        sudo pmset -c powermode 2 powernap 0 disksleep 0
+      else
+        sudo pmset -c powernap 0 disksleep 0
+      fi
+    fi
+    ok "macOS tuning applied and persisted ($PLIST_PATH)"
+  else
+    hdr "Applying Linux Network Tuning (sudo)"
+    local cc="cubic"
+    if sysctl -n net.ipv4.tcp_available_congestion_control 2>/dev/null | grep -qw bbr; then
+      cc="bbr"
+    fi
+    sudo tee "$LINUX_SYSCTL_CONF" >/dev/null <<EOF
+# Managed by terminal-maxxing (net-fzf tune)
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = ${cc}
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
+net.ipv4.tcp_fastopen = 3
+net.ipv4.tcp_mtu_probing = 1
+EOF
+    sudo sysctl --system >/dev/null
+    ok "Linux tuning applied (cc=${cc}, qdisc=fq) and persisted ($LINUX_SYSCTL_CONF)"
+  fi
+}
+
+tune_revert() {
+  if is_mac; then
+    hdr "Reverting macOS Network Tuning to Defaults (sudo)"
+    sudo sysctl -w \
+      net.inet.tcp.delayed_ack=3 \
+      net.inet.tcp.pacing=0 \
+      kern.ipc.maxsockbuf=8388608 \
+      net.inet.udp.recvspace=786896 \
+      net.inet.tcp.sendspace=131072 \
+      net.inet.tcp.recvspace=131072 \
+      net.inet.tcp.autorcvbufmax=4194304 \
+      net.inet.tcp.autosndbufmax=4194304 \
+      net.inet.tcp.l4s=0 \
+      net.classq.fq_codel.enable_ecn=0
+    if [[ -f "$PLIST_PATH" ]]; then
+      sudo launchctl bootout system "$PLIST_PATH" 2>/dev/null || true
+      sudo rm -f "$PLIST_PATH"
+    fi
+    sudo pmset -c powermode 0 powernap 1 disksleep 10 2>/dev/null || true
+    ok "Reverted macOS sysctls and removed persistence"
+  else
+    hdr "Reverting Linux Network Tuning (sudo)"
+    if [[ -f "$LINUX_SYSCTL_CONF" ]]; then
+      sudo rm -f "$LINUX_SYSCTL_CONF"
+      sudo sysctl --system >/dev/null
+    fi
+    ok "Removed $LINUX_SYSCTL_CONF and reloaded system sysctls"
+  fi
+}
+
+cmd_tune() {
+  case "${1:-status}" in
+    status) tune_status ;;
+    apply)  tune_apply ;;
+    revert) tune_revert ;;
+    *)      echo "Usage: net-fzf tune [status|apply|revert] [--skip-power]" >&2; return 1 ;;
+  esac
+}
+
+#--------------------------------------------------------------------------
+# Top-level fzf menu
+#--------------------------------------------------------------------------
+main_menu() {
+  while true; do
+    local choice
+    choice=$(printf '%s\n' \
+      "status	📊 Network Health	Active NIC, link rate, USB/NCM dock check, gateway ping, DNS, VPNs, drops" \
+      "speed	⚡ Speed & Bufferbloat	Down/Up capacity + loaded responsiveness (networkQuality / speedtest)" \
+      "interfaces	🌐 Interfaces & NICs	Inspect offloads/media, toggle Wi-Fi, set DNS or IPv6 link-local" \
+      "dns	🔎 DNS & CDN GeoDNS	Benchmark Router, 1.1.1.1, 8.8.8.8, Quad9, AdGuard + switch/flush" \
+      "sockets	📡 Active Sockets	Live TCP/UDP connections, owning process, nettop/nethogs" \
+      "ping	⏱  Latency & Jitter	15-packet ping + jitter to gateway, 1.1.1.1, and 8.8.8.8" \
+      "trace	🧭 Route Trace	Hop-by-hop mtr / traceroute to 1.1.1.1 or custom host" \
+      "ports	🔌 Listening Ports	Open ports-fzf (inspect/kill local TCP listeners)" \
+      "tune-status	🛠  Kernel Tuning Status	View current TCP/UDP buffers, pacing, L4S/ECN/BBR & persistence" \
+      "tune-apply	🚀 Apply Kernel Tuning	Apply reversible low-latency TCP/UDP/pacing tuning (sudo)" \
+      "tune-revert	↩  Revert Kernel Tuning	Restore OS default sysctls & remove persistence (sudo)" |
+      fz -d $'\t' --with-nth '2,3' \
+        --prompt ' 🌐 net-fzf ❯ ' \
+        --header "Network diagnostics (${OS}) · Enter run · Esc quit" \
+        --preview "'$self' status --offline" \
+        --preview-window 'right,52%,border-left,wrap') || return 0
+    case "${choice%%$'\t'*}" in
+      status)      clear; cmd_status; pause ;;
+      speed)       clear; cmd_speed; pause ;;
+      interfaces)  pick_interfaces ;;
+      dns)         cmd_dns menu ;;
+      sockets)     pick_sockets ;;
+      ping)        clear; cmd_ping; pause ;;
+      trace)
+        local host
+        read -rp "Trace host [1.1.1.1]: " host </dev/tty
+        clear; cmd_trace "${host:-1.1.1.1}"; pause ;;
+      ports)       command -v ports-fzf >/dev/null 2>&1 && ports-fzf || { warn "ports-fzf not found"; pause; } ;;
+      tune-status) clear; tune_status; pause ;;
+      tune-apply)  clear; tune_apply; pause ;;
+      tune-revert) clear; tune_revert; pause ;;
+    esac
+  done
+}
+
+#--------------------------------------------------------------------------
+# Argument parsing
+#--------------------------------------------------------------------------
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --offline)    OFFLINE=1 ;;
+    --parallel)   PARALLEL=1 ;;
+    --skip-power) SKIP_POWER=1 ;;
+    *)            ARGS+=("$a") ;;
+  esac
+done
+
+case "${ARGS[0]:-menu}" in
+  -h|--help)       sed -n '2,17p' "$self" | sed 's/^# \{0,1\}//' ;;
+  menu)            main_menu ;;
+  status|-l)       cmd_status ;;
+  speed)           cmd_speed "${ARGS[1]:-}" ;;
+  interfaces|ifaces|nic|nics) pick_interfaces ;;
+  dns)             cmd_dns "${ARGS[1]:-menu}" ;;
+  ping)            cmd_ping "${ARGS[1]:-}" ;;
+  trace|mtr)       cmd_trace "${ARGS[1]:-1.1.1.1}" ;;
+  sockets|conn)    pick_sockets ;;
+  tune)            cmd_tune "${ARGS[1]:-status}" ;;
+  --_iface-preview) iface_preview "${ARGS[1]:-}" "${ARGS[2]:-}" ;;
+  *)               echo "net-fzf: unknown command '${ARGS[0]}' (see: net-fzf -h)" >&2; exit 1 ;;
+esac

@@ -1,18 +1,35 @@
 #!/usr/bin/env bash
-# tmux-menu — launcher menu (Alt+m): AWS, EC2, Jenkins, alerts, dev windows, Claude, sessions.
-#   tmux-menu main [SIZE] CLIENT PANE   the launcher (Alt+m); SIZE large|medium|small, default
-#                                  @tm_menu_size (large)
-#   tmux-menu section NAME CLIENT PANE   one section's menu (aws logs jenkins jira alerts code tmux settings)
-#   tmux-menu rows                 how tall each size is
-#   tmux-menu sessions CLIENT      submenu: switch / create / rename / kill sessions
-#   tmux-menu asp|asr PANE         type `asp`/`asr` into PANE if it is a shell,
-#                                  else open a new window and run it there
-# Uses native display-menu: press the shown key, or arrows + Enter, q/Esc closes.
-# asp/asr are shell functions that set AWS_PROFILE/AWS_REGION in *that shell*,
-# which is why they are typed into a pane instead of run in a popup.
+# tmux-menu — launcher menu (Alt+m): searchable fzf command-palette menu on roomy windows,
+#             automatic fallback to native tmux display-menu on small windows.
+#   tmux-menu main [SIZE] CLIENT PANE     the launcher (Alt+m); SIZE large|medium|small
+#   tmux-menu fzf [SIZE] CLIENT PANE      force the searchable fzf menu popup
+#   tmux-menu native [SIZE] CLIENT PANE   force native tmux display-menu
+#   tmux-menu section NAME CLIENT PANE    one section's menu (aws logs jenkins jira alerts code sys tmux settings)
+#   tmux-menu rows                        how tall each native size is
+#   tmux-menu sessions CLIENT             submenu: switch / create / rename / kill sessions
+#   tmux-menu asp|asr PANE                type `asp`/`asr` into PANE if it is a shell,
+#                                         else open a new window and run it there
+#
+# Modes (@tm_menu_style, Alt+m → Options):
+#   auto   (default) searchable fzf menu when window >= 72x22, native display-menu when smaller
+#   fzf    always searchable fzf menu popup
+#   native always classic single-key tmux display-menu
 set -u
-self=$(readlink -f "$0")
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
 mode=${1:-main}
+
+# Load theme palette (colours + TM_FZF_COLORS + TM_ACCENT_STRONG)
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_PNK=$'\e[38;2;255;121;198m'
+C_CYN=$'\e[38;2;139;233;253m' C_BLU=$'\e[38;2;164;255;255m' C_DIM=$'\e[38;2;98;114;164m'
+C_FG=$'\e[38;2;248;248;242m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+TM_ACCENT_STRONG='#bd93f9'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+
+MIN_FZF_W=72
+MIN_FZF_H=22
 
 is_shell() { [[ "$(tmux display -p -t "$1" '#{pane_current_command}')" =~ ^-?(bash|zsh|sh|fish)$ ]]; }
 
@@ -28,18 +45,29 @@ run_in_shell() {   # $1 = command, $2 = pane
 }
 
 # Three sizes (@tm_menu_size, Alt+m Z or Options cycles it):
-#   large   every item in one list, grouped by section            (~60 rows)
-#   medium  the most-used items of each section + "more…"         (~45 rows)
-#   small   8 sections, each opening its own short menu           (10 rows)
-# tmux silently skips a menu taller than the window, so a size that doesn't fit drops the blank
-# lines between sections, then the section headings, then falls back to the next smaller size. Item keys are unique across
-# all sections and the same in every size: "Alt+m B" (large/medium) = "Alt+m z B" (small).
+#   large   every item in one list, grouped by section
+#   medium  the most-used items of each section + "more…"
+#   small   9 sections, each opening its own short menu
 SECTIONS=(aws logs jenkins jira alerts code sys tmux settings)
 
 size() {   # [wanted] → large|medium|small
   local s=${1:-}
   [[ -n $s ]] || s=$(tmux show -gqv @tm_menu_size 2>/dev/null)
   case $s in small|medium|large) echo "$s" ;; *) echo large ;; esac
+}
+
+menu_style() {   # → auto|fzf|native
+  local st
+  st=$(tmux show -gqv @tm_menu_style 2>/dev/null)
+  case $st in fzf|native|auto) echo "$st" ;; *) echo auto ;; esac
+}
+
+client_dims() {   # client → "W H"
+  local c=$1
+  tmux list-clients -F '#{client_name} #{client_width} #{client_height}' 2>/dev/null |
+    while read -r n w h; do
+      if [[ "$n" == "$c" ]]; then echo "$w $h"; return; fi
+    done
 }
 
 build_menu() {   # size client pane style → MENU (display-menu args), ROWS (its height)
@@ -66,16 +94,17 @@ small_menu() {
     "Jira · Confluence…"                i  "$s jira $c $pane'" \
     "Alerts · incidents · shift…"       z  "$s alerts $c $pane'" \
     "Code · AI · git…"                  c  "$s code $c $pane'" \
-    "Docker · Ports · macOS…"           d  "$s sys $c $pane'" \
+    "Docker · Network · Local Sys…"     d  "$s sys $c $pane'" \
     "tmux · sessions · recording…"      t  "$s tmux $c $pane'" \
     "Settings · health · help…"         o  "$s settings $c $pane'"
 }
 
-main_menu() {   # [size] client pane
-  local want h s style
+native_menu() {   # [size] client pane
+  local want h s style dims
   if (( $# == 3 )); then want=$(size "$1"); shift; else want=$(size); fi
   local c=$1 pane=$2
-  h=$(tmux list-clients -F '#{client_name} #{client_height}' | while read -r n x; do [[ $n == "$c" ]] && echo "$x"; done)
+  dims=$(client_dims "$c")
+  h=${dims#* }
   [[ $h =~ ^[0-9]+$ ]] || h=0
   for s in large medium; do
     [[ $want == small || ( $want == medium && $s == large ) ]] && continue
@@ -88,6 +117,185 @@ main_menu() {   # [size] client pane
     done
   done
   small_menu "$c" "$pane"
+}
+
+#--------------------------------------------------------------------------
+# Searchable fzf command-palette menu (used automatically when window >= 72x22)
+#--------------------------------------------------------------------------
+section_badge() {   # section_name → "TAG|COLOR|KEYWORDS"
+  case "$1" in
+    aws)      printf 'AWS · CF|%s|aws cloudflare ec2 ssh scp bastion ssm workers zones dns console' "$C_ORG" ;;
+    logs)     printf 'LOGS · K8S|%s|logs loki kubernetes k8s pods kubectl bastion timeline changed' "$C_CYN" ;;
+    jenkins)  printf 'JENKINS|%s|jenkins ci cd builds queue jobs' "$C_YEL" ;;
+    jira)     printf 'JIRA · CNF|%s|jira tickets issues epics confluence wiki docs' "$C_BLU" ;;
+    alerts)   printf 'ALERTS|%s|alerts zabbix incident.io watches brief shift handoff' "$C_RED" ;;
+    code)     printf 'CODE · AI|%s|code dev nvim claude antigravity agy gemini codex ollama ai git github lazygit worktree' "$C_GRN" ;;
+    sys)      printf 'SYSTEM|%s|docker ports network net speedtest dns wifi ping moca usb dock hardware cpu logs homebrew brew update monitor btop macmon' "$C_PNK" ;;
+    tmux)     printf 'TMUX|%s|tmux sessions windows tree clipboard copy paste record notes sync' "$C_PUR" ;;
+    settings) printf 'SETTINGS|%s|settings theme color colour options doctor health help setup menu' "$C_DIM" ;;
+    *)        printf '%s|%s|' "$1" "$C_DIM" ;;
+  esac
+}
+
+# Split trailing shortcut token ("M-i", "pfx N", "C-e") out of a native menu label
+split_label_shortcut() {   # raw_label → prints "clean_label<TAB>shortcut"
+  local raw=$1 clean="" sc=""
+  if [[ "$raw" =~ ^(.*[^[:space:]])[[:space:]]+(pfx[[:space:]]+[^[:space:]]+|M-[^[:space:]]+|C-[^[:space:]]+)$ ]]; then
+    clean="${BASH_REMATCH[1]}"
+    sc="${BASH_REMATCH[2]}"
+  else
+    clean="${raw%"${raw##*[![:space:]]}"}"
+    sc=""
+  fi
+  printf '%s\t%s\n' "$clean" "$sc"
+}
+
+fzf_rows() {   # size client pane [all]
+  local want=$1 c=$2 pane=$3 force_all=${4:-0}
+  local name i meta tag col kws raw key cmd split_out clean sc display search_blob
+  for name in "${SECTIONS[@]}"; do
+    section_items "$name" "$c" "$pane"
+    meta=$(section_badge "$name")
+    IFS='|' read -r tag col kws <<<"$meta"
+    for ((i = 0; i < ${#ITEMS[@]}; i += 3)); do
+      raw=${ITEMS[i]}
+      key=${ITEMS[i+1]}
+      cmd=${ITEMS[i+2]}
+      if [[ "$want" == medium && "$force_all" -eq 0 && " $PICKS " != *" $key "* ]]; then
+        continue
+      fi
+      split_out=$(split_label_shortcut "$raw")
+      IFS=$'\t' read -r clean sc <<<"$split_out"
+      # Character-accurate padding (handles multibyte UTF-8 glyphs like · … ✻ ✎ 󰈈)
+      local tag_pad=$((10 - ${#tag}))
+      (( tag_pad < 0 )) && tag_pad=0
+      local lbl_pad=$((32 - ${#clean}))
+      (( lbl_pad < 1 )) && lbl_pad=1
+      # Monospace menu row: colored section column │ item label + right-aligned shortcut + [key]
+      display=$(printf '%s%s%s%*s%s %s│%s %s%s%*s%s %s%7s%s %s[%s]%s' \
+        "$C_BOLD" "$col" "$tag" "$tag_pad" "" "$C_OFF" \
+        "$C_DIM" "$C_OFF" \
+        "$C_FG" "$clean" "$lbl_pad" "" "$C_OFF" \
+        "$C_CYN" "$sc" "$C_OFF" \
+        "$C_DIM" "$key" "$C_OFF")
+      search_blob="${tag} ${TITLE} ${clean} ${sc} ${key} ${kws}"
+      # Fields: 1=display  2=search_blob  3=section_title  4=clean_label  5=shortcut  6=key  7=tmux_cmd
+      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+        "$display" "$search_blob" "$TITLE" "$clean" "$sc" "$key" "$cmd"
+    done
+  done
+}
+
+# Target a tmux command string at the originating client & pane, then run via tmux's parser
+dispatch_tmux_cmd() {   # client pane cmd
+  local c=$1 pane=$2 cmd=$3
+  # Inject client/pane targeting onto interactive commands that need a client context
+  if [[ "$cmd" == display-popup\ * && "$cmd" != *" -c "* ]]; then
+    cmd="display-popup -c '$c' -t '$pane' ${cmd#display-popup }"
+  elif [[ "$cmd" == command-prompt\ * && "$cmd" != *" -t "* ]]; then
+    cmd="command-prompt -t '$c' ${cmd#command-prompt }"
+  elif [[ "$cmd" == split-window\ * && "$cmd" != *" -t "* ]]; then
+    cmd="split-window -t '$pane' ${cmd#split-window }"
+  elif [[ "$cmd" == choose-tree* && "$cmd" != *" -t "* ]]; then
+    cmd="choose-tree -t '$pane' ${cmd#choose-tree}"
+  fi
+  tmux if-shell -t "$pane" -F 1 "$cmd"
+}
+
+fzf_popup() {   # size client pane
+  local want=$1 c=$2 pane=$3 dims w h pw ph row_count
+  dims=$(client_dims "$c")
+  w=${dims% *}; h=${dims#* }
+  [[ $w =~ ^[0-9]+$ ]] || w=120
+  [[ $h =~ ^[0-9]+$ ]] || h=40
+
+  row_count=$(fzf_rows "$want" "$c" "$pane" | wc -l | tr -d ' ')
+  pw=68
+  (( w >= 84 )) && pw=72
+  (( w - 4 < pw )) && pw=$((w - 4))
+
+  ph=$((row_count + 5))
+  local max_h=$((h - 4))
+  (( max_h > 44 && ph > max_h )) && ph=$max_h
+  (( ph > max_h )) && ph=$max_h
+  (( ph < 14 )) && ph=14
+
+  local style_arg="fg=${TM_ACCENT_STRONG:-#bd93f9}"
+  tmux display-popup -c "$c" -t "$pane" -E -x C -y C -w "$pw" -h "$ph" \
+    -b rounded -S "$style_arg" \
+    -T " 󰍜 Launcher " \
+    "'$self' _fzf_run '$want' '$c' '$pane'"
+}
+
+fzf_run() {   # size client pane  (executes inside display-popup -E)
+  local want=$1 c=$2 pane=$3
+  local fzf_args=(
+    --reverse
+    --no-sort
+    --ansi
+    --color "$FZF_COLORS"
+    -d $'\t'
+    --with-nth 1
+    --nth '1,2'
+    --prompt '   '
+    --pointer '▸'
+    --info=inline-right
+    --margin '0,1'
+    --header 'Type to filter · ↑↓ move · Enter run · Tab details · C-k native menu · Esc close'
+    --expect 'ctrl-k'
+    --preview 'printf "\033[1m%s\033[0m  \033[2m(%s)\033[0m\n%s\n\033[2m%s\033[0m\n" {4} {3} {5} {7}'
+    --preview-window 'down,3,hidden,border-top,wrap'
+    --bind 'tab:toggle-preview'
+  )
+
+  # Modern fzf polish flags (fzf >= 0.52; skipped safely on older Linux fzf 0.48)
+  local fzf_help
+  fzf_help=$(fzf --help 2>/dev/null || true)
+  grep -q -- '--highlight-line' <<<"$fzf_help" && fzf_args+=(--highlight-line)
+  grep -q -- '--separator='     <<<"$fzf_help" && fzf_args+=(--separator='─')
+  grep -q -- '--scrollbar'      <<<"$fzf_help" && fzf_args+=(--scrollbar='│')
+
+  if [[ "$want" == medium ]]; then
+    fzf_args+=(--bind "ctrl-a:reload('$self' _fzf_rows '$want' '$c' '$pane' 1)")
+  fi
+
+  local out key row cmd tmp
+  out=$(fzf_rows "$want" "$c" "$pane" | fzf "${fzf_args[@]}") || exit 0
+  key=$(sed -n 1p <<<"$out")
+  row=$(sed -n 2p <<<"$out")
+
+  if [[ "$key" == ctrl-k ]]; then
+    cmd="run-shell -b \"'$self' native '$want' '$c' '$pane'\""
+  else
+    [[ -n "$row" ]] || exit 0
+    cmd=$(printf '%s\n' "$row" | cut -f7-)
+  fi
+
+  [[ -n "$cmd" ]] || exit 0
+  # Write chosen command and dispatch right after this popup exits (prevents nested-popup failure)
+  tmp=$(mktemp "${TMPDIR:-/tmp}/tm-menu-cmd.XXXXXX")
+  printf '%s' "$cmd" > "$tmp"
+  ( sleep 0.05; "$self" _dispatch "$c" "$pane" "$tmp" ) </dev/null >/dev/null 2>&1 &
+  exit 0
+}
+
+main_menu() {   # [size] client pane
+  local want st dims w h
+  if (( $# == 3 )); then want=$(size "$1"); shift; else want=$(size); fi
+  local c=$1 pane=$2
+  st=$(menu_style)
+  dims=$(client_dims "$c")
+  w=${dims% *}; h=${dims#* }
+  [[ $w =~ ^[0-9]+$ ]] || w=0
+  [[ $h =~ ^[0-9]+$ ]] || h=0
+
+  if command -v fzf >/dev/null 2>&1; then
+    if [[ "$st" == fzf ]] || { [[ "$st" == auto ]] && (( w >= MIN_FZF_W && h >= MIN_FZF_H )); }; then
+      fzf_popup "$want" "$c" "$pane"
+      return
+    fi
+  fi
+  native_menu "$want" "$c" "$pane"
 }
 
 section_items() {   # name client pane → TITLE, PICKS (keys the medium menu shows), ITEMS
@@ -152,9 +360,11 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     "Git worktrees      pfx W"   '=' "display-popup -E -w 90% -h 78% -d '#{pane_current_path}' -T ' 🌿 Git worktrees ' '~/bin/wt-fzf'" \
     "lazygit            pfx g"    g   "display-popup -E -w 92% -h 90% -d '#{pane_current_path}' -T ' lazygit ' lazygit" \
     "Git actions        pfx G"    G   "display-popup -E -w 90% -h 80% -d '#{pane_current_path}' -T ' git actions ' '~/bin/git-fzf'" ) ;;
-    sys) TITLE="Docker · Ports · macOS"; PICKS='# : $ ~ %'; ITEMS=( \
+    sys) TITLE="Docker · Network · Local Sys"; PICKS='# : & ? $ ~ %'; ITEMS=( \
     "Docker (docker-fzf) pfx D"  '#' "display-popup -E -w 94% -h 88% -T ' 🐳 Docker ' '~/bin/docker-fzf'" \
     "Listening ports    pfx O"   ':' "display-popup -E -w 90% -h 75% -T ' 🔌 Listening ports ' '~/bin/ports-fzf'" \
+    "Network diag (net-fzf) pfx N" '&' "display-popup -E -w 94% -h 88% -T ' 🌐 Network (net-fzf) ' '~/bin/net-fzf'" \
+    "Local diag (sys-fzf) pfx T" '?' "display-popup -E -w 94% -h 88% -T ' 🛠 Local Troubleshooting (sys-fzf) ' '~/bin/sys-fzf'" \
     "Homebrew (brew-fzf) pfx B"  '$' "display-popup -E -w 92% -h 82% -T ' 🍺 Homebrew ' '~/bin/brew-fzf'" \
     "Update all (tm-update) pfx u" '~' "display-popup -E -w 94% -h 86% -T ' ⬆ Update all ' '~/bin/tm-update'" \
     "System monitor (btop) pfx M" '%' "display-popup -E -w 94% -h 88% -T ' 📊 btop ' 'if command -v btop >/dev/null 2>&1; then btop; else top; fi'" \
@@ -206,10 +416,24 @@ sessions_menu() {
 }
 
 case "$mode" in
-  main)     shift; main_menu "$@" ;;
-  rows)     for z in large medium; do for g in hg h g; do build_menu $z c p $g; echo "$z $g: $ROWS rows"; done; done ;;
-  section)  section_menu "${2:?section}" "${3:?client}" "${4:?pane}" ;;
-  sessions) sessions_menu "${2:?client}" ;;
-  asp|asr)  run_in_shell "$mode" "${2:?pane}" ;;
-  *)        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+  main)       shift; main_menu "$@" ;;
+  native)     shift; native_menu "$@" ;;
+  fzf)
+    shift
+    if (( $# == 3 )); then fzf_popup "$(size "$1")" "$2" "$3"
+    else fzf_popup "$(size)" "${1:?client}" "${2:?pane}"; fi ;;
+  _fzf_rows)  shift; fzf_rows "${1:-large}" "${2:-c}" "${3:-p}" "${4:-0}" ;;
+  _fzf_run)   shift; fzf_run "${1:?size}" "${2:?client}" "${3:?pane}" ;;
+  _dispatch)
+    c=${2:?client}; pane=${3:?pane}; f=${4:?file}
+    if [[ -r "$f" ]]; then
+      cmd=$(cat "$f")
+      rm -f "$f"
+      [[ -n "$cmd" ]] && dispatch_tmux_cmd "$c" "$pane" "$cmd"
+    fi ;;
+  rows)       for z in large medium; do for g in hg h g; do build_menu $z c p $g; echo "$z $g: $ROWS rows"; done; done ;;
+  section)    section_menu "${2:?section}" "${3:?client}" "${4:?pane}" ;;
+  sessions)   sessions_menu "${2:?client}" ;;
+  asp|asr)    run_in_shell "$mode" "${2:?pane}" ;;
+  *)          sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac
