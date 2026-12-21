@@ -852,6 +852,7 @@ main_menu() {
       "sockets	📡 Active Sockets	Live TCP/UDP connections, owning process, nettop/nethogs" \
       "ping	⏱  Latency & Jitter	15-packet ping + jitter to gateway, 1.1.1.1, and 8.8.8.8" \
       "trace	🧭 Route Trace	Hop-by-hop mtr / traceroute to 1.1.1.1 or custom host" \
+      "tailscale	🕸  Tailscale (ts-fzf)	SSH peers, exit nodes, tailscale ping, Taildrop file send" \
       "ports	🔌 Listening Ports	Open ports-fzf (inspect/kill local TCP listeners)" \
       "tune-status	🛠  Kernel Tuning Status	View current TCP/UDP buffers, pacing, L4S/ECN/BBR & persistence" \
       "tune-apply	🚀 Apply Kernel Tuning	Apply reversible low-latency TCP/UDP/pacing tuning (sudo)" \
@@ -872,6 +873,7 @@ main_menu() {
         local host
         read -rp "Trace host [1.1.1.1]: " host </dev/tty
         clear; cmd_trace "${host:-1.1.1.1}"; pause ;;
+      tailscale)   command -v ts-fzf >/dev/null 2>&1 && ts-fzf || { warn "ts-fzf not found"; pause; } ;;
       ports)       command -v ports-fzf >/dev/null 2>&1 && ports-fzf || { warn "ports-fzf not found"; pause; } ;;
       tune-status) clear; tune_status; pause ;;
       tune-apply)  clear; tune_apply; pause ;;

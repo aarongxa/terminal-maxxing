@@ -234,7 +234,7 @@ t_tmux() {
     k "Alt+C"                      "Claude sessions picker (running + past, resume)"
     k "Alt+o  ·  prefix V"         "dev window: nvim left │ AI CLI (@tm_ai) right"
     k "prefix H · D · W · O"       "GitHub (gh-fzf) · Docker · Git worktrees · Listening ports"
-    k "prefix N · T · O"           "Network (net-fzf) · Local troubleshooting (sys-fzf) · Listening ports"
+    k "prefix N · T · S · O"       "Network (net-fzf) · Local sys (sys-fzf) · Tailscale (ts-fzf) · Ports"
     k "prefix B · prefix u · M"    "Homebrew (brew-fzf) · Update all (tm-update) · btop"
     k "prefix g  ·  prefix G"      "lazygit popup  ·  git-fzf actions menu"
     k "Ctrl+p"                     "paste buffer"
@@ -440,6 +440,8 @@ t_net() {
     k "  sys-fzf procs"            "top CPU/RAM process inspector & killer (A-m sort · C-x SIGTERM · A-x SIGKILL)"
     k "  sys-fzf services"         "macOS System Extensions + LaunchAgents/Daemons · Linux systemd failed/active"
     k "  sys-fzf displays | logs"  "HiDPI scaling, charger wattage & audio · crash reports & system error logs"
+    k "ts-fzf  ·  tsf · pfx S"     "Tailscale picker: Enter SSH · A-s ts-ssh · C-p ping · C-e exit node · C-f file send"
+    k "  ts-fzf status|exit|send"  "peer table · exit-node toggle (LAN safe) · Taildrop file cp/get · netcheck"
     k "ports-fzf  ·  pf · pfx O"   "listening TCP ports: open localhost, inspect PID, SIGTERM/SIGKILL"
 }
 
@@ -467,7 +469,7 @@ TOPICS=(
   "ec2|getinstances gi ec2-fzf|t_getinstances|GetInstances / ec2-fzf picker keys"
   "aws|menu cost iam guardduty ecs eks lambda rds security lookups|t_aws|Alt+a menu and aws-* lookup tools"
   "cloudflare|cf wrangler workers dns r2 kv d1 tunnels|t_cloudflare|Cloudflare zones, DNS, Workers, Pages, R2, KV, D1 & Tunnels"
-  "net|network net-fzf sys-fzf diag speed dns usb dock local|t_net|Networking (net-fzf) & local troubleshooting (sys-fzf)"
+  "net|network net-fzf sys-fzf ts-fzf tailscale diag speed dns usb dock local|t_net|Networking (net-fzf), Tailscale (ts-fzf) & local troubleshooting (sys-fzf)"
   "ssh||t_ssh|SSH by name, bastions, ssh-config-gen"
   "keys|key keymap|t_keys|SSH key matching and overrides"
   "bconn||t_bconn|shared team bastion menu"
