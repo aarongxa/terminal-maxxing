@@ -133,6 +133,7 @@ type runner struct {
 	lastWatch  time.Time
 	lastCF     time.Time
 	lastBrew   time.Time
+	lastSnap   time.Time
 	cfAcctID   string
 	brewSeen   map[string]struct{}
 
@@ -147,6 +148,7 @@ func newRunner() *runner {
 		cacheBase:  CacheBase(),
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 		pal:        palette.Load(""),
+		lastSnap:   time.Now(), // never overwrite pre-reboot snapshot on initial startup tick
 		brewSeen:   make(map[string]struct{}),
 		published:  make(map[string]string),
 	}
@@ -231,6 +233,13 @@ func (r *runner) tick(ctx context.Context, force bool) {
 		r.queueUpdate(updates, "@tm_brew_seg", seg)
 	}
 
+	// 7. Automatic tmux workspace snapshot (every 10m; toggle via @tm_autosave)
+	snapInt := envDuration("SNAPSHOT_INTERVAL", 600*time.Second)
+	if !force && tmux.GetOption("@tm_autosave") != "off" && now.Sub(r.lastSnap) >= snapInt {
+		r.lastSnap = now
+		r.runAutoSnapshot(ctx)
+	}
+
 	if len(updates) > 0 && tmux.HasServer() {
 		if err := tmux.BatchSetOptions(updates); err == nil {
 			for k, v := range updates {
@@ -245,6 +254,16 @@ func (r *runner) queueUpdate(updates map[string]string, key, val string) {
 	if prev, ok := r.published[key]; !ok || prev != val {
 		updates[key] = val
 	}
+}
+
+func (r *runner) runAutoSnapshot(ctx context.Context) {
+	script := filepath.Join(r.binDir, "tm-snapshot")
+	if _, err := os.Stat(script); err != nil {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(sctx, script, "auto").Run()
 }
 
 // ---- Claude usage (native Go HTTP + JSON) -----------------------------------

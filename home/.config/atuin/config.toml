@@ -1,0 +1,30 @@
+# ~/.config/atuin/config.toml — Context-aware SQLite shell history (terminal-maxxing).
+# Ctrl+R searches all history (press Ctrl+R again to cycle: global -> host -> session -> directory).
+# Up arrow scopes directly to commands previously run in the current directory/repo.
+
+auto_sync = false
+update_check = false
+
+search_mode = "fuzzy"
+filter_mode = "global"
+filter_mode_shell_up_key_binding = "directory"
+workspaces = true
+
+style = "compact"
+inline_height = 20
+show_preview = true
+show_help = true
+show_tabs = true
+max_preview_height = 4
+
+# Return selected command to the prompt so you can inspect/edit before running (safe for prod)
+enter_accept = false
+exit_mode = "return-original"
+
+# Redact AWS keys, GitHub/Slack/Stripe tokens, JWTs, etc. automatically
+secrets_filter = true
+
+history_filter = [
+  "^export .*(TOKEN|SECRET|PASSWORD|API_KEY|KEY)=",
+  "^AWS_SECRET_ACCESS_KEY=",
+]

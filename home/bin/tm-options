@@ -45,6 +45,7 @@ SETTINGS=(
   "jenkins_watch|on off|Jenkins auto-watch|j"
   "@tm_menu_size|large medium small|Launcher menu size (Alt+m)|L"
   "@tm_menu_style|auto fzf native|Launcher menu style (Alt+m)|S"
+  "@tm_autosave|on off|Auto-save tmux snapshots (10m)|R"
   "login_help|on off|Cheat sheet at SSH login|g"
 )
 

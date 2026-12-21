@@ -167,7 +167,7 @@ section_badge() {   # section_name → "TAG|COLOR|KEYWORDS"
     alerts)   printf 'ALERTS|%s|alerts zabbix incident.io watches brief shift handoff' "$C_RED" ;;
     code)     printf 'CODE · AI|%s|code dev nvim claude antigravity agy gemini codex ollama ai git github lazygit worktree' "$C_GRN" ;;
     sys)      printf 'SYSTEM|%s|docker ports network net tailscale ts vpn exit speedtest dns wifi ping moca usb dock hardware cpu logs homebrew brew update monitor btop macmon' "$C_PNK" ;;
-    tmux)     printf 'TMUX|%s|tmux sessions windows tree clipboard copy paste record notes sync' "$C_PUR" ;;
+    tmux)     printf 'TMUX|%s|tmux sessions sessionizer sesh zoxide snapshot restore save resurrect windows tree clipboard copy paste record notes sync' "$C_PUR" ;;
     settings) printf 'SETTINGS|%s|settings theme color colour options doctor health help setup menu' "$C_DIM" ;;
     *)        printf '%s|%s|' "$1" "$C_DIM" ;;
   esac
@@ -496,7 +496,9 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     "Update all (tm-update) pfx u" '~' "display-popup -E -w 94% -h 86% -T ' ⬆ Update all ' '~/bin/tm-update'" \
     "System monitor (btop) pfx M" '%' "display-popup -E -w 94% -h 88% -T ' 📊 btop ' 'if command -v btop >/dev/null 2>&1; then btop; else top; fi'" \
     "Apple Silicon (macmon)"     '^' "display-popup -E -w 92% -h 82% -T ' 🍎 macmon ' 'if command -v macmon >/dev/null 2>&1; then macmon; else top; fi'" ) ;;
-    tmux) TITLE="tmux · sessions · recording"; PICKS="S Y P L"; ITEMS=( \
+    tmux) TITLE="tmux · sessions · recording"; PICKS="S , _ Y P L"; ITEMS=( \
+    "Project sessionizer M-p"    ',' "display-popup -E -w 90% -h 78% -T ' ⚡ Sessionizer (tm-sesh) ' '~/bin/tm-sesh'" \
+    "Workspace snapshots"        '_' "display-popup -E -w 90% -h 75% -T ' 💾 Workspace snapshots ' '~/bin/tm-snapshot'" \
     "Sessions…"                  S   "run-shell '$self sessions $c'" \
     "Session / window tree"      t   "choose-tree -Zs" \
     "Clipboard history   M-y"    Y   "display-popup -E -w 90% -h 80% -T ' clipboard history ' \"~/bin/clip-history pick '$pane'\"" \

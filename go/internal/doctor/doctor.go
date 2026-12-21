@@ -226,7 +226,7 @@ func chkPrograms() []result {
 	}
 
 	var missing []string
-	for _, c := range []string{"bat", "fd", "delta", "starship", "aws", "kubectl", "nvim", "lazygit", "k9s", "gh", "docker", "btop", "macmon", "mtr", "agy", "gemini", "claude", "codex", "ollama", "cf", "wrangler", "cloudflared"} {
+	for _, c := range []string{"bat", "fd", "delta", "starship", "zoxide", "atuin", "aws", "kubectl", "nvim", "lazygit", "k9s", "gh", "docker", "btop", "macmon", "mtr", "agy", "gemini", "claude", "codex", "ollama", "cf", "wrangler", "cloudflared"} {
 		if _, err := exec.LookPath(c); err != nil {
 			missing = append(missing, c)
 		}
