@@ -90,7 +90,7 @@ ver_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }  #
 if [ -n "$TOOLS" ] && [ "$OS" = "Darwin" ]; then
     if command -v brew >/dev/null 2>&1; then
         brew_missing=()
-        for pkg in bash coreutils gnu-sed grep findutils util-linux neovim fzf lazygit fd git-delta tmux jq gnupg pinentry pinentry-mac bat starship lsd ripgrep awscli k9s cloudflared; do
+        for pkg in bash coreutils gnu-sed grep findutils util-linux neovim fzf lazygit fd git-delta tmux jq gnupg pinentry pinentry-mac bat starship lsd ripgrep zoxide atuin awscli k9s cloudflared; do
             brew list --formula "$pkg" >/dev/null 2>&1 || brew_missing+=("$pkg")
         done
         if [ ${#brew_missing[@]} -gt 0 ]; then
@@ -149,6 +149,16 @@ elif [ -n "$TOOLS" ]; then
             t=$(gh_latest dandavison/delta); say "Installing delta $t"
             if [ -z "$DRY" ]; then curl -fsSL "https://github.com/dandavison/delta/releases/download/$t/delta-$t-$A-unknown-linux-gnu.tar.gz" | tar -xz -C "$TMP" && install -m755 "$TMP"/delta-*/delta "$HOME/.local/bin/"; fi
         else say "delta ok"; fi
+
+        if ! command -v zoxide >/dev/null; then
+            t=$(gh_latest ajeetdsouza/zoxide); say "Installing zoxide $t"
+            if [ -z "$DRY" ]; then curl -fsSL "https://github.com/ajeetdsouza/zoxide/releases/download/$t/zoxide-${t#v}-$A-unknown-linux-musl.tar.gz" | tar -xz -C "$TMP" zoxide && install -m755 "$TMP/zoxide" "$HOME/.local/bin/"; fi
+        else say "zoxide ok"; fi
+
+        if ! command -v atuin >/dev/null; then
+            t=$(gh_latest atuinsh/atuin); say "Installing atuin $t"
+            if [ -z "$DRY" ]; then curl -fsSL "https://github.com/atuinsh/atuin/releases/download/$t/atuin-$A-unknown-linux-musl.tar.gz" | tar -xz -C "$TMP" && install -m755 "$TMP"/atuin-*/atuin "$HOME/.local/bin/"; fi
+        else say "atuin ok"; fi
 
         # tmux >= 3.4 so menus take theme colours (Debian 12 backports fallback)
         have=$(tmux -V 2>/dev/null | awk '{print $2}') || true

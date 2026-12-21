@@ -102,7 +102,7 @@ quick() {
     k "Alt+m O  ·  Alt+m T"        "Options (bar, separators, mouse, alerts…)  ·  theme picker"
     k "git-fzf  ·  pfx G · gf"     "git combos: a add+commit · A +push · s pick · i Claude msg · y sync · f fixup"
     k "Claude mods"                "blast-radius 1=Proceed 2=Cancel · /replay (r, n/p) · token-weather line"
-    k "Ctrl+R  ·  Alt+C"           "fuzzy history  ·  fuzzy cd"
+    k "Ctrl+R  ·  ↑ (Atuin)"       "context-aware SQLite shell history (Ctrl+R global/cycle · ↑ current dir; falls back to fzf)"
     k "nvim  ·  Space (wait)"      "editor  ·  menu of every command"
     n "More: myhelp <topic>  —  $(topic_names)"
 }
@@ -214,6 +214,8 @@ t_theme() {
 t_tmux() {
     h "tmux  (prefix = Ctrl+b)"
     k "Alt+m  ·  prefix m"         "searchable fzf launcher menu (falls back to native menu on small windows; C-k native)"
+    k "Alt+p  ·  tm-sesh (tms)"    "frecency project sessionizer: tmux sessions (MRU) + worktrees + zoxide + git repos"
+    k "prefix C-s / C-r"           "save / restore tmux workspace snapshot (tm-snapshot; auto-saves every 10m)"
     k "Alt+i  /  prefix I"         "EC2 picker popup (running / all states)"
     k "Alt+a"                      "AWS menu popup — every aws-* lookup (myhelp aws)"
     k "prefix h"                   "this guide in a popup"

@@ -6,6 +6,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NET="$REPO_ROOT/home/bin/net-fzf"
 SYS="$REPO_ROOT/home/bin/sys-fzf"
 TS="$REPO_ROOT/home/bin/ts-fzf"
+SESH="$REPO_ROOT/home/bin/tm-sesh"
+SNAP="$REPO_ROOT/home/bin/tm-snapshot"
 PASS=0
 FAIL=0
 
@@ -18,11 +20,11 @@ assert_contains() {
 }
 
 echo "==> 1. Shell syntax checks (Bash & Zsh)"
-for f in "$NET" "$SYS" "$TS" "$REPO_ROOT/home/bin/tmux-menu" "$REPO_ROOT/home/bin/tm-options" "$REPO_ROOT/home/bin/myhelp" "$REPO_ROOT/home/bin/tm-doctor" "$REPO_ROOT/home/.bashrc"; do
+for f in "$NET" "$SYS" "$TS" "$SESH" "$SNAP" "$REPO_ROOT/home/bin/tmux-menu" "$REPO_ROOT/home/bin/tm-options" "$REPO_ROOT/home/bin/myhelp" "$REPO_ROOT/home/bin/tm-doctor" "$REPO_ROOT/home/.bashrc" "$REPO_ROOT/install.sh"; do
   if bash -n "$f"; then pass "bash -n ${f#$REPO_ROOT/}"; else fail "bash -n ${f#$REPO_ROOT/}"; fi
 done
 if [[ -x /bin/bash ]]; then
-  for f in "$NET" "$SYS" "$TS" "$REPO_ROOT/home/bin/tmux-menu"; do
+  for f in "$NET" "$SYS" "$TS" "$SESH" "$SNAP" "$REPO_ROOT/home/bin/tmux-menu"; do
     if /bin/bash -n "$f"; then pass "/bin/bash (3.2) -n ${f#$REPO_ROOT/}"; else fail "/bin/bash -n ${f#$REPO_ROOT/}"; fi
   done
 fi
@@ -158,6 +160,59 @@ echo "==> 3. Help & CLI argument handling"
 assert_contains "net-fzf -h" "$("$NET" -h)" "net-fzf status"
 assert_contains "sys-fzf -h" "$("$SYS" -h)" "sys-fzf summary"
 assert_contains "ts-fzf -h" "$("$TS" -h)" "ts-fzf status"
+assert_contains "tm-sesh -h" "$("$SESH" -h)" "tm-sesh"
+assert_contains "tm-snapshot -h" "$("$SNAP" -h)" "tm-snapshot save"
+
+echo "==> 3c. Atuin config, tm-sesh discovery & tm-snapshot save/reboot/restore"
+python3 - "$REPO_ROOT/home/.config/atuin/config.toml" <<'PY'
+import sys, tomllib
+cfg = tomllib.load(open(sys.argv[1], "rb"))
+assert cfg["filter_mode_shell_up_key_binding"] == "directory"
+assert cfg["secrets_filter"] is True
+assert cfg["enter_accept"] is False
+PY
+pass "atuin config.toml valid TOML with directory-up, secrets_filter, safe enter_accept"
+
+out=$(TM_SESH_ROOTS="$REPO_ROOT/.." "$SESH" -l repos)
+assert_contains "tm-sesh -l repos finds terminal-maxxing repo" "$out" "terminal-maxxing"
+
+if command -v tmux >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+  snap_sock="tm-snap-regtest-$$"
+  snap_dir=$(mktemp -d)
+  mock_t=$(mktemp -d)
+  tmux_bin=$(command -v tmux)
+  printf '#!/usr/bin/env bash\nexec "%s" -L "%s" "$@"\n' "$tmux_bin" "$snap_sock" > "$mock_t/tmux"
+  chmod +x "$mock_t/tmux"
+
+  # Build a 2-session, 3-window, 4-pane workspace
+  "$tmux_bin" -L "$snap_sock" -f /dev/null new-session -d -s alpha -n code -c "$REPO_ROOT" 'sleep 30'
+  "$tmux_bin" -L "$snap_sock" split-window -h -t alpha:code -c /tmp 'sleep 30'
+  "$tmux_bin" -L "$snap_sock" new-window -t alpha -n logs -c /tmp 'sleep 30'
+  "$tmux_bin" -L "$snap_sock" new-session -d -s beta -n shell -c "$REPO_ROOT" 'sleep 30'
+
+  out=$(TMUX="" PATH="$mock_t:$PATH" TM_SNAPSHOT_DIR="$snap_dir" "$SNAP" save test-snap)
+  assert_contains "tm-snapshot save reports 2 sessions, 3 windows, 4 panes" "$out" "2 session(s), 3 window(s), 4 pane(s)"
+  if [[ -L "$snap_dir/latest.json" ]]; then pass "tm-snapshot creates latest.json symlink"; else fail "tm-snapshot missing latest.json"; fi
+
+  # Simulate full machine reboot by killing tmux server
+  "$tmux_bin" -L "$snap_sock" kill-server 2>/dev/null || true
+
+  # Verify reboot-safe autosave does NOT clobber rich latest.json with an empty 1-pane shell
+  "$tmux_bin" -L "$snap_sock" -f /dev/null new-session -d -s tempboot -c "$HOME" 'sleep 30'
+  TMUX="" PATH="$mock_t:$PATH" TM_SNAPSHOT_DIR="$snap_dir" "$SNAP" auto
+  saved_s=$(jq -r '.counts.sessions' "$snap_dir/latest.json")
+  if [[ "$saved_s" == "2" ]]; then pass "tm-snapshot auto preserves pre-reboot snapshot"; else fail "tm-snapshot auto clobbered latest.json (sessions=$saved_s)"; fi
+  "$tmux_bin" -L "$snap_sock" kill-server 2>/dev/null || true
+
+  # Restore full workspace from scratch
+  out=$(TMUX="" PATH="$mock_t:$PATH" TM_SNAPSHOT_DIR="$snap_dir" "$SNAP" restore)
+  assert_contains "tm-snapshot restore recreates both sessions" "$out" "+2 session(s) created"
+  restored_panes=$("$tmux_bin" -L "$snap_sock" list-panes -a 2>/dev/null | wc -l | tr -d ' ')
+  if [[ "$restored_panes" == "4" ]]; then pass "tm-snapshot restore recreated all 4 panes & layouts"; else fail "tm-snapshot restored $restored_panes panes (expected 4)"; fi
+
+  "$tmux_bin" -L "$snap_sock" kill-server 2>/dev/null || true
+  rm -rf "$snap_dir" "$mock_t"
+fi
 
 echo "==> 3b. Tailscale ts-fzf tests (mocked CLI)"
 MOCK_TS=$(mktemp)

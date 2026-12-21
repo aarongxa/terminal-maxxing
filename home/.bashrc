@@ -177,6 +177,8 @@ alias pf='ports-fzf'        # Listening TCP ports & process killer (prefix O)
 alias netf='net-fzf'        # Network diagnostics, speedtest, DNS GeoDNS, sockets & tuning (prefix N)
 alias sysf='sys-fzf'        # Local hardware, USB/docks, processes, services & logs (prefix T)
 alias tsf='ts-fzf'          # Tailscale peer SSH, exit nodes, ping & Taildrop file send (prefix S)
+alias tms='tm-sesh'         # Zoxide + frecency tmux project sessionizer (Alt+p)
+alias tmsnap='tm-snapshot'  # Reboot-proof tmux workspace snapshot / restore (prefix C-s / C-r)
 alias olf='ollama-fzf'      # Local Ollama models picker
 alias brf='brew-fzf'        # macOS Homebrew outdated / services / packages (prefix B)
 alias aia='ai-agents'       # Unified AI agents overview (prefix U)
@@ -216,6 +218,8 @@ export FZF_CTRL_T_OPTS="--preview 'bat --color=always --style=numbers --line-ran
 # Ctrl+R fuzzy history, Alt+C fuzzy cd. (Ctrl+T is taken by tmux's SSH prompt;
 # use 'nvim **<Tab>' for fuzzy file completion instead.)
 command -v fzf >/dev/null 2>&1 && __tm_init fzf fzf --bash   # needs fzf >= 0.48
+command -v zoxide >/dev/null 2>&1 && __tm_init zoxide zoxide init bash
+command -v atuin >/dev/null 2>&1 && __tm_init atuin atuin init bash --disable-up-arrow
 
 # Antigravity CLI (agy) & Gemini CLI (default: Gemini 4 Neon High)
 export AGY_MODEL="${AGY_MODEL:-gemini-4-neon-high}"
@@ -261,6 +265,8 @@ complete -W "zones dns workers pages r2 kv d1 tunnels dev deploy whoami menu -l"
 complete -W "status speed interfaces dns ping trace sockets tune menu -l --offline --parallel --skip-power" net-fzf netf
 complete -W "summary usb procs services displays logs menu -l" sys-fzf sysf
 complete -W "peers status exit ping send receive netcheck -l" ts-fzf tsf
+complete -W "-l sessions zoxide repos" tm-sesh tms
+complete -W "save restore list auto -l" tm-snapshot tmsnap
 complete -W "prs actions issues repos menu -l" gh-fzf ghf
 complete -W "containers compose images volumes menu -l" docker-fzf dkf
 complete -W "outdated services installed menu -l" brew-fzf brf

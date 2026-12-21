@@ -1,0 +1,290 @@
+#!/usr/bin/env bash
+# tm-sesh — Zoxide + frecency tmux project sessionizer (sesh / tmux-sessionizer style).
+#
+#   tm-sesh                 interactive fzf picker: live tmux sessions (MRU) + git worktrees + zoxide + repos
+#   tm-sesh <path|name>     jump to or create a tmux session for <path|name> directly
+#   tm-sesh -l [filter]     plain list (filter: all|sessions|zoxide|repos) and exit
+#
+# Keys (in picker):
+#   Enter switch/create session · A-d open with nvim│AI dev layout (tmux-dev)
+#   C-x kill tmux session (y/N) · C-r rename tmux session · C-u refresh
+#   A-0 All · A-1 Sessions · A-2 Zoxide · A-3 Repos · Esc quit
+#
+# Env: TM_SESH_ROOTS (colon-separated git search dirs; default "$HOME:$HOME/projects:$HOME/dev:$HOME/code:$HOME/src")
+set -u
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_PNK=$'\e[38;2;255;121;198m'
+C_CYN=$'\e[38;2;139;233;253m' C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+[[ -t 1 ]] || { C_RED="" C_GRN="" C_YEL="" C_ORG="" C_PUR="" C_PNK="" C_CYN="" C_DIM="" C_BOLD="" C_OFF=""; }
+
+TM_SESH_ROOTS="${TM_SESH_ROOTS:-$HOME:$HOME/projects:$HOME/dev:$HOME/code:$HOME/src}"
+
+fz() { fzf --reverse --tiebreak=index --ansi --color "$FZF_COLORS" "$@"; }
+
+sanitize_session() {
+  # tmux dislikes dots and colons in session names
+  local raw=$1
+  raw=${raw%/}
+  raw=$(basename "$raw")
+  printf '%s' "$raw" | tr '.:/ ' '____' | sed 's/^_*\([^_].*\)_*$/\1/'
+}
+
+shorten_path() {
+  local p=$1
+  printf '%s' "${p/#$HOME/\~}"
+}
+
+is_hidden_session() {
+  case "$1" in
+    claude-*|agy-*|gemini-*|codex-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Emit tab-separated rows:
+# 1=kind (session|worktree|zoxide|repo)  2=target (session_name or abs_path)  3=label  4=display
+collect_rows() {
+  local filt="${1:-all}"
+  local cur_sess=""
+  [[ -n "${TMUX:-}" ]] && cur_sess=$(tmux display-message -p '#S' 2>/dev/null || true)
+
+  local seen_file
+  seen_file=$(mktemp "${TMPDIR:-/tmp}/tm-sesh-seen.XXXXXX")
+  trap 'rm -f "$seen_file"' RETURN
+
+  mark_seen() {
+    local key=$1
+    grep -Fxq -- "$key" "$seen_file" 2>/dev/null && return 1
+    printf '%s\n' "$key" >> "$seen_file"
+    return 0
+  }
+
+  # 1. Live tmux sessions (sorted by last attached descending)
+  if [[ "$filt" == all || "$filt" == sessions ]] && command -v tmux >/dev/null 2>&1; then
+    local act name wins att spath mark col disp
+    while IFS=$'\t' read -r act name wins att spath; do
+      [[ -n "$name" ]] || continue
+      is_hidden_session "$name" && continue
+      mark_seen "sess:$name" || continue
+      [[ -n "$spath" ]] && mark_seen "path:$spath" >/dev/null 2>&1 || true
+      mark="●"; col="$C_GRN"
+      [[ "$name" == "$cur_sess" ]] && { mark="★"; col="$C_YEL"; }
+      disp=$(printf '%s%s%-9s%s %s│%s %s%-24.24s%s %s(%s win)  %s%s' \
+        "$C_BOLD" "$col" "$mark SESSION" "$C_OFF" \
+        "$C_DIM" "$C_OFF" \
+        "$C_BOLD" "$name" "$C_OFF" \
+        "$C_DIM" "$wins" "$(shorten_path "$spath")" "$C_OFF")
+      printf 'session\t%s\t%s\t%s\n' "$name" "$name" "$disp"
+    done < <(tmux list-sessions -F $'#{session_last_attached}\t#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_path}' 2>/dev/null | sort -t$'\t' -k1,1nr)
+  fi
+
+  # 2. Git worktrees of current directory (if inside a git repo)
+  if [[ "$filt" == all || "$filt" == repos ]] && command -v git >/dev/null 2>&1; then
+    local wt_path wt_branch
+    if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      while read -r wt_path _ wt_branch; do
+        [[ -d "$wt_path" ]] || continue
+        mark_seen "path:$wt_path" || continue
+        wt_branch=${wt_branch#[}; wt_branch=${wt_branch%]}
+        local lbl
+        lbl=$(basename "$wt_path")
+        local disp
+        disp=$(printf '%s%s%-9s%s %s│%s %s%-24.24s%s %s%-16.16s %s%s' \
+          "$C_BOLD" "$C_PUR" "🌿 WORKTR" "$C_OFF" \
+          "$C_DIM" "$C_OFF" \
+          "$C_CYN" "$lbl" "$C_OFF" \
+          "$C_DIM" "${wt_branch:-detached}" "$(shorten_path "$wt_path")" "$C_OFF")
+        printf 'worktree\t%s\t%s\t%s\n' "$wt_path" "$lbl" "$disp"
+      done < <(git worktree list 2>/dev/null | tail -n +2)
+    fi
+  fi
+
+  # 3. Zoxide frecency directories
+  if [[ "$filt" == all || "$filt" == zoxide ]] && command -v zoxide >/dev/null 2>&1; then
+    local zdir lbl disp
+    while IFS= read -r zdir; do
+      [[ -d "$zdir" ]] || continue
+      mark_seen "path:$zdir" || continue
+      lbl=$(basename "$zdir")
+      disp=$(printf '%s%s%-9s%s %s│%s %s%-24.24s%s %s%s%s' \
+        "$C_BOLD" "$C_CYN" "⚡ ZOXIDE" "$C_OFF" \
+        "$C_DIM" "$C_OFF" \
+        "$C_CYN" "$lbl" "$C_OFF" \
+        "$C_DIM" "$(shorten_path "$zdir")" "$C_OFF")
+      printf 'zoxide\t%s\t%s\t%s\n' "$zdir" "$lbl" "$disp"
+    done < <(zoxide query -l 2>/dev/null | head -n 60)
+  fi
+
+  # 4. Local Git repositories across TM_SESH_ROOTS
+  if [[ "$filt" == all || "$filt" == repos ]]; then
+    local IFS_SAVE=$IFS
+    local roots=()
+    IFS=':' read -r -a roots <<<"$TM_SESH_ROOTS"
+    IFS=$IFS_SAVE
+    local r gdir repo lbl disp
+    for r in "${roots[@]}"; do
+      [[ -d "$r" ]] || continue
+      if command -v fd >/dev/null 2>&1; then
+        while IFS= read -r gdir; do
+          repo=$(dirname "$gdir")
+          [[ -d "$repo" ]] || continue
+          mark_seen "path:$repo" || continue
+          lbl=$(basename "$repo")
+          disp=$(printf '%s%s%-9s%s %s│%s %s%-24.24s%s %s%s%s' \
+            "$C_BOLD" "$C_ORG" "📁 REPO" "$C_OFF" \
+            "$C_DIM" "$C_OFF" \
+            "$C_CYN" "$lbl" "$C_OFF" \
+            "$C_DIM" "$(shorten_path "$repo")" "$C_OFF")
+          printf 'repo\t%s\t%s\t%s\n' "$repo" "$lbl" "$disp"
+        done < <(fd --hidden --no-ignore --type d --max-depth 3 '^\.git$' "$r" 2>/dev/null | head -n 80)
+      else
+        while IFS= read -r gdir; do
+          repo=$(dirname "$gdir")
+          [[ -d "$repo" ]] || continue
+          mark_seen "path:$repo" || continue
+          lbl=$(basename "$repo")
+          disp=$(printf '%s%s%-9s%s %s│%s %s%-24.24s%s %s%s%s' \
+            "$C_BOLD" "$C_ORG" "📁 REPO" "$C_OFF" \
+            "$C_DIM" "$C_OFF" \
+            "$C_CYN" "$lbl" "$C_OFF" \
+            "$C_DIM" "$(shorten_path "$repo")" "$C_OFF")
+          printf 'repo\t%s\t%s\t%s\n' "$repo" "$lbl" "$disp"
+        done < <(find "$r" -maxdepth 3 -name .git -type d 2>/dev/null | head -n 80)
+      fi
+    done
+  fi
+}
+
+preview_item() {
+  local kind=$1 target=$2
+  if [[ "$kind" == session ]]; then
+    echo "${C_BOLD}${C_GRN}tmux session: ${target}${C_OFF}"
+    echo
+    tmux list-windows -t "=$target" -F '  #{window_index}: #{window_name} #{?window_active,●,}  (#{pane_current_command} · #{pane_current_path})' 2>/dev/null
+    echo
+    echo "${C_DIM}--- Active pane preview ---${C_OFF}"
+    tmux capture-pane -ep -t "=$target" -S -20 2>/dev/null | tail -n 18
+  else
+    echo "${C_BOLD}${C_CYN}$(shorten_path "$target")${C_OFF}"
+    echo
+    if [[ -d "$target/.git" || -f "$target/.git" ]] && command -v git >/dev/null 2>&1; then
+      local br
+      br=$(git -C "$target" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
+      echo "${C_PUR}branch:${C_OFF} ${C_BOLD}${br}${C_OFF}"
+      git -C "$target" status -sb 2>/dev/null | head -n 10
+      echo
+      echo "${C_DIM}--- Recent commits ---${C_OFF}"
+      git -C "$target" log -n 6 --oneline --color=always 2>/dev/null
+      echo
+    fi
+    echo "${C_DIM}--- Files ---${C_OFF}"
+    if command -v lsd >/dev/null 2>&1; then
+      lsd --color=always --group-directories-first "$target" 2>/dev/null | head -n 18
+    else
+      ls -la "$target" 2>/dev/null | head -n 18
+    fi
+  fi
+}
+
+switch_or_create() {
+  local kind=$1 target=$2 dev_mode=${3:-0}
+  local sname dir
+  if [[ "$kind" == session ]]; then
+    sname="$target"
+  else
+    dir="$target"
+    [[ -d "$dir" ]] || { echo "tm-sesh: directory not found: $dir" >&2; return 1; }
+    command -v zoxide >/dev/null 2>&1 && zoxide add "$dir" 2>/dev/null || true
+    sname=$(sanitize_session "$dir")
+    [[ -n "$sname" ]] || sname="work"
+    if ! tmux has-session -t "=$sname" 2>/dev/null; then
+      if (( dev_mode )) && command -v tmux-dev >/dev/null 2>&1; then
+        tmux new-session -d -s "$sname" -c "$dir"
+        tmux send-keys -t "=$sname" "tmux-dev" Enter
+      else
+        tmux new-session -d -s "$sname" -c "$dir"
+      fi
+    fi
+  fi
+
+  if [[ -n "${TMUX:-}" ]]; then
+    tmux switch-client -t "=$sname"
+  else
+    tmux attach-session -t "=$sname"
+  fi
+}
+
+pick_session() {
+  local fzf_args=(
+    -d $'\t'
+    --with-nth 4
+    --nth '1,2,3,4'
+    --prompt ' ⚡ sesh ❯ '
+    --pointer '▸'
+    --gutter ' '
+    --info=inline-right
+    --header $'Enter switch/create · A-d nvim│AI dev · C-x kill · C-r rename\nA-0:All  A-1:Sessions  A-2:Zoxide  A-3:Repos'
+    --expect 'alt-d,ctrl-x,ctrl-r'
+    --preview "'$self' --_preview {1} {2}"
+    --preview-window 'right,52%,border-left,wrap'
+    --bind "ctrl-u:reload('$self' --_rows all)"
+    --bind "alt-0:change-prompt( ⚡ sesh ❯ )+reload('$self' --_rows all)"
+    --bind "alt-1:change-prompt( ⚡ sessions ❯ )+reload('$self' --_rows sessions)"
+    --bind "alt-2:change-prompt( ⚡ zoxide ❯ )+reload('$self' --_rows zoxide)"
+    --bind "alt-3:change-prompt( ⚡ repos ❯ )+reload('$self' --_rows repos)"
+  )
+  local fh
+  fh=$(fzf --help 2>/dev/null || true)
+  grep -q -- '--highlight-line' <<<"$fh" && fzf_args+=(--highlight-line)
+  grep -q -- '--separator='     <<<"$fh" && fzf_args+=(--separator='─')
+
+  while true; do
+    local out key row kind target label
+    out=$(collect_rows all | fz "${fzf_args[@]}") || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r kind target label _ <<<"$row"
+    case "$key" in
+      ctrl-x)
+        if [[ "$kind" == session ]]; then
+          read -rp "Kill tmux session '${target}'? [y/N] " yn </dev/tty
+          [[ $yn =~ ^[Yy]$ ]] && tmux kill-session -t "=$target" 2>/dev/null || true
+        fi ;;
+      ctrl-r)
+        if [[ "$kind" == session ]]; then
+          read -rp "Rename session '${target}' to: " newname </dev/tty
+          [[ -n "$newname" ]] && tmux rename-session -t "=$target" "$newname" 2>/dev/null || true
+        fi ;;
+      alt-d)
+        switch_or_create "$kind" "$target" 1
+        return 0 ;;
+      *)
+        switch_or_create "$kind" "$target" 0
+        return 0 ;;
+    esac
+  done
+}
+
+case "${1:-}" in
+  -h|--help)   sed -n '2,13p' "$self" | sed 's/^# \{0,1\}//' ;;
+  -l|--list)   collect_rows "${2:-all}" | cut -f4 ;;
+  --_rows)     collect_rows "${2:-all}" ;;
+  --_preview)  preview_item "${2:-}" "${3:-}" ;;
+  "")          pick_session ;;
+  *)
+    if [[ -d "$1" ]]; then
+      switch_or_create repo "$(cd "$1" && pwd)" 0
+    elif tmux has-session -t "=$1" 2>/dev/null; then
+      switch_or_create session "$1" 0
+    elif command -v zoxide >/dev/null 2>&1 && zmatch=$(zoxide query "$1" 2>/dev/null); then
+      switch_or_create zoxide "$zmatch" 0
+    else
+      echo "tm-sesh: no matching session or directory for '$1'" >&2
+      exit 1
+    fi ;;
+esac

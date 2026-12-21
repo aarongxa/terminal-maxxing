@@ -35,6 +35,8 @@ alias pf='ports-fzf'
 alias netf='net-fzf'
 alias sysf='sys-fzf'
 alias tsf='ts-fzf'
+alias tms='tm-sesh'
+alias tmsnap='tm-snapshot'
 alias olf='ollama-fzf'
 alias brf='brew-fzf'
 alias aia='ai-agents'
@@ -223,6 +225,9 @@ export FZF_CTRL_T_OPTS="--preview 'bat --color=always --style=numbers --line-ran
 
 # fzf Zsh keybindings + completion (needs fzf >= 0.48)
 command -v fzf >/dev/null 2>&1 && __tm_init_zsh fzf fzf --zsh
+# zoxide smart frecency cd (`z`, `zi`) & Atuin SQLite context-aware history (overrides Ctrl+R when installed)
+command -v zoxide >/dev/null 2>&1 && __tm_init_zsh zoxide zoxide init zsh
+command -v atuin >/dev/null 2>&1 && __tm_init_zsh atuin atuin init zsh
 
 # KUBECONFIG from ~/.kubes/*.kubeconfig (if directory exists)
 if [[ -d "$HOME/.kubes" ]]; then
@@ -252,6 +257,10 @@ if whence -w compdef >/dev/null 2>&1 || autoload -Uz compinit; then
         [sysf]="summary usb procs services displays logs menu -l"
         [ts-fzf]="peers status exit ping send receive netcheck -l"
         [tsf]="peers status exit ping send receive netcheck -l"
+        [tm-sesh]="-l sessions zoxide repos"
+        [tms]="-l sessions zoxide repos"
+        [tm-snapshot]="save restore list auto -l"
+        [tmsnap]="save restore list auto -l"
         [gh-fzf]="prs actions issues repos menu -l"
         [ghf]="prs actions issues repos menu -l"
         [docker-fzf]="containers compose images volumes menu -l"

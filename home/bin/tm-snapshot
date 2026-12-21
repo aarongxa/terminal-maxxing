@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# tm-snapshot — reboot-proof tmux workspace snapshot & restore (zero external plugins).
+#
+#   tm-snapshot                  interactive fzf snapshot browser (Enter restore · C-s save now · C-x delete)
+#   tm-snapshot save [LABEL]     save all tmux sessions, windows, split layouts, cwds & nvim panes
+#   tm-snapshot restore [FILE]   restore saved workspace (default: latest; additive — keeps existing sessions)
+#   tm-snapshot list | -l        list saved snapshots and exit
+#   tm-snapshot auto             safe periodic autosave (called every 10m by tm-core daemon; skips empty post-boot server)
+#
+# Storage: ~/.local/share/terminal-maxxing/snapshots/ (keeps last 15 snapshots; env: TM_SNAPSHOT_DIR, TM_SNAPSHOT_KEEP)
+set -u
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+SNAP_DIR="${TM_SNAPSHOT_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/terminal-maxxing/snapshots}"
+SNAP_KEEP="${TM_SNAPSHOT_KEEP:-15}"
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_CYN=$'\e[38;2;139;233;253m' C_PUR=$'\e[38;2;189;147;249m' C_DIM=$'\e[38;2;98;114;164m'
+C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+[[ -t 1 ]] || { C_RED="" C_GRN="" C_YEL="" C_CYN="" C_PUR="" C_DIM="" C_BOLD="" C_OFF=""; }
+
+die()   { echo "tm-snapshot: $*" >&2; exit 1; }
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { [[ -t 0 ]] && read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+notify(){
+  if [[ -n "${TMUX:-}" ]]; then tmux display-message "$1" 2>/dev/null || true; fi
+  printf '%s\n' "$1"
+}
+
+need_deps() {
+  command -v tmux >/dev/null 2>&1 || die "tmux not installed"
+  command -v jq   >/dev/null 2>&1 || die "jq not installed"
+}
+
+is_hidden_session() {
+  case "$1" in
+    claude-*|agy-*|gemini-*|codex-*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Build snapshot JSON from live tmux server onto stdout
+capture_json() {
+  local label="${1:-manual}"
+  tmux has-session 2>/dev/null || return 1
+
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/tm-snap.XXXXXX")
+  trap 'rm -rf "$tmp"' RETURN
+
+  tmux list-sessions -F $'#{session_name}\t#{session_path}' 2>/dev/null > "$tmp/sessions.tsv"
+  tmux list-windows -a -F $'#{session_name}\t#{window_index}\t#{window_name}\t#{window_layout}\t#{window_active}' 2>/dev/null > "$tmp/windows.tsv"
+  tmux list-panes -a -F $'#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_active}' 2>/dev/null > "$tmp/panes.tsv"
+
+  python3 - "$tmp" "$label" <<'PY'
+import datetime, json, os, sys
+
+tmp, label = sys.argv[1], sys.argv[2]
+hidden_prefixes = ("claude-", "agy-", "gemini-", "codex-")
+
+def is_hidden(s):
+    return s.startswith(hidden_prefixes)
+
+sessions = {}
+session_order = []
+with open(os.path.join(tmp, "sessions.tsv")) as f:
+    for line in f:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 2: continue
+        name, path = parts[0], parts[1]
+        if is_hidden(name): continue
+        session_order.append(name)
+        sessions[name] = {"name": name, "path": path, "windows": []}
+
+win_map = {}
+with open(os.path.join(tmp, "windows.tsv")) as f:
+    for line in f:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 5: continue
+        sname, widx, wname, wlayout, wact = parts[0], int(parts[1]), parts[2], parts[3], parts[4] == "1"
+        if sname not in sessions: continue
+        wobj = {"index": widx, "name": wname, "layout": wlayout, "active": wact, "panes": []}
+        sessions[sname]["windows"].append(wobj)
+        win_map[(sname, widx)] = wobj
+
+with open(os.path.join(tmp, "panes.tsv")) as f:
+    for line in f:
+        parts = line.rstrip("\n").split("\t")
+        if len(parts) < 6: continue
+        sname, widx, pidx, ppath, pcmd, pact = parts[0], int(parts[1]), int(parts[2]), parts[3], parts[4], parts[5] == "1"
+        wobj = win_map.get((sname, widx))
+        if wobj is None: continue
+        wobj["panes"].append({"index": pidx, "path": ppath, "cmd": pcmd, "active": pact})
+
+sess_list = [sessions[s] for s in session_order if sessions[s]["windows"]]
+total_wins = sum(len(s["windows"]) for s in sess_list)
+total_panes = sum(len(w["panes"]) for s in sess_list for w in s["windows"])
+
+doc = {
+    "version": 1,
+    "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "label": label,
+    "host": os.uname().nodename,
+    "counts": {"sessions": len(sess_list), "windows": total_wins, "panes": total_panes},
+    "sessions": sess_list,
+}
+print(json.dumps(doc, indent=2))
+PY
+}
+
+prune_snapshots() {
+  local files=() f
+  while IFS= read -r f; do [[ -n "$f" ]] && files+=("$f"); done < <(find "$SNAP_DIR" -maxdepth 1 -type f -name '*.json' ! -name 'latest.json' 2>/dev/null | sort -r)
+  local i
+  for ((i = SNAP_KEEP; i < ${#files[@]}; i++)); do
+    rm -f "${files[i]}"
+  done
+}
+
+cmd_save() {
+  need_deps
+  local label="${1:-manual}" quiet="${2:-0}"
+  mkdir -p "$SNAP_DIR"
+  local ts file json
+  ts=$(date +%Y-%m-%d_%H%M%S)
+  file="$SNAP_DIR/${ts}.json"
+  json=$(capture_json "$label") || { (( quiet )) && return 0; die "no tmux server running"; }
+
+  local ns nw np
+  ns=$(jq -r '.counts.sessions' <<<"$json")
+  nw=$(jq -r '.counts.windows'  <<<"$json")
+  np=$(jq -r '.counts.panes'    <<<"$json")
+  if (( ns == 0 )); then
+    (( quiet )) && return 0
+    die "no non-hidden sessions to save"
+  fi
+
+  # Reboot safety for autosave: never overwrite a rich latest.json with a trivial 1-window default shell
+  if [[ "$label" == auto && -f "$SNAP_DIR/latest.json" ]]; then
+    local prev_w prev_p
+    prev_w=$(jq -r '.counts.windows // 0' "$SNAP_DIR/latest.json" 2>/dev/null || echo 0)
+    prev_p=$(jq -r '.counts.panes // 0'   "$SNAP_DIR/latest.json" 2>/dev/null || echo 0)
+    if (( ns == 1 && nw == 1 && np == 1 && (prev_w > 1 || prev_p > 1) )); then
+      return 0
+    fi
+    # Skip writing a duplicate autosave if layout/paths/sessions are identical to latest.json
+    local cur_sig prev_sig
+    cur_sig=$(jq -c '.sessions' <<<"$json" 2>/dev/null || true)
+    prev_sig=$(jq -c '.sessions' "$SNAP_DIR/latest.json" 2>/dev/null || true)
+    [[ -n "$cur_sig" && "$cur_sig" == "$prev_sig" ]] && return 0
+  fi
+
+  printf '%s\n' "$json" > "${file}.tmp" && mv -f "${file}.tmp" "$file"
+  ln -sf "$(basename "$file")" "$SNAP_DIR/latest.json"
+  prune_snapshots
+
+  if (( ! quiet )); then
+    notify "💾 Saved tmux snapshot: ${ns} session(s), ${nw} window(s), ${np} pane(s) → $(basename "$file")"
+  fi
+}
+
+cmd_restore() {
+  need_deps
+  local target="${1:-$SNAP_DIR/latest.json}"
+  [[ "$target" == latest ]] && target="$SNAP_DIR/latest.json"
+  [[ -r "$target" ]] || die "snapshot not found: $target (run 'tm-snapshot save' first)"
+
+  local created=0 skipped=0
+  local s_count s_idx
+  s_count=$(jq -r '.sessions | length' "$target")
+  (( s_count > 0 )) || die "snapshot contains 0 sessions"
+
+  for ((s_idx = 0; s_idx < s_count; s_idx++)); do
+    local sname
+    sname=$(jq -r ".sessions[$s_idx].name" "$target")
+    if tmux has-session -t "=$sname" 2>/dev/null; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+
+    local w_count w_idx active_win=""
+    w_count=$(jq -r ".sessions[$s_idx].windows | length" "$target")
+    for ((w_idx = 0; w_idx < w_count; w_idx++)); do
+      local wname wlayout wact p_count p_idx first_path
+      wname=$(jq -r ".sessions[$s_idx].windows[$w_idx].name" "$target")
+      wlayout=$(jq -r ".sessions[$s_idx].windows[$w_idx].layout" "$target")
+      wact=$(jq -r ".sessions[$s_idx].windows[$w_idx].active" "$target")
+      p_count=$(jq -r ".sessions[$s_idx].windows[$w_idx].panes | length" "$target")
+      first_path=$(jq -r ".sessions[$s_idx].windows[$w_idx].panes[0].path // \"\"" "$target")
+      [[ -d "$first_path" ]] || first_path="$HOME"
+
+      local win_target
+      if (( w_idx == 0 )); then
+        win_target=$(tmux new-session -d -P -F '#{session_name}:#{window_index}' -s "$sname" -n "$wname" -c "$first_path")
+      else
+        win_target=$(tmux new-window -d -P -F '#{session_name}:#{window_index}' -t "=$sname" -n "$wname" -c "$first_path")
+      fi
+      [[ "$wact" == true ]] && active_win="$win_target"
+
+      # Reopen additional split panes in their saved directories
+      local pane_ids=()
+      pane_ids+=("$(tmux list-panes -t "$win_target" -F '#{pane_id}' | head -n 1)")
+      for ((p_idx = 1; p_idx < p_count; p_idx++)); do
+        local ppath pid
+        ppath=$(jq -r ".sessions[$s_idx].windows[$w_idx].panes[$p_idx].path // \"\"" "$target")
+        [[ -d "$ppath" ]] || ppath="$HOME"
+        pid=$(tmux split-window -d -P -F '#{pane_id}' -t "$win_target" -c "$ppath")
+        pane_ids+=("$pid")
+      done
+
+      # Apply exact saved split geometry/layout
+      if (( p_count > 1 )) && [[ -n "$wlayout" ]]; then
+        tmux select-layout -t "$win_target" "$wlayout" 2>/dev/null || true
+      fi
+
+      # Restore nvim panes safely & focus active pane
+      local active_pane=""
+      for ((p_idx = 0; p_idx < p_count; p_idx++)); do
+        local pcmd pact pid
+        pcmd=$(jq -r ".sessions[$s_idx].windows[$w_idx].panes[$p_idx].cmd // \"\"" "$target")
+        pact=$(jq -r ".sessions[$s_idx].windows[$w_idx].panes[$p_idx].active" "$target")
+        pid="${pane_ids[$p_idx]:-}"
+        [[ -n "$pid" ]] || continue
+        if [[ "$pcmd" == nvim ]] && command -v nvim >/dev/null 2>&1; then
+          tmux send-keys -t "$pid" "nvim" Enter
+        fi
+        [[ "$pact" == true ]] && active_pane="$pid"
+      done
+      [[ -n "$active_pane" ]] && tmux select-pane -t "$active_pane" 2>/dev/null || true
+    done
+
+    [[ -n "$active_win" ]] && tmux select-window -t "$active_win" 2>/dev/null || true
+    created=$((created + 1))
+  done
+
+  notify "♻ Restored tmux snapshot ($(basename "$(readlink -f "$target" 2>/dev/null || echo "$target")")): +${created} session(s) created, ${skipped} already open"
+}
+
+snap_rows() {
+  mkdir -p "$SNAP_DIR"
+  local latest_base=""
+  [[ -L "$SNAP_DIR/latest.json" ]] && latest_base=$(basename "$(readlink "$SNAP_DIR/latest.json")")
+  local f
+  while IFS= read -r f; do
+    [[ -f "$f" ]] || continue
+    local base created lbl ns nw np names mark col
+    base=$(basename "$f")
+    IFS=$'\t' read -r created lbl ns nw np names < <(
+      jq -r '[.created_at, (.label // "manual"), .counts.sessions, .counts.windows, .counts.panes, ([.sessions[].name] | join(", "))] | @tsv' "$f" 2>/dev/null || true
+    )
+    [[ -n "$created" ]] || continue
+    mark=" "; col="$C_CYN"
+    [[ "$base" == "$latest_base" ]] && { mark="★"; col="$C_GRN"; }
+    printf '%s\t%s%s %-20s%s %s[%-6s]%s  %s%ss · %sw · %sp%s  %s%s%s\n' \
+      "$f" "$col" "$mark" "${created/T/ }" "$C_OFF" \
+      "$C_DIM" "$lbl" "$C_OFF" \
+      "$C_BOLD" "$ns" "$nw" "$np" "$C_OFF" \
+      "$C_DIM" "$names" "$C_OFF"
+  done < <(find "$SNAP_DIR" -maxdepth 1 -type f -name '*.json' ! -name 'latest.json' 2>/dev/null | sort -r)
+}
+
+snap_preview() {
+  local f=$1
+  [[ -r "$f" ]] || { echo "Snapshot unreadable"; return 1; }
+  jq -r --arg bold "$C_BOLD" --arg cyn "$C_CYN" --arg grn "$C_GRN" --arg dim "$C_DIM" --arg off "$C_OFF" '
+    ($bold + $cyn + "Snapshot: " + .created_at + " (" + (.label // "manual") + ")" + $off),
+    ("Host: " + (.host // "?") + "  ·  " + (.counts.sessions|tostring) + " sessions, " + (.counts.windows|tostring) + " windows, " + (.counts.panes|tostring) + " panes"),
+    "",
+    (.sessions[] |
+      ($bold + $grn + "● " + .name + $off),
+      (.windows[] |
+        ("  ├─ [" + (.index|tostring) + "] " + .name + (if .active then " ★" else "" end)),
+        (.panes[] |
+          ("  │    pane " + (.index|tostring) + ": " + $dim + .cmd + " @ " + .path + $off)
+        )
+      )
+    )
+  ' "$f"
+}
+
+pick_snapshots() {
+  need_deps
+  while true; do
+    local rows out key row file
+    rows=$(snap_rows)
+    if [[ -z "$rows" ]]; then
+      echo "${C_YEL}No tmux snapshots saved yet.${C_OFF}"
+      read -rp "Save a snapshot of your current tmux workspace now? [Y/n] " yn </dev/tty
+      if [[ -z "$yn" || "$yn" =~ ^[Yy]$ ]]; then
+        cmd_save manual 0
+        continue
+      fi
+      return 0
+    fi
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 2 \
+      --prompt ' 💾 snapshots ❯ ' \
+      --header '★=latest · Enter restore · C-s save new snapshot · C-x delete · Esc quit' \
+      --expect 'ctrl-s,ctrl-x' \
+      --preview "'$self' --_preview {1}" \
+      --preview-window 'right,52%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    case "$key" in
+      ctrl-s)
+        clear; cmd_save manual 0; pause ;;
+      ctrl-x)
+        file=$(cut -f1 <<<"$row")
+        [[ -f "$file" ]] || continue
+        read -rp "Delete snapshot $(basename "$file")? [y/N] " yn </dev/tty
+        [[ $yn =~ ^[Yy]$ ]] && rm -f "$file" ;;
+      *)
+        file=$(cut -f1 <<<"$row")
+        [[ -f "$file" ]] || return 0
+        clear; cmd_restore "$file"; pause; return 0 ;;
+    esac
+  done
+}
+
+case "${1:-menu}" in
+  -h|--help)  sed -n '2,10p' "$self" | sed 's/^# \{0,1\}//' ;;
+  menu)       pick_snapshots ;;
+  save)       cmd_save "${2:-manual}" 0 ;;
+  auto)       cmd_save auto 1 ;;
+  restore)    cmd_restore "${2:-latest}" ;;
+  list|-l)    snap_rows | cut -f2 ;;
+  --_preview) snap_preview "${2:-}" ;;
+  *)          die "unknown command '$1' (see: tm-snapshot -h)" ;;
+esac
