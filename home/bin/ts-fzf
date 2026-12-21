@@ -1,0 +1,344 @@
+#!/usr/bin/env bash
+# ts-fzf — interactive Tailscale picker & manager in fzf (macOS + Linux).
+#
+#   ts-fzf                  interactive peer picker (SSH, ping, exit node, file send, DNS toggle)
+#   ts-fzf status | -l      plain Tailscale status & peer table and exit
+#   ts-fzf exit [PEER|off]  pick or toggle Tailscale exit node (keeps LAN access enabled)
+#   ts-fzf ping [PEER]      run `tailscale ping -c 5` against a peer (shows direct vs DERP relay)
+#   ts-fzf send [PEER] [FILES...]   send file(s) to a peer via `tailscale file cp`
+#   ts-fzf receive [DIR]    receive pending Taildrop files via `tailscale file get`
+#   ts-fzf netcheck         run `tailscale netcheck` (DERP relay RTTs, NAT & IPv4/IPv6 check)
+#
+# Keys (in peer picker):
+#   Enter SSH · A-s tailscale ssh · C-p ping · C-e toggle exit node · C-f send file
+#   C-y copy IP · A-y copy DNS name · C-d toggle accept-dns · C-t up/down · C-u refresh
+set -u
+
+self=$(readlink -f "$0" 2>/dev/null || printf '%s' "$0")
+FZF_COLORS='fg:#f8f8f2,hl:#bd93f9,fg+:#f8f8f2,bg+:#44475a,hl+:#ff79c6,prompt:#50fa7b,pointer:#ff79c6,marker:#ff79c6,header:#6272a4,info:#ffb86c,border:#bd93f9'
+C_RED=$'\e[38;2;255;85;85m' C_GRN=$'\e[38;2;80;250;123m' C_YEL=$'\e[38;2;241;250;140m'
+C_ORG=$'\e[38;2;255;184;108m' C_PUR=$'\e[38;2;189;147;249m' C_CYN=$'\e[38;2;139;233;253m'
+C_DIM=$'\e[38;2;98;114;164m' C_BOLD=$'\e[1m' C_OFF=$'\e[0m'
+. "$HOME/.config/terminal-maxxing/palette.sh" 2>/dev/null
+FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
+[[ -t 1 ]] || { C_RED="" C_GRN="" C_YEL="" C_ORG="" C_PUR="" C_CYN="" C_DIM="" C_BOLD="" C_OFF=""; }
+
+TS_BIN="${TM_TAILSCALE_BIN:-}"
+if [[ -z "$TS_BIN" ]]; then
+  if command -v tailscale >/dev/null 2>&1; then
+    TS_BIN=$(command -v tailscale)
+  elif [[ -x "/Applications/Tailscale.app/Contents/MacOS/Tailscale" ]]; then
+    TS_BIN="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+  fi
+fi
+
+die()   { echo "ts-fzf: $*" >&2; exit 1; }
+fz()    { fzf --reverse --no-sort --ansi --color "$FZF_COLORS" "$@"; }
+pause() { [[ -t 0 ]] && read -rp "${C_DIM}Press Enter to continue...${C_OFF}" _ </dev/tty; }
+hdr()   { printf '\n%s%s━━ %s %s%s\n' "$C_BOLD" "$C_CYN" "$1" "$(printf '━%.0s' $(seq 1 $((60 - ${#1} > 4 ? 60 - ${#1} : 4))))" "$C_OFF"; }
+kv()    { printf '  %s%-18s%s %s\n' "$C_DIM" "$1" "$C_OFF" "$2"; }
+ok()    { printf '  %s✔%s %s\n' "$C_GRN" "$C_OFF" "$*"; }
+warn()  { printf '  %s⚠%s %s\n' "$C_YEL" "$C_OFF" "$*"; }
+err()   { printf '  %s✖%s %s\n' "$C_RED" "$C_OFF" "$*"; }
+copy_v(){
+  if [[ -n "${TMUX:-}" ]]; then tmux set-buffer -w -- "$1"; tmux display-message "copied: $1"
+  elif command -v pbcopy >/dev/null 2>&1; then printf '%s' "$1" | pbcopy; echo "copied: $1"
+  elif command -v wl-copy >/dev/null 2>&1; then printf '%s' "$1" | wl-copy; echo "copied: $1"
+  elif command -v xclip >/dev/null 2>&1; then printf '%s' "$1" | xclip -selection clipboard; echo "copied: $1"
+  else echo "$1"; fi
+}
+
+need_deps() {
+  [[ -n "$TS_BIN" ]] || die "tailscale CLI not found (install Tailscale)"
+  command -v jq >/dev/null 2>&1 || die "jq not installed"
+}
+
+ts_json() {
+  "$TS_BIN" status --json 2>/dev/null
+}
+
+# Emit tab-separated peer rows:
+# 1=name  2=ip4  3=dns  4=os  5=online  6=exit_opt  7=exit_active  8=is_self  9=display
+peer_rows() {
+  local json
+  json=$(ts_json) || return 1
+  [[ -n "$json" ]] || return 1
+  jq -r \
+    --arg grn "$C_GRN" --arg yel "$C_YEL" --arg cyn "$C_CYN" \
+    --arg pur "$C_PUR" --arg org "$C_ORG" --arg dim "$C_DIM" \
+    --arg bold "$C_BOLD" --arg off "$C_OFF" '
+    def shortname:
+      ((.DNSName // "") | sub("\\.$"; "") | split(".")[0]) as $d
+      | if ($d | length) > 0 then $d else (.HostName // "unknown") end;
+    def ip4: ((.TailscaleIPs // []) | map(select(test("^[0-9]+\\."))) | .[0] // "-");
+    def fmt_row($is_self):
+      (shortname) as $name
+      | (ip4) as $ip
+      | ((.DNSName // "") | sub("\\.$"; "")) as $dns
+      | (.OS // "?") as $os
+      | (.Online // false) as $on
+      | (.Active // false) as $act
+      | (.ExitNodeOption // false) as $eopt
+      | (.ExitNode // false) as $eact
+      | (if $is_self then ($pur + "★ self   " + $off)
+         elif $act then ($grn + "⚡ active " + $off)
+         elif $on  then ($grn + "● online " + $off)
+         else           ($dim + "○ offline" + $off) end) as $badge
+      | (if $eact then ($yel + " [EXIT ACTIVE]" + $off)
+         elif $eopt then ($org + " [exit node]" + $off)
+         else "" end) as $ebadge
+      | (if (.CurAddr // "") != "" then ("direct " + .CurAddr)
+         elif (.Relay // "") != "" then ("relay:" + .Relay)
+         else "" end) as $route
+      | [
+          $name,
+          $ip,
+          $dns,
+          $os,
+          (if $on then "1" else "0" end),
+          (if $eopt then "1" else "0" end),
+          (if $eact then "1" else "0" end),
+          (if $is_self then "1" else "0" end),
+          ($badge + " " + $bold + $cyn + ($name + (" " * (24 - ($name | length) | if . < 1 then 1 else . end))) + $off
+            + ($ip + (" " * (17 - ($ip | length) | if . < 1 then 1 else . end)))
+            + $dim + ($os + (" " * (8 - ($os | length) | if . < 1 then 1 else . end))) + $route + $off + $ebadge)
+        ] | @tsv;
+
+    ([.Self] | map(select(. != null) | fmt_row(true))) +
+    ([(.Peer // {}) | to_entries[] | .value]
+      | sort_by([(if .ExitNode then 0 else 1 end), (if .Active then 0 else 1 end), (if .Online then 0 else 1 end), (shortname | ascii_downcase)])
+      | map(fmt_row(false)))
+    | .[]
+  ' <<<"$json"
+}
+
+peer_preview() {
+  local target_name=$1 json
+  json=$(ts_json) || { echo "Tailscale unavailable"; return 1; }
+  jq -r --arg t "$target_name" \
+    --arg bold "$C_BOLD" --arg cyn "$C_CYN" --arg grn "$C_GRN" \
+    --arg yel "$C_YEL" --arg dim "$C_DIM" --arg off "$C_OFF" '
+    def shortname:
+      ((.DNSName // "") | sub("\\.$"; "") | split(".")[0]) as $d
+      | if ($d | length) > 0 then $d else (.HostName // "unknown") end;
+    def human_bytes:
+      if . >= 1073741824 then (((. / 1073741824) * 10 | floor / 10 | tostring) + " GB")
+      elif . >= 1048576  then (((. / 1048576) * 10 | floor / 10 | tostring) + " MB")
+      elif . >= 1024     then (((. / 1024) * 10 | floor / 10 | tostring) + " KB")
+      else ((. | tostring) + " B") end;
+
+    ([.Self] + [(.Peer // {}) | to_entries[] | .value])
+    | map(select(. != null and (shortname == $t or .HostName == $t)))
+    | .[0]
+    | if . == null then "Peer not found: " + $t else
+        ($bold + $cyn + (shortname) + $off + "  " + $dim + "(" + (.OS // "?") + ")" + $off),
+        "",
+        ("  DNS Name:     " + ((.DNSName // "-") | sub("\\.$"; ""))),
+        ("  Tailscale IP: " + ((.TailscaleIPs // []) | join(", "))),
+        ("  Status:       " + (if .Active then ($grn + "Active" + $off) elif .Online then ($grn + "Online" + $off) else ($dim + "Offline" + $off) end)),
+        ("  Direct Addr:  " + (if (.CurAddr // "") != "" then .CurAddr else "none (idle / DERP)" end)),
+        ("  DERP Relay:   " + (.Relay // "-")),
+        ("  Exit Node:    " + (if .ExitNode then ($yel + "ACTIVE" + $off) elif .ExitNodeOption then "Available" else "No" end)),
+        ("  Traffic:      Rx " + ((.RxBytes // 0) | human_bytes) + " · Tx " + ((.TxBytes // 0) | human_bytes)),
+        (if (.LastSeen // "") != "" and (.LastSeen | startswith("0001-") | not) then ("  Last Seen:    " + .LastSeen) else empty end),
+        (if ((.Tags // []) | length) > 0 then ("  Tags:         " + (.Tags | join(", "))) else empty end)
+      end
+  ' <<<"$json"
+}
+
+cmd_status() {
+  need_deps
+  local json state suffix self_name self_ip exit_node accept_dns
+  json=$(ts_json) || die "could not query tailscale status"
+  state=$(jq -r '.BackendState // "Unknown"' <<<"$json")
+  suffix=$(jq -r '.MagicDNSSuffix // "-"' <<<"$json")
+  self_name=$(jq -r '((.Self.DNSName // "") | sub("\\.$";"") | split(".")[0]) // .Self.HostName // "-"' <<<"$json")
+  self_ip=$(jq -r '(.Self.TailscaleIPs // []) | map(select(test("^[0-9]+\\."))) | .[0] // "-"' <<<"$json")
+  exit_node=$(jq -r '[(.Peer // {}) | to_entries[] | .value | select(.ExitNode == true) | ((.DNSName // "") | sub("\\.$";"") | split(".")[0])] | .[0] // "none"' <<<"$json")
+  accept_dns=$("$TS_BIN" debug prefs 2>/dev/null | awk -F': ' '/"CorpDNS"/{gsub(/,/,"",$2); print $2; exit}')
+
+  hdr "Tailscale Status"
+  kv "State"       "$( [[ "$state" == Running ]] && echo "${C_GRN}${state}${C_OFF}" || echo "${C_YEL}${state}${C_OFF}" )"
+  kv "This Device" "${C_CYN}${self_name}${C_OFF} (${self_ip})"
+  kv "Tailnet DNS" "${suffix}  ${C_DIM}(accept-dns: ${accept_dns:-?})${C_OFF}"
+  kv "Exit Node"   "$( [[ "$exit_node" != none ]] && echo "${C_YEL}${exit_node}${C_OFF}" || echo "${C_DIM}none${C_OFF}" )"
+  echo
+  peer_rows | cut -f9
+}
+
+ssh_peer() {
+  local target=$1 mode=${2:-ssh}
+  if [[ "$mode" == ts ]]; then
+    if [[ -n "${TMUX:-}" ]]; then
+      tmux new-window -n "ts:$target" "'$TS_BIN' ssh '$target'"
+    else
+      "$TS_BIN" ssh "$target"
+    fi
+  else
+    if [[ -n "${TMUX:-}" ]]; then
+      tmux new-window -n "$target" "ssh '$target'"
+    else
+      ssh "$target"
+    fi
+  fi
+}
+
+toggle_exit_node() {
+  local target=$1 is_active=${2:-0}
+  if [[ "$target" == off || "$is_active" == 1 ]]; then
+    echo "Disabling Tailscale exit node..."
+    "$TS_BIN" set --exit-node= && ok "Exit node disabled"
+  else
+    echo "Setting exit node → ${target} (with LAN access enabled)..."
+    "$TS_BIN" set --exit-node="$target" --exit-node-allow-lan-access=true && ok "Exit node set to ${target}"
+  fi
+}
+
+cmd_exit() {
+  need_deps
+  local arg="${1:-}"
+  if [[ -n "$arg" ]]; then
+    toggle_exit_node "$arg" 0
+    return $?
+  fi
+  local rows out row name ip active
+  rows=$(peer_rows | awk -F'\t' '$6=="1" || $7=="1"')
+  if [[ -z "$rows" ]]; then
+    warn "No peers in your tailnet advertise an exit node"
+    return 0
+  fi
+  rows=$(printf 'off\t-\t-\t-\t1\t1\t0\t0\t%s✖ Disable exit node (direct internet)%s\n%s\n' "$C_DIM" "$C_OFF" "$rows")
+  out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 9 \
+    --prompt ' 🚪 exit-node ❯ ' \
+    --header 'Enter select exit node (keeps local LAN access) · Esc cancel') || return 0
+  IFS=$'\t' read -r name ip _ _ _ _ active _ <<<"$out"
+  toggle_exit_node "$name" "$active"
+}
+
+cmd_send() {
+  need_deps
+  local peer="${1:-}"
+  shift || true
+  if [[ -z "$peer" ]]; then
+    local row
+    row=$(peer_rows | awk -F'\t' '$8=="0"' | fz -d $'\t' --with-nth 9 \
+      --prompt ' 📤 send to peer ❯ ' \
+      --header 'Select destination Tailscale device · Esc cancel') || return 0
+    peer=$(cut -f1 <<<"$row")
+  fi
+  local files=("$@")
+  if (( ${#files[@]} == 0 )); then
+    local picked
+    if command -v fd >/dev/null 2>&1; then
+      picked=$(fd --type f --max-depth 4 . "$HOME" 2>/dev/null | fz -m --prompt " 📁 files → $peer ❯ " --header 'Tab mark multiple · Enter send · Esc cancel') || return 0
+    else
+      picked=$(find "$HOME" -maxdepth 3 -type f 2>/dev/null | fz -m --prompt " 📁 files → $peer ❯ " --header 'Tab mark multiple · Enter send · Esc cancel') || return 0
+    fi
+    while IFS= read -r f; do [[ -n "$f" ]] && files+=("$f"); done <<<"$picked"
+  fi
+  (( ${#files[@]} )) || return 0
+  echo "Sending ${#files[@]} file(s) → ${peer}..."
+  "$TS_BIN" file cp "${files[@]}" "${peer}:" && ok "Sent to ${peer}"
+}
+
+cmd_receive() {
+  need_deps
+  local dest="${1:-$HOME/Downloads}"
+  mkdir -p "$dest"
+  echo "Receiving Taildrop files into ${dest}..."
+  "$TS_BIN" file get "$dest" && ok "Received into ${dest}"
+}
+
+cmd_ping() {
+  need_deps
+  local peer="${1:-}"
+  if [[ -z "$peer" ]]; then
+    local row
+    row=$(peer_rows | awk -F'\t' '$8=="0"' | fz -d $'\t' --with-nth 9 \
+      --prompt ' ⏱ tailscale ping ❯ ' --header 'Pick peer to ping · Esc cancel') || return 0
+    peer=$(cut -f1 <<<"$row")
+  fi
+  hdr "tailscale ping → $peer"
+  "$TS_BIN" ping -c 5 "$peer"
+}
+
+pick_peers() {
+  need_deps
+  while true; do
+    local rows out key row name ip dns os on eopt eact is_self
+    rows=$(peer_rows) || { err "Tailscale is not running (run 'tailscale up')"; pause; return 1; }
+    out=$(printf '%s\n' "$rows" | fz -d $'\t' --with-nth 9 \
+      --prompt ' 🕸 tailscale ❯ ' \
+      --header 'Enter SSH · A-s ts-ssh · C-p ping · C-e exit-node · C-f send file · C-y copy IP · A-y copy DNS · C-d DNS toggle · C-u refresh' \
+      --expect 'alt-s,ctrl-p,ctrl-e,ctrl-f,ctrl-y,alt-y,ctrl-d,ctrl-t,ctrl-u' \
+      --preview "'$self' --_preview {1}" \
+      --preview-window 'right,48%,border-left,wrap') || return 0
+    key=$(sed -n 1p <<<"$out"); row=$(sed -n 2p <<<"$out")
+    [[ "$key" == ctrl-u ]] && continue
+    if [[ "$key" == ctrl-d ]]; then
+      clear
+      local cur next
+      cur=$("$TS_BIN" debug prefs 2>/dev/null | awk -F': ' '/"CorpDNS"/{gsub(/,/,"",$2); print $2; exit}')
+      next=$([[ "$cur" == true ]] && echo false || echo true)
+      "$TS_BIN" set --accept-dns="$next" && ok "Tailscale accept-dns → $next"
+      pause; continue
+    fi
+    if [[ "$key" == ctrl-t ]]; then
+      clear
+      local st
+      st=$(ts_json | jq -r '.BackendState // ""')
+      if [[ "$st" == Running ]]; then
+        read -rp "Disconnect Tailscale (tailscale down)? [y/N] " yn </dev/tty
+        [[ $yn =~ ^[Yy]$ ]] && "$TS_BIN" down && warn "Tailscale disconnected"
+      else
+        "$TS_BIN" up && ok "Tailscale connected"
+      fi
+      pause; continue
+    fi
+    [[ -n "$row" ]] || return 0
+    IFS=$'\t' read -r name ip dns os on eopt eact is_self _ <<<"$row"
+    case "$key" in
+      ctrl-y) copy_v "$ip" ;;
+      alt-y)  copy_v "${dns:-$name}" ;;
+      ctrl-p) clear; cmd_ping "$name"; pause ;;
+      ctrl-e)
+        clear
+        if [[ "$eopt" == 1 || "$eact" == 1 ]]; then
+          toggle_exit_node "$name" "$eact"
+        else
+          warn "$name does not advertise an exit node (use 'ts-fzf exit' to pick one)"
+        fi
+        pause ;;
+      ctrl-f)
+        if [[ "$is_self" == 1 ]]; then
+          clear; cmd_receive; pause
+        else
+          clear; cmd_send "$name"; pause
+        fi ;;
+      alt-s)
+        [[ "$is_self" == 1 ]] && { warn "Selected device is this machine"; pause; continue; }
+        ssh_peer "$name" ts
+        return 0 ;;
+      *)
+        if [[ "$is_self" == 1 ]]; then
+          clear; cmd_status; pause
+        else
+          ssh_peer "$name" ssh
+          return 0
+        fi ;;
+    esac
+  done
+}
+
+case "${1:-peers}" in
+  -h|--help)   sed -n '2,15p' "$self" | sed 's/^# \{0,1\}//' ;;
+  peers|menu)  pick_peers ;;
+  status|-l)   cmd_status ;;
+  exit)        shift; cmd_exit "$@" ;;
+  ping)        shift; cmd_ping "${1:-}" ;;
+  send|cp)     shift; cmd_send "$@" ;;
+  receive|get) shift; cmd_receive "${1:-}" ;;
+  netcheck)    need_deps; hdr "Tailscale Netcheck"; "$TS_BIN" netcheck ;;
+  --_preview)  peer_preview "${2:-}" ;;
+  *)           die "unknown command '$1' (see: ts-fzf -h)" ;;
+esac

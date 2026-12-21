@@ -5,6 +5,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 NET="$REPO_ROOT/home/bin/net-fzf"
 SYS="$REPO_ROOT/home/bin/sys-fzf"
+TS="$REPO_ROOT/home/bin/ts-fzf"
 PASS=0
 FAIL=0
 
@@ -17,11 +18,11 @@ assert_contains() {
 }
 
 echo "==> 1. Shell syntax checks (Bash & Zsh)"
-for f in "$NET" "$SYS" "$REPO_ROOT/home/bin/tmux-menu" "$REPO_ROOT/home/bin/tm-options" "$REPO_ROOT/home/bin/myhelp" "$REPO_ROOT/home/bin/tm-doctor" "$REPO_ROOT/home/.bashrc"; do
+for f in "$NET" "$SYS" "$TS" "$REPO_ROOT/home/bin/tmux-menu" "$REPO_ROOT/home/bin/tm-options" "$REPO_ROOT/home/bin/myhelp" "$REPO_ROOT/home/bin/tm-doctor" "$REPO_ROOT/home/.bashrc"; do
   if bash -n "$f"; then pass "bash -n ${f#$REPO_ROOT/}"; else fail "bash -n ${f#$REPO_ROOT/}"; fi
 done
 if [[ -x /bin/bash ]]; then
-  for f in "$NET" "$SYS" "$REPO_ROOT/home/bin/tmux-menu"; do
+  for f in "$NET" "$SYS" "$TS" "$REPO_ROOT/home/bin/tmux-menu"; do
     if /bin/bash -n "$f"; then pass "/bin/bash (3.2) -n ${f#$REPO_ROOT/}"; else fail "/bin/bash -n ${f#$REPO_ROOT/}"; fi
   done
 fi
@@ -50,19 +51,51 @@ if [[ -z "$dups" ]]; then pass "tmux-menu keys unique across all sections"; else
 out=$(MYHELP_NOPAGER=1 "$REPO_ROOT/home/bin/myhelp" net)
 assert_contains "myhelp net includes net-fzf" "$out" "net-fzf"
 assert_contains "myhelp net includes sys-fzf" "$out" "sys-fzf"
+assert_contains "myhelp net includes ts-fzf" "$out" "ts-fzf"
 
-echo "==> 2b. Searchable tmux-menu fzf rows, alignment & dispatch"
-fzf_large=$("$REPO_ROOT/home/bin/tmux-menu" _fzf_rows large c p)
-fzf_med=$("$REPO_ROOT/home/bin/tmux-menu" _fzf_rows medium c p)
+echo "==> 2b. Searchable tmux-menu fzf rows, Pinned/Recent MRU, section filters & alignment"
+TM_STATE=$(mktemp -d)
+PINS_F="$TM_STATE/pins"
+MRU_F="$TM_STATE/mru"
+
+fzf_large=$(TM_MENU_PINS="$PINS_F" TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _fzf_rows large c p)
+fzf_med=$(TM_MENU_PINS="$PINS_F" TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _fzf_rows medium c p)
 n_large=$(printf '%s\n' "$fzf_large" | wc -l | tr -d ' ')
 n_med=$(printf '%s\n' "$fzf_med" | wc -l | tr -d ' ')
 if (( n_large >= 60 )); then pass "tmux-menu _fzf_rows large emits $n_large items"; else fail "tmux-menu _fzf_rows large too few ($n_large)"; fi
 if (( n_med > 15 && n_med < n_large )); then pass "tmux-menu _fzf_rows medium emits $n_med picks (< $n_large)"; else fail "tmux-menu _fzf_rows medium unexpected ($n_med vs $n_large)"; fi
 assert_contains "tmux-menu _fzf_rows includes Network diag" "$fzf_large" "Network diag (net-fzf)"
 assert_contains "tmux-menu _fzf_rows includes Local diag" "$fzf_large" "Local diag (sys-fzf)"
+assert_contains "tmux-menu _fzf_rows includes Tailscale" "$fzf_large" "Tailscale (ts-fzf)"
 assert_contains "tmux-menu _fzf_rows includes searchable keywords" "$fzf_large" "speedtest"
 
-# Verify every row has 7 tab fields and consistent section rail alignment
+# Test Pin toggle, MRU ordering, deduplication & section quick-filter
+TM_MENU_PINS="$PINS_F" "$REPO_ROOT/home/bin/tmux-menu" _pin_toggle '&'
+TM_MENU_PINS="$PINS_F" "$REPO_ROOT/home/bin/tmux-menu" _pin_toggle '>'
+TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _mru_record '?'
+TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _mru_record '&'
+TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _mru_record 'c'
+fzf_with_state=$(TM_MENU_PINS="$PINS_F" TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _fzf_rows large c p all)
+n_with_state=$(printf '%s\n' "$fzf_with_state" | wc -l | tr -d ' ')
+if [[ "$n_with_state" == "$n_large" ]]; then pass "tmux-menu pinned+recent deduplicated cleanly ($n_with_state == $n_large)"; else fail "tmux-menu dedup mismatch ($n_with_state vs $n_large)"; fi
+first_row=$(sed -n '1p' <<<"$fzf_with_state")
+third_row=$(sed -n '3p' <<<"$fzf_with_state")
+assert_contains "tmux-menu row 1 is ★ PINNED Tailscale" "$first_row" "★ PINNED"
+assert_contains "tmux-menu row 1 has pinned key >" "$first_row" "Tailscale (ts-fzf)"
+assert_contains "tmux-menu row 3 is ↺ RECENT Claude popup" "$third_row" "↺ RECENT"
+assert_contains "tmux-menu row 3 has recent item Claude popup" "$third_row" "Claude popup"
+
+# Unpin '>' and verify it leaves pinned
+TM_MENU_PINS="$PINS_F" "$REPO_ROOT/home/bin/tmux-menu" _pin_toggle '>'
+if ! grep -Fxq '>' "$PINS_F"; then pass "tmux-menu _pin_toggle unpins cleanly"; else fail "tmux-menu _pin_toggle failed to unpin"; fi
+
+# Section quick-filter (Alt+7 -> sys)
+fzf_sys=$(TM_MENU_PINS="$PINS_F" TM_MENU_MRU="$MRU_F" "$REPO_ROOT/home/bin/tmux-menu" _fzf_rows large c p sys)
+n_sys=$(printf '%s\n' "$fzf_sys" | wc -l | tr -d ' ')
+if (( n_sys == 9 )); then pass "tmux-menu section filter sys returns all 9 system items"; else fail "tmux-menu section filter sys returned $n_sys items"; fi
+assert_contains "tmux-menu section filter sys marks pinned item ★ PINNED" "$fzf_sys" "★ PINNED"
+
+# Verify every row (including ★ PINNED & ↺ RECENT) has 7 tab fields and aligned │ rail at col 11
 align_bad=$(python3 -c '
 import re, sys
 ansi = re.compile(r"\x1b\[[0-9;]*m")
@@ -75,10 +108,11 @@ for i, line in enumerate(sys.stdin, 1):
     vis = ansi.sub("", parts[0])
     pos = vis.find("│")
     if pos != 11:
-        bad.append(f"line {i}: rail at {pos}")
+        bad.append(f"line {i}: rail at {pos} ({vis[:15]!r})")
 print("; ".join(bad[:5]))
-' <<<"$fzf_large")
-if [[ -z "$align_bad" ]]; then pass "tmux-menu _fzf_rows all rows have 7 fields & aligned │ rail"; else fail "tmux-menu alignment: $align_bad"; fi
+' <<<"$fzf_with_state")
+if [[ -z "$align_bad" ]]; then pass "tmux-menu _fzf_rows all rows (incl. PINNED/RECENT) have 7 fields & aligned │ rail"; else fail "tmux-menu alignment: $align_bad"; fi
+rm -rf "$TM_STATE"
 
 # Verify tm-options keys are unique
 opt_dups=$(python3 - "$REPO_ROOT/home/bin/tm-options" <<'PY'
@@ -123,6 +157,45 @@ fi
 echo "==> 3. Help & CLI argument handling"
 assert_contains "net-fzf -h" "$("$NET" -h)" "net-fzf status"
 assert_contains "sys-fzf -h" "$("$SYS" -h)" "sys-fzf summary"
+assert_contains "ts-fzf -h" "$("$TS" -h)" "ts-fzf status"
+
+echo "==> 3b. Tailscale ts-fzf tests (mocked CLI)"
+MOCK_TS=$(mktemp)
+cat > "$MOCK_TS" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+  "status --json")
+    cat <<'JSON'
+{
+  "BackendState": "Running",
+  "MagicDNSSuffix": "tailtest.ts.net",
+  "Self": {"HostName": "macbook", "DNSName": "macbook.tailtest.ts.net.", "OS": "macOS", "TailscaleIPs": ["100.64.0.1"], "Online": true},
+  "Peer": {
+    "p1": {"HostName": "linuxbox", "DNSName": "linuxbox.tailtest.ts.net.", "OS": "linux", "TailscaleIPs": ["100.64.0.2"], "Online": true, "Active": false, "ExitNode": false, "ExitNodeOption": true, "CurAddr": "", "Relay": "nyc", "RxBytes": 2048, "TxBytes": 4096},
+    "p2": {"HostName": "localhost", "DNSName": "myiphone.tailtest.ts.net.", "OS": "iOS", "TailscaleIPs": ["100.64.0.3"], "Online": true, "Active": true, "ExitNode": false, "ExitNodeOption": false, "CurAddr": "192.168.1.50:41641", "Relay": "nyc", "RxBytes": 1024, "TxBytes": 512}
+  }
+}
+JSON
+    ;;
+  "debug prefs") echo '  "CorpDNS": true,' ;;
+  "set --exit-node=linuxbox --exit-node-allow-lan-access=true") echo "EXIT_SET_OK" ;;
+  "set --exit-node=") echo "EXIT_OFF_OK" ;;
+  *) echo "MOCK_TS: $*" ;;
+esac
+EOF
+chmod +x "$MOCK_TS"
+out=$(TM_TAILSCALE_BIN="$MOCK_TS" "$TS" status)
+assert_contains "ts-fzf status shows Running" "$out" "Running"
+assert_contains "ts-fzf status uses MagicDNS shortname (myiphone, not localhost)" "$out" "myiphone"
+assert_contains "ts-fzf status tags exit node" "$out" "[exit node]"
+assert_contains "ts-fzf status shows direct address" "$out" "direct 192.168.1.50:41641"
+out=$(TM_TAILSCALE_BIN="$MOCK_TS" "$TS" --_preview linuxbox)
+assert_contains "ts-fzf preview shows DNS & traffic" "$out" "linuxbox.tailtest.ts.net"
+out=$(TM_TAILSCALE_BIN="$MOCK_TS" "$TS" exit linuxbox)
+assert_contains "ts-fzf exit enables exit node with LAN access" "$out" "EXIT_SET_OK"
+out=$(TM_TAILSCALE_BIN="$MOCK_TS" "$TS" exit off)
+assert_contains "ts-fzf exit off disables exit node" "$out" "EXIT_OFF_OK"
+rm -f "$MOCK_TS"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
   echo "==> 4. Live macOS (Darwin) diagnostics"

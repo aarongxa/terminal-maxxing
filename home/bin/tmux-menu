@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# tmux-menu — launcher menu (Alt+m): searchable fzf command-palette menu on roomy windows,
+# tmux-menu — launcher menu (Alt+m): searchable fzf command-palette menu on roomy windows
+#             (with ★ Pinned, ↺ Recent MRU, and Alt+0..9 section filters),
 #             automatic fallback to native tmux display-menu on small windows.
 #   tmux-menu main [SIZE] CLIENT PANE     the launcher (Alt+m); SIZE large|medium|small
 #   tmux-menu fzf [SIZE] CLIENT PANE      force the searchable fzf menu popup
@@ -30,6 +31,9 @@ FZF_COLORS=${TM_FZF_COLORS:-$FZF_COLORS}
 
 MIN_FZF_W=72
 MIN_FZF_H=22
+MENU_PINS="${TM_MENU_PINS:-${TM_DIR:-$HOME/.config/terminal-maxxing}/menu-pins}"
+MENU_MRU="${TM_MENU_MRU:-${XDG_CACHE_HOME:-$HOME/.cache}/terminal-maxxing/menu-mru}"
+MENU_MRU_MAX=5
 
 is_shell() { [[ "$(tmux display -p -t "$1" '#{pane_current_command}')" =~ ^-?(bash|zsh|sh|fish)$ ]]; }
 
@@ -68,6 +72,38 @@ client_dims() {   # client → "W H"
     while read -r n w h; do
       if [[ "$n" == "$c" ]]; then echo "$w $h"; return; fi
     done
+}
+
+#--------------------------------------------------------------------------
+# Pinned favorites & MRU recent history
+#--------------------------------------------------------------------------
+pin_toggle() {   # key
+  local k=${1:-}
+  [[ -n "$k" ]] || return 0
+  mkdir -p "$(dirname "$MENU_PINS")"
+  local tmp="${MENU_PINS}.tmp.$$"
+  if [[ -r "$MENU_PINS" ]] && grep -Fxq -- "$k" "$MENU_PINS" 2>/dev/null; then
+    grep -Fxv -- "$k" "$MENU_PINS" > "$tmp" 2>/dev/null || true
+  else
+    { printf '%s\n' "$k"; [[ -r "$MENU_PINS" ]] && cat "$MENU_PINS"; } > "$tmp"
+  fi
+  mv -f "$tmp" "$MENU_PINS"
+}
+
+mru_record() {   # key
+  local k=${1:-}
+  [[ -n "$k" && "$k" != "Z" ]] || return 0
+  mkdir -p "$(dirname "$MENU_MRU")"
+  local tmp="${MENU_MRU}.tmp.$$"
+  {
+    printf '%s\n' "$k"
+    [[ -r "$MENU_MRU" ]] && grep -Fxv -- "$k" "$MENU_MRU" 2>/dev/null || true
+  } | head -n "$MENU_MRU_MAX" > "$tmp"
+  mv -f "$tmp" "$MENU_MRU"
+}
+
+list_contains() {   # newline_list key
+  [[ -n "$1" ]] && printf '%s\n' "$1" | grep -Fxq -- "$2"
 }
 
 build_menu() {   # size client pane style → MENU (display-menu args), ROWS (its height)
@@ -130,7 +166,7 @@ section_badge() {   # section_name → "TAG|COLOR|KEYWORDS"
     jira)     printf 'JIRA · CNF|%s|jira tickets issues epics confluence wiki docs' "$C_BLU" ;;
     alerts)   printf 'ALERTS|%s|alerts zabbix incident.io watches brief shift handoff' "$C_RED" ;;
     code)     printf 'CODE · AI|%s|code dev nvim claude antigravity agy gemini codex ollama ai git github lazygit worktree' "$C_GRN" ;;
-    sys)      printf 'SYSTEM|%s|docker ports network net speedtest dns wifi ping moca usb dock hardware cpu logs homebrew brew update monitor btop macmon' "$C_PNK" ;;
+    sys)      printf 'SYSTEM|%s|docker ports network net tailscale ts vpn exit speedtest dns wifi ping moca usb dock hardware cpu logs homebrew brew update monitor btop macmon' "$C_PNK" ;;
     tmux)     printf 'TMUX|%s|tmux sessions windows tree clipboard copy paste record notes sync' "$C_PUR" ;;
     settings) printf 'SETTINGS|%s|settings theme color colour options doctor health help setup menu' "$C_DIM" ;;
     *)        printf '%s|%s|' "$1" "$C_DIM" ;;
@@ -150,40 +186,114 @@ split_label_shortcut() {   # raw_label → prints "clean_label<TAB>shortcut"
   printf '%s\t%s\n' "$clean" "$sc"
 }
 
-fzf_rows() {   # size client pane [all]
-  local want=$1 c=$2 pane=$3 force_all=${4:-0}
-  local name i meta tag col kws raw key cmd split_out clean sc display search_blob
+format_fzf_row() {   # tag col clean sc key title search_blob cmd
+  local tag=$1 col=$2 clean=$3 sc=$4 key=$5 title=$6 search_blob=$7 cmd=$8
+  local tag_pad=$((10 - ${#tag}))
+  (( tag_pad < 0 )) && tag_pad=0
+  local lbl_pad=$((32 - ${#clean}))
+  (( lbl_pad < 1 )) && lbl_pad=1
+  local display
+  display=$(printf '%s%s%s%*s%s %s│%s %s%s%*s%s %s%7s%s %s[%s]%s' \
+    "$C_BOLD" "$col" "$tag" "$tag_pad" "" "$C_OFF" \
+    "$C_DIM" "$C_OFF" \
+    "$C_FG" "$clean" "$lbl_pad" "" "$C_OFF" \
+    "$C_CYN" "$sc" "$C_OFF" \
+    "$C_DIM" "$key" "$C_OFF")
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    "$display" "$search_blob" "$title" "$clean" "$sc" "$key" "$cmd"
+}
+
+fzf_rows() {   # size client pane [filter: all|all-raw|<section>]
+  local want=$1 c=$2 pane=$3 filt=${4:-all}
+  local pins="" mrus=""
+  [[ -r "$MENU_PINS" ]] && pins=$(grep -v '^[[:space:]]*$' "$MENU_PINS" 2>/dev/null || true)
+  [[ -r "$MENU_MRU" ]] && mrus=$(grep -v '^[[:space:]]*$' "$MENU_MRU" 2>/dev/null || true)
+
+  # Section-only quick filter mode (Alt+1..9)
+  if [[ "$filt" != all && "$filt" != all-raw ]]; then
+    local name=$filt meta tag col kws i raw key cmd split_out clean sc dtag dcol
+    section_items "$name" "$c" "$pane" || return 0
+    meta=$(section_badge "$name")
+    IFS='|' read -r tag col kws <<<"$meta"
+    for ((i = 0; i < ${#ITEMS[@]}; i += 3)); do
+      raw=${ITEMS[i]}; key=${ITEMS[i+1]}; cmd=${ITEMS[i+2]}
+      split_out=$(split_label_shortcut "$raw")
+      IFS=$'\t' read -r clean sc <<<"$split_out"
+      dtag="$tag"; dcol="$col"
+      if list_contains "$pins" "$key"; then dtag="★ PINNED"; dcol="$C_YEL"; fi
+      format_fzf_row "$dtag" "$dcol" "$clean" "$sc" "$key" "$TITLE" "${tag} ${TITLE} ${clean} ${sc} ${key} ${kws}" "$cmd"
+    done
+    return 0
+  fi
+
+  local force_all=0
+  [[ "$filt" == all-raw ]] && force_all=1
+
+  # First pass: collect items into pinned, recent, and regular buckets (deduplicated)
+  local pinned_keys=() mru_keys=()
+  local k
+  if [[ -n "$pins" ]]; then
+    while IFS= read -r k; do [[ -n "$k" ]] && pinned_keys+=("$k"); done <<<"$pins"
+  fi
+  if [[ -n "$mrus" ]]; then
+    while IFS= read -r k; do
+      [[ -n "$k" ]] || continue
+      list_contains "$pins" "$k" && continue
+      mru_keys+=("$k")
+    done <<<"$mrus"
+  fi
+
+  local pin_buf="" mru_buf="" reg_buf=""
+  local name i meta tag col kws raw key cmd split_out clean sc search_blob line
+  # Store indexed pinned/recent rows by key in temp dir for preserving pin/MRU order (Bash 3.2 safe)
+  local tmp_ord=""
+  if (( ${#pinned_keys[@]} > 0 || ${#mru_keys[@]} > 0 )); then
+    tmp_ord=$(mktemp -d "${TMPDIR:-/tmp}/tm-menu-ord.XXXXXX")
+  fi
+
   for name in "${SECTIONS[@]}"; do
     section_items "$name" "$c" "$pane"
     meta=$(section_badge "$name")
     IFS='|' read -r tag col kws <<<"$meta"
     for ((i = 0; i < ${#ITEMS[@]}; i += 3)); do
-      raw=${ITEMS[i]}
-      key=${ITEMS[i+1]}
-      cmd=${ITEMS[i+2]}
+      raw=${ITEMS[i]}; key=${ITEMS[i+1]}; cmd=${ITEMS[i+2]}
+      split_out=$(split_label_shortcut "$raw")
+      IFS=$'\t' read -r clean sc <<<"$split_out"
+      search_blob="${tag} ${TITLE} ${clean} ${sc} ${key} ${kws}"
+
+      if list_contains "$pins" "$key"; then
+        line=$(format_fzf_row "★ PINNED" "$C_YEL" "$clean" "$sc" "$key" "$TITLE (Pinned)" "pinned favorite ${search_blob}" "$cmd")
+        [[ -n "$tmp_ord" ]] && printf '%s\n' "$line" > "$tmp_ord/p_$(printf '%s' "$key" | od -An -tx1 | tr -d ' \n')"
+        continue
+      fi
+      if list_contains "$mrus" "$key"; then
+        line=$(format_fzf_row "↺ RECENT" "$C_CYN" "$clean" "$sc" "$key" "$TITLE (Recent)" "recent mru ${search_blob}" "$cmd")
+        [[ -n "$tmp_ord" ]] && printf '%s\n' "$line" > "$tmp_ord/r_$(printf '%s' "$key" | od -An -tx1 | tr -d ' \n')"
+        continue
+      fi
       if [[ "$want" == medium && "$force_all" -eq 0 && " $PICKS " != *" $key "* ]]; then
         continue
       fi
-      split_out=$(split_label_shortcut "$raw")
-      IFS=$'\t' read -r clean sc <<<"$split_out"
-      # Character-accurate padding (handles multibyte UTF-8 glyphs like · … ✻ ✎ 󰈈)
-      local tag_pad=$((10 - ${#tag}))
-      (( tag_pad < 0 )) && tag_pad=0
-      local lbl_pad=$((32 - ${#clean}))
-      (( lbl_pad < 1 )) && lbl_pad=1
-      # Monospace menu row: colored section column │ item label + right-aligned shortcut + [key]
-      display=$(printf '%s%s%s%*s%s %s│%s %s%s%*s%s %s%7s%s %s[%s]%s' \
-        "$C_BOLD" "$col" "$tag" "$tag_pad" "" "$C_OFF" \
-        "$C_DIM" "$C_OFF" \
-        "$C_FG" "$clean" "$lbl_pad" "" "$C_OFF" \
-        "$C_CYN" "$sc" "$C_OFF" \
-        "$C_DIM" "$key" "$C_OFF")
-      search_blob="${tag} ${TITLE} ${clean} ${sc} ${key} ${kws}"
-      # Fields: 1=display  2=search_blob  3=section_title  4=clean_label  5=shortcut  6=key  7=tmux_cmd
-      printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
-        "$display" "$search_blob" "$TITLE" "$clean" "$sc" "$key" "$cmd"
+      line=$(format_fzf_row "$tag" "$col" "$clean" "$sc" "$key" "$TITLE" "$search_blob" "$cmd")
+      reg_buf+="${line}"$'\n'
     done
   done
+
+  if [[ -n "$tmp_ord" ]]; then
+    local hex f
+    for k in "${pinned_keys[@]}"; do
+      hex=$(printf '%s' "$k" | od -An -tx1 | tr -d ' \n')
+      f="$tmp_ord/p_$hex"
+      [[ -f "$f" ]] && cat "$f"
+    done
+    for k in "${mru_keys[@]}"; do
+      hex=$(printf '%s' "$k" | od -An -tx1 | tr -d ' \n')
+      f="$tmp_ord/r_$hex"
+      [[ -f "$f" ]] && cat "$f"
+    done
+    rm -rf "$tmp_ord"
+  fi
+  printf '%s' "$reg_buf"
 }
 
 # Target a tmux command string at the originating client & pane, then run via tmux's parser
@@ -210,13 +320,12 @@ fzf_popup() {   # size client pane
   [[ $h =~ ^[0-9]+$ ]] || h=40
 
   row_count=$(fzf_rows "$want" "$c" "$pane" | wc -l | tr -d ' ')
-  pw=68
-  (( w >= 84 )) && pw=72
+  pw=70
+  (( w >= 84 )) && pw=74
   (( w - 4 < pw )) && pw=$((w - 4))
 
-  ph=$((row_count + 5))
+  ph=$((row_count + 6))
   local max_h=$((h - 4))
-  (( max_h > 44 && ph > max_h )) && ph=$max_h
   (( ph > max_h )) && ph=$max_h
   (( ph < 14 )) && ph=14
 
@@ -229,6 +338,9 @@ fzf_popup() {   # size client pane
 
 fzf_run() {   # size client pane  (executes inside display-popup -E)
   local want=$1 c=$2 pane=$3
+  local header_txt
+  header_txt=$'Type to filter · Enter run · C-p pin · Tab info · C-k native\nA-0:All 1:AWS 2:Logs 3:Jenk 4:Jira 5:Alrt 6:Code 7:Sys 8:Tmux 9:Cfg'
+
   local fzf_args=(
     --reverse
     --tiebreak=index
@@ -242,11 +354,22 @@ fzf_run() {   # size client pane  (executes inside display-popup -E)
     --gutter ' '
     --info=inline-right
     --margin '0,1'
-    --header 'Type to filter · ↑↓ move · Enter run · Tab info · C-k native'
+    --header "$header_txt"
     --expect 'ctrl-k'
     --preview 'printf "\033[1m%s\033[0m  \033[2m(%s)\033[0m\n%s\n\033[2m%s\033[0m\n" {4} {3} {5} {7}'
     --preview-window 'down,3,hidden,border-top,wrap'
     --bind 'tab:toggle-preview'
+    --bind "ctrl-p:execute-silent('$self' _pin_toggle {6})+reload('$self' _fzf_rows '$want' '$c' '$pane' all)"
+    --bind "alt-0:change-prompt(   )+reload('$self' _fzf_rows '$want' '$c' '$pane' all)"
+    --bind "alt-1:change-prompt(  [AWS]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' aws)"
+    --bind "alt-2:change-prompt(  [LOGS]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' logs)"
+    --bind "alt-3:change-prompt(  [JENKINS]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' jenkins)"
+    --bind "alt-4:change-prompt(  [JIRA]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' jira)"
+    --bind "alt-5:change-prompt(  [ALERTS]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' alerts)"
+    --bind "alt-6:change-prompt(  [CODE·AI]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' code)"
+    --bind "alt-7:change-prompt(  [SYSTEM]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' sys)"
+    --bind "alt-8:change-prompt(  [TMUX]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' tmux)"
+    --bind "alt-9:change-prompt(  [SETTINGS]  )+reload('$self' _fzf_rows '$want' '$c' '$pane' settings)"
   )
 
   # Modern fzf polish flags (fzf >= 0.52; skipped safely on older Linux fzf 0.48)
@@ -257,11 +380,11 @@ fzf_run() {   # size client pane  (executes inside display-popup -E)
   grep -q -- '--scrollbar'      <<<"$fzf_help" && fzf_args+=(--scrollbar='│')
 
   if [[ "$want" == medium ]]; then
-    fzf_args+=(--bind "ctrl-a:reload('$self' _fzf_rows '$want' '$c' '$pane' 1)")
+    fzf_args+=(--bind "ctrl-a:reload('$self' _fzf_rows '$want' '$c' '$pane' all-raw)")
   fi
 
-  local out key row cmd tmp
-  out=$(fzf_rows "$want" "$c" "$pane" | fzf "${fzf_args[@]}") || exit 0
+  local out key row item_key cmd tmp
+  out=$(fzf_rows "$want" "$c" "$pane" all | fzf "${fzf_args[@]}") || exit 0
   key=$(sed -n 1p <<<"$out")
   row=$(sed -n 2p <<<"$out")
 
@@ -269,7 +392,9 @@ fzf_run() {   # size client pane  (executes inside display-popup -E)
     cmd="run-shell -b \"'$self' native '$want' '$c' '$pane'\""
   else
     [[ -n "$row" ]] || exit 0
+    item_key=$(printf '%s\n' "$row" | cut -f6)
     cmd=$(printf '%s\n' "$row" | cut -f7-)
+    mru_record "$item_key"
   fi
 
   [[ -n "$cmd" ]] || exit 0
@@ -361,11 +486,12 @@ section_items() {   # name client pane → TITLE, PICKS (keys the medium menu sh
     "Git worktrees      pfx W"   '=' "display-popup -E -w 90% -h 78% -d '#{pane_current_path}' -T ' 🌿 Git worktrees ' '~/bin/wt-fzf'" \
     "lazygit            pfx g"    g   "display-popup -E -w 92% -h 90% -d '#{pane_current_path}' -T ' lazygit ' lazygit" \
     "Git actions        pfx G"    G   "display-popup -E -w 90% -h 80% -d '#{pane_current_path}' -T ' git actions ' '~/bin/git-fzf'" ) ;;
-    sys) TITLE="Docker · Network · Local Sys"; PICKS='# : & ? $ ~ %'; ITEMS=( \
+    sys) TITLE="Docker · Network · Local Sys"; PICKS='# : & ? > $ ~ %'; ITEMS=( \
     "Docker (docker-fzf) pfx D"  '#' "display-popup -E -w 94% -h 88% -T ' 🐳 Docker ' '~/bin/docker-fzf'" \
     "Listening ports    pfx O"   ':' "display-popup -E -w 90% -h 75% -T ' 🔌 Listening ports ' '~/bin/ports-fzf'" \
     "Network diag (net-fzf) pfx N" '&' "display-popup -E -w 94% -h 88% -T ' 🌐 Network (net-fzf) ' '~/bin/net-fzf'" \
     "Local diag (sys-fzf) pfx T" '?' "display-popup -E -w 94% -h 88% -T ' 🛠 Local Troubleshooting (sys-fzf) ' '~/bin/sys-fzf'" \
+    "Tailscale (ts-fzf) pfx S"   '>' "display-popup -E -w 92% -h 80% -T ' 🕸 Tailscale (ts-fzf) ' '~/bin/ts-fzf'" \
     "Homebrew (brew-fzf) pfx B"  '$' "display-popup -E -w 92% -h 82% -T ' 🍺 Homebrew ' '~/bin/brew-fzf'" \
     "Update all (tm-update) pfx u" '~' "display-popup -E -w 94% -h 86% -T ' ⬆ Update all ' '~/bin/tm-update'" \
     "System monitor (btop) pfx M" '%' "display-popup -E -w 94% -h 88% -T ' 📊 btop ' 'if command -v btop >/dev/null 2>&1; then btop; else top; fi'" \
@@ -417,14 +543,16 @@ sessions_menu() {
 }
 
 case "$mode" in
-  main)       shift; main_menu "$@" ;;
-  native)     shift; native_menu "$@" ;;
+  main)        shift; main_menu "$@" ;;
+  native)      shift; native_menu "$@" ;;
   fzf)
     shift
     if (( $# == 3 )); then fzf_popup "$(size "$1")" "$2" "$3"
     else fzf_popup "$(size)" "${1:?client}" "${2:?pane}"; fi ;;
-  _fzf_rows)  shift; fzf_rows "${1:-large}" "${2:-c}" "${3:-p}" "${4:-0}" ;;
-  _fzf_run)   shift; fzf_run "${1:?size}" "${2:?client}" "${3:?pane}" ;;
+  _fzf_rows)   shift; fzf_rows "${1:-large}" "${2:-c}" "${3:-p}" "${4:-all}" ;;
+  _fzf_run)    shift; fzf_run "${1:?size}" "${2:?client}" "${3:?pane}" ;;
+  _pin_toggle) pin_toggle "${2:-}" ;;
+  _mru_record) mru_record "${2:-}" ;;
   _dispatch)
     c=${2:?client}; pane=${3:?pane}; f=${4:?file}
     if [[ -r "$f" ]]; then
@@ -432,9 +560,9 @@ case "$mode" in
       rm -f "$f"
       [[ -n "$cmd" ]] && dispatch_tmux_cmd "$c" "$pane" "$cmd"
     fi ;;
-  rows)       for z in large medium; do for g in hg h g; do build_menu $z c p $g; echo "$z $g: $ROWS rows"; done; done ;;
-  section)    section_menu "${2:?section}" "${3:?client}" "${4:?pane}" ;;
-  sessions)   sessions_menu "${2:?client}" ;;
-  asp|asr)    run_in_shell "$mode" "${2:?pane}" ;;
-  *)          sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//' ;;
+  rows)        for z in large medium; do for g in hg h g; do build_menu $z c p $g; echo "$z $g: $ROWS rows"; done; done ;;
+  section)     section_menu "${2:?section}" "${3:?client}" "${4:?pane}" ;;
+  sessions)    sessions_menu "${2:?client}" ;;
+  asp|asr)     run_in_shell "$mode" "${2:?pane}" ;;
+  *)           sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' ;;
 esac

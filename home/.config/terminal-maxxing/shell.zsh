@@ -34,6 +34,7 @@ alias gwf='wt-fzf'
 alias pf='ports-fzf'
 alias netf='net-fzf'
 alias sysf='sys-fzf'
+alias tsf='ts-fzf'
 alias olf='ollama-fzf'
 alias brf='brew-fzf'
 alias aia='ai-agents'
@@ -249,6 +250,8 @@ if whence -w compdef >/dev/null 2>&1 || autoload -Uz compinit; then
         [netf]="status speed interfaces dns ping trace sockets tune menu -l --offline --parallel --skip-power"
         [sys-fzf]="summary usb procs services displays logs menu -l"
         [sysf]="summary usb procs services displays logs menu -l"
+        [ts-fzf]="peers status exit ping send receive netcheck -l"
+        [tsf]="peers status exit ping send receive netcheck -l"
         [gh-fzf]="prs actions issues repos menu -l"
         [ghf]="prs actions issues repos menu -l"
         [docker-fzf]="containers compose images volumes menu -l"
