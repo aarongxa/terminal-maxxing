@@ -1,11 +1,39 @@
 # terminal-maxxing
 
-Terminal setup: **tmux + Neovim (LazyVim) + fzf + lazygit + Claude Code + Antigravity CLI (`agy`, Gemini 4 Neon High default) + Gemini CLI**,
-in one of 18 colour themes (Dracula by default; dark, black and light), plus fzf pickers for AWS, EC2, SSM, bastions, Jenkins, Zabbix, incident.io, Jira and Confluence
+Terminal setup: **tmux + Neovim (LazyVim) + fzf + lazygit + Claude Code + Antigravity CLI (`agy`, Gemini 4 Neon High default) + Gemini CLI + Codex**,
+in one of 18 colour themes (Dracula by default; dark, black and light), plus fzf pickers for **networking & local hardware troubleshooting (`net-fzf`, `sys-fzf`, `ts-fzf`)**, Cloudflare, GitHub, Docker, Homebrew, AWS, EC2, SSM, bastions, Jenkins, Zabbix, incident.io, Jira and Confluence
 (read and edit pages as Markdown), Loki logs and production Kubernetes pods, Zabbix / incident.io alert
 counts, failing pods and ✻/✦ AI waiting / done counts in the tmux status bar, a "what changed"
 timeline, a morning brief and an end-of-shift handoff note (`shift-summary`).
 Works on **macOS (Apple Silicon / Intel, Zsh & Bash)** and **Linux x86_64 / arm64** without sudo.
+
+## Showcase
+
+### Searchable `Alt+m` Command-Palette Launcher
+On roomy terminals (`>= 72×22`), `Alt+m` opens a **searchable, menu-styled `fzf` launcher** with **★ Pinned** favorites (`Ctrl-p`), **↺ Recent** (top 5 MRU), **`Alt+0..9`** instant section filters, and `Tab` command details — automatically falling back to tmux's compact native `display-menu` on small windows (or via `Ctrl-k`).
+
+<p align="center">
+  <img src="assets/alt-m-launcher.gif" alt="Alt+m searchable launcher demo showing Pinned, Recent, Alt+7 section filter, typing filter, and Tab details" width="760">
+</p>
+
+### Feature Highlights & Screenshots
+
+| Searchable Launcher (`Alt+m`) | Networking & Kernel Tuning (`net-fzf` · `prefix N`) |
+| :---: | :---: |
+| ![Alt+m Searchable Launcher](assets/alt-m-launcher.png) | ![net-fzf Networking Diagnostics](assets/net-fzf.png) |
+| **★ Pinned**, **↺ Recent**, `Alt+0..9` section tabs, fuzzy search across all 76 actions, and theme-synced rounded popups. | Active NIC & USB/DisplayLink CDC-NCM detection, `networkQuality` / speedtest bufferbloat, live DNS + CDN GeoDNS benchmark, sockets & reversible TCP/UDP/pacing/L4S/BBR tuning. |
+
+| Local Machine & Hardware (`sys-fzf` · `prefix T`) | Tailscale Picker (`ts-fzf` · `prefix S`) |
+| :---: | :---: |
+| ![sys-fzf Local Troubleshooting](assets/sys-fzf.png) | ![ts-fzf Tailscale Picker](assets/ts-fzf.png) |
+| macOS-first + Linux health summary, USB/Thunderbolt/dock topology inspector, CPU/RAM process killer, System Extensions / `systemd` auditor, HiDPI displays, power & crash logs. | Live Tailscale peer table (direct vs. DERP relay), `Enter` SSH / `A-s` `tailscale ssh`, `C-p` ping, `C-e` exit-node toggle (LAN safe), `C-f` Taildrop send/receive & MagicDNS toggle. |
+
+### What's Inside
+* **One-Key Command Palette (`Alt+m`):** Searchable `fzf` menu with `★ PINNED`, `↺ RECENT`, `Alt+0..9` section filters, and native fallback.
+* **macOS + Linux Networking & Local Diagnostics:** `net-fzf` (`netf`), `sys-fzf` (`sysf`), `ts-fzf` (`tsf`), `ports-fzf` (`pf`), `brew-fzf` (`brf`), and unified `tm-update` (`up`).
+* **AI-Native Dev Workflow:** Persistent per-project popups & `nvim │ AI` dev windows for **Claude Code**, **Antigravity (`agy`)**, **Gemini CLI**, **Codex**, and local **Ollama**, plus live Claude sub-agent sidebar and status-bar waiting/done pills.
+* **Cloud, Ops & Incident Tooling:** `cloudflare-fzf`, `gh-fzf`, `docker-fzf`, `wt-fzf`, `ec2-fzf`, `k8s-fzf`, `loki-fzf`, `jira-fzf`, `confluence-fzf`, `zabbix-fzf`, `incident-fzf`, `jenkins-fzf`, `what-changed`, `morning-brief`, `shift-summary`, and encrypted `clip-history`.
+* **Fast Go Companion Engine (`tm-core`) & 18 Themes:** Zero-fork status-bar daemon, parallel `tm-doctor`, 18 synchronized themes (dark, pure-black `Void`, and light), plus 3 bundled coding fonts (`Kestrel Mono`, `Carbon Mono`, `Jetstream Mono`).
 
 ## Install
 

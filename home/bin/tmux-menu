@@ -339,7 +339,7 @@ fzf_popup() {   # size client pane
 fzf_run() {   # size client pane  (executes inside display-popup -E)
   local want=$1 c=$2 pane=$3
   local header_txt
-  header_txt=$'Type to filter · Enter run · C-p pin · Tab info · C-k native\nA-0:All 1:AWS 2:Logs 3:Jenk 4:Jira 5:Alrt 6:Code 7:Sys 8:Tmux 9:Cfg'
+  header_txt=$'Type to filter · Enter run · C-p pin · Tab info · C-k native\nA-0:All 1:AWS 2:Log 3:Jnk 4:Jira 5:Alrt 6:Code 7:Sys 8:Tmux 9:Cfg'
 
   local fzf_args=(
     --reverse
